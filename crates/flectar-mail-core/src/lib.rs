@@ -101,8 +101,10 @@ impl InlineImageLimits {
         images: MAX_INLINE_CID_IMAGES_PER_MESSAGE,
     };
 }
-const MAX_DRAFT_ATTACHMENTS: usize = 32;
-const MAX_DRAFT_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+/// The most files one draft carries.
+pub const MAX_DRAFT_ATTACHMENTS: usize = 32;
+/// The most a draft's files and images take in all.
+pub const MAX_DRAFT_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const MAX_DRAFT_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 /// Notification rows one database write settles; a dispatch keeps going until

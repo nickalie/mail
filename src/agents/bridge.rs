@@ -453,6 +453,361 @@ mod tests {
         );
     }
 
+    /// A host that is connected to an app with one account. Agents can write
+    /// drafts.
+    struct DraftingHost {
+        core: Arc<flectar_mail_core::Core>,
+        account_id: i64,
+        write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        lines: Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        calls: u64,
+        _app: super::super::server::AgentServer,
+    }
+
+    impl DraftingHost {
+        async fn start(data_dir: &std::path::Path) -> Self {
+            use flectar_mail_core::models::{
+                AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings,
+                MailProtocol, PortableAccountConfig, Provider,
+            };
+
+            let core = Arc::new(
+                flectar_mail_core::Core::start_mail_ui(
+                    flectar_mail_core::config::Paths::for_tests(data_dir),
+                )
+                .await
+                .unwrap(),
+            );
+            core.import_account_configs(vec![PortableAccountConfig {
+                email: "alex@example.com".into(),
+                display_name: None,
+                name: None,
+                provider: Provider::Generic,
+                auth_kind: AuthKind::Password,
+                mail_protocol: MailProtocol::Imap,
+                username: "alex@example.com".into(),
+                jmap_url: String::new(),
+                incoming_host: "imap.example.com".into(),
+                incoming_port: 993,
+                smtp_host: "smtp.example.com".into(),
+                smtp_port: 465,
+                settings: AccountSettings::new(MailConnectionSettings::new(
+                    ConnectionSecurity::Tls,
+                    ConnectionSecurity::Tls,
+                )),
+            }])
+            .await
+            .unwrap();
+            core.update_agent_access(|access| {
+                access.enabled = true;
+                access.can_write_drafts = true;
+            })
+            .await
+            .unwrap();
+            let app = super::super::server::AgentServer::start(
+                &tokio::runtime::Handle::current(),
+                data_dir,
+                Arc::clone(&core),
+            )
+            .unwrap();
+            let (host, bridge_end) = tokio::io::duplex(256 * 1024);
+            let bridge = Bridge {
+                data_dir: Arc::new(data_dir.to_path_buf()),
+            };
+            tokio::spawn(async move {
+                if let Ok(service) = bridge.serve(tokio::io::split(bridge_end)).await {
+                    let _ = service.waiting().await;
+                }
+            });
+            let (read, mut write) = tokio::io::split(host);
+            let mut lines = BufReader::new(read).lines();
+            send(
+                &mut write,
+                json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": { "name": "test-host", "version": "1.0" },
+                    },
+                }),
+            )
+            .await;
+            receive(&mut lines).await;
+            send(
+                &mut write,
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            )
+            .await;
+            Self {
+                account_id: core.list_accounts().await.unwrap()[0].id,
+                core,
+                write,
+                lines,
+                calls: 0,
+                _app: app,
+            }
+        }
+
+        /// Calls a tool as the app of an agent does. An `Err` holds the text of
+        /// the tool error.
+        async fn call(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
+            self.calls += 1;
+            send(
+                &mut self.write,
+                json!({
+                    "jsonrpc": "2.0", "id": self.calls, "method": "tools/call",
+                    "params": { "name": tool, "arguments": arguments },
+                }),
+            )
+            .await;
+            let mut answer = receive(&mut self.lines).await;
+            let result = answer["result"].take();
+            let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+            if result["isError"] == true {
+                return Err(text);
+            }
+            let mut answer = result["structuredContent"].clone();
+            answer["text"] = text.into();
+            Ok(answer)
+        }
+
+        async fn create(&mut self, attach: Value) -> Result<Value, String> {
+            let account_id = self.account_id;
+            self.call(
+                "create_draft",
+                json!({
+                    "account_id": account_id, "subject": "Plans", "text": "Hi",
+                    "attach": attach,
+                }),
+            )
+            .await
+        }
+
+        /// The names and contents of the draft's files, as the composer
+        /// opens them for the user.
+        async fn files(&self, draft_id: i64) -> Vec<(String, String)> {
+            let draft = self.core.get_draft(draft_id).await.unwrap();
+            draft
+                .attachments
+                .into_iter()
+                .map(|file| {
+                    let contents = std::fs::read_to_string(&file.file_path).unwrap();
+                    (file.filename, contents)
+                })
+                .collect()
+        }
+    }
+
+    fn file(name: &str, contents: &str) -> (String, String) {
+        (name.into(), contents.into())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_attach_files_to_their_drafts_and_take_them_off() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let plan = home.path().join("plan.txt");
+        let notes = home.path().join("notes.txt");
+        std::fs::write(&plan, "first plan").unwrap();
+        std::fs::write(&notes, "notes").unwrap();
+
+        let created = host.create(json!([plan])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        assert_eq!(created["attachments"], json!(["plan.txt"]));
+        let text = created["text"].as_str().unwrap();
+        assert!(text.contains("Attached plan.txt."), "{text}");
+        // The draft has its own copy of the file.
+        std::fs::write(&plan, "second plan").unwrap();
+        assert_eq!(host.files(draft_id).await, [file("plan.txt", "first plan")]);
+
+        // A change of a different field does not change the files.
+        host.call(
+            "update_draft",
+            json!({ "draft_id": draft_id, "subject": "New plans" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(host.files(draft_id).await, [file("plan.txt", "first plan")]);
+
+        // A file replaces the attachment of the same name on each call.
+        for _ in 0..2 {
+            let updated = host
+                .call(
+                    "update_draft",
+                    json!({ "draft_id": draft_id, "attach": [plan, notes] }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(updated["attachments"], json!(["plan.txt", "notes.txt"]));
+        }
+        assert_eq!(
+            host.files(draft_id).await,
+            [file("plan.txt", "second plan"), file("notes.txt", "notes")]
+        );
+
+        let updated = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "remove_attachments": ["plan.txt"] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["attachments"], json!(["notes.txt"]));
+        let text = updated["text"].as_str().unwrap();
+        assert!(text.contains("Removed plan.txt."), "{text}");
+        assert_eq!(host.files(draft_id).await, [file("notes.txt", "notes")]);
+        let missing = host
+            .call(
+                "update_draft",
+                json!({
+                    "draft_id": draft_id, "subject": "Changed",
+                    "remove_attachments": ["notes.txt", "plan.txt"],
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            missing.contains("no attachment named plan.txt"),
+            "{missing}"
+        );
+        let draft = host.core.get_draft(draft_id).await.unwrap();
+        assert_eq!(draft.subject, "New plans");
+        assert_eq!(host.files(draft_id).await, [file("notes.txt", "notes")]);
+
+        // After the user saves the draft, agents cannot remove its files.
+        host.core.save_draft(draft).await.unwrap();
+        let refused = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "remove_attachments": ["notes.txt"] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("only their own drafts"), "{refused}");
+        assert_eq!(host.files(draft_id).await, [file("notes.txt", "notes")]);
+
+        // The permission to write drafts also controls the attachments.
+        host.core
+            .update_agent_access(|access| access.can_write_drafts = false)
+            .await
+            .unwrap();
+        let off = host.create(json!([plan])).await.unwrap_err();
+        assert!(off.contains("Writing drafts is off"), "{off}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_cant_be_attached_leaves_the_draft_as_it_was() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let at = |name: &str| home.path().join(name);
+        let sized = |name: &str, megabytes: u64| {
+            let path = at(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(megabytes * 1024 * 1024).unwrap();
+            path
+        };
+        std::fs::write(at("plan.txt"), "plan").unwrap();
+        std::fs::create_dir(at("other")).unwrap();
+        std::fs::write(at("other/plan.txt"), "other plan").unwrap();
+        let half = sized("half.bin", 13);
+        let too_large = sized("large.bin", 26);
+        let many = (0..33)
+            .map(|index| at(&format!("{index}.txt")))
+            .collect::<Vec<_>>();
+        let database = profile.path().join("flectar-mail.db");
+        assert!(database.is_file());
+
+        let created = host.create(json!([half])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        #[allow(unused_mut)]
+        let mut refusals = vec![
+            (json!("plan.txt"), "must be a list of files"),
+            (json!([1]), "must be a list of files"),
+            (json!(["plan.txt"]), "isn't the absolute path"),
+            (json!(["~/plan.txt"]), "isn't the absolute path"),
+            (json!([at("missing.txt")]), "There's no file at"),
+            (json!([home.path()]), "isn't a regular file"),
+            (
+                json!([at("plan.txt"), at("other/plan.txt")]),
+                "Two of the files",
+            ),
+            (json!(many), "32 files at most"),
+            (json!([too_large]), "25 MB in all"),
+            // The files of Flectar Mail hold mail that agents cannot read.
+            (json!([database]), "keeps its own data"),
+            // One bad file also stops the good files.
+            (
+                json!([at("plan.txt"), at("missing.txt")]),
+                "There's no file at",
+            ),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            refusals.push((json!(["/dev/null"]), "isn't a regular file"));
+            symlink(&database, at("link.txt")).unwrap();
+            refusals.push((json!([at("link.txt")]), "keeps its own data"));
+            std::fs::write(at("secret.txt"), "secret").unwrap();
+            std::fs::set_permissions(at("secret.txt"), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            // The root user can read the file.
+            if std::fs::File::open(at("secret.txt")).is_err() {
+                refusals.push((json!([at("secret.txt")]), "can't read"));
+            }
+        }
+        for (attach, reason) in &refusals {
+            let error = host.create(attach.clone()).await.unwrap_err();
+            assert!(error.contains(reason), "{attach}: {error}");
+            let error = host
+                .call(
+                    "update_draft",
+                    json!({ "draft_id": draft_id, "subject": "Changed", "attach": attach }),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.contains(reason), "{attach}: {error}");
+        }
+        // Each file is below the limit, but the total is above it.
+        let second_half = sized("second.bin", 13);
+        let error = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "attach": [second_half] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("second.bin doesn't fit"), "{error}");
+
+        let draft = host.core.get_draft(draft_id).await.unwrap();
+        assert_eq!(draft.subject, "Plans");
+        assert_eq!(draft.attachments.len(), 1);
+        assert_eq!(draft.attachments[0].filename, "half.bin");
+        // No refused call saved a new draft.
+        let staged = std::fs::read_dir(profile.path().join("draft_attachments"))
+            .unwrap()
+            .count();
+        assert_eq!(staged, 1);
+    }
+
+    /// The attachment has the name of the linked file. Thus a link cannot hide
+    /// which file the user sends.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_file_goes_by_its_own_name() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        std::fs::write(home.path().join("private.key"), "key").unwrap();
+        let link = home.path().join("plan.txt");
+        std::os::unix::fs::symlink(home.path().join("private.key"), &link).unwrap();
+        let created = host.create(json!([link])).await.unwrap();
+        assert_eq!(created["attachments"], json!(["private.key"]));
+    }
+
     #[tokio::test]
     async fn without_the_app_every_call_says_how_to_reach_it() {
         let profile = tempfile::tempdir().unwrap();

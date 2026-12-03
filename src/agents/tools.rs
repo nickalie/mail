@@ -2,6 +2,7 @@
 //! so both read the same definitions. Descriptions never name the user's
 //! accounts, folders or labels, which could carry instructions of their own.
 
+use flectar_mail_core::MAX_DRAFT_ATTACHMENTS;
 use serde_json::{Value, json};
 
 /// What every agent is told about the server.
@@ -20,6 +21,8 @@ pub(crate) const MAX_RECIPIENT_CHARS: usize = 998;
 /// limit still fits in `protocol::MAX_REQUEST`.
 pub(crate) const MAX_SUBJECT_CHARS: usize = 998;
 pub(crate) const MAX_DRAFT_CHARS: usize = 100_000;
+/// The longest path or name of a file an agent's draft takes.
+pub(crate) const MAX_PATH_CHARS: usize = 1024;
 
 pub(crate) struct Tool {
     pub(crate) name: &'static str,
@@ -129,7 +132,8 @@ when the user allows it, from their mail.",
         title: "Write a draft",
         description: "Saves a new plain-text draft in Drafts for the user to review and send in \
 Flectar Mail. Pass reply_to_message_id to answer a message, and it goes in that conversation. \
-Agents can't send. Only works when the user lets agents write drafts.",
+Pass attach to add files from the user's computer. Agents can't send. Only works when the user \
+lets agents write drafts.",
         input_schema: create_draft,
         effect: Effect {
             read_only: false,
@@ -142,7 +146,8 @@ Agents can't send. Only works when the user lets agents write drafts.",
         name: "update_draft",
         title: "Change a draft",
         description: "Changes a draft an agent wrote, while the user hasn't changed it. Only the \
-fields given change.",
+fields given change. attach adds files from the user's computer, and remove_attachments takes \
+attachments off.",
         input_schema: update_draft,
         effect: Effect {
             read_only: false,
@@ -307,6 +312,15 @@ fn recipients(description: &str) -> Value {
     })
 }
 
+fn files(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "string", "minLength": 1, "maxLength": MAX_PATH_CHARS },
+        "maxItems": MAX_DRAFT_ATTACHMENTS,
+        "description": description,
+    })
+}
+
 fn create_draft() -> Value {
     json!({
         "type": "object",
@@ -323,6 +337,8 @@ fn create_draft() -> Value {
             "bcc": recipients("Like to."),
             "subject": { "type": "string", "maxLength": MAX_SUBJECT_CHARS },
             "text": { "type": "string", "maxLength": MAX_DRAFT_CHARS },
+            "attach": files("Absolute paths of files on the user's computer to attach, 25 MB in \
+    all at most."),
         },
         "required": ["subject", "text"],
         "additionalProperties": false,
@@ -339,6 +355,9 @@ fn update_draft() -> Value {
             "bcc": recipients("Replaces the draft's bcc."),
             "subject": { "type": "string", "maxLength": MAX_SUBJECT_CHARS },
             "text": { "type": "string", "maxLength": MAX_DRAFT_CHARS },
+            "attach": files("Absolute paths of files on the user's computer to attach, 25 MB in \
+    all at most with the files the draft has. A file replaces an attachment of the same name."),
+            "remove_attachments": files("File names of the draft's attachments to take off."),
         },
         "required": ["draft_id"],
         "additionalProperties": false,
