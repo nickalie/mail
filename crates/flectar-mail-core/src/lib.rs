@@ -15292,6 +15292,49 @@ mod draft_staging_tests {
         assert_eq!(std::fs::read(second_staged).unwrap(), b"second");
     }
 
+    /// An agent's save keeps the files that it replaces, because a composer
+    /// can still use them. The cleanup at the next start removes them.
+    #[tokio::test]
+    async fn the_cleanup_removes_the_files_that_an_agent_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        core.db
+            .write(|conn| {
+                db::testutil::seed_account(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let first_source = temp.path().join("first.txt");
+        let second_source = temp.path().join("second.txt");
+        tokio::fs::write(&first_source, b"first").await.unwrap();
+        tokio::fs::write(&second_source, b"second").await.unwrap();
+
+        let draft_id = core
+            .save_agent_draft(
+                draft_args(None, &first_source, "first.txt"),
+                "Test agent".into(),
+            )
+            .await
+            .unwrap();
+        let first_staged = staged_path(&core, draft_id).await;
+        core.save_agent_draft(
+            draft_args(Some(draft_id), &second_source, "second.txt"),
+            "Test agent".into(),
+        )
+        .await
+        .unwrap();
+        let second_staged = staged_path(&core, draft_id).await;
+        assert_ne!(first_staged, second_staged);
+        assert_eq!(std::fs::read(&first_staged).unwrap(), b"first");
+
+        assert_eq!(core.cleanup_orphaned_draft_files().await.unwrap(), 1);
+        assert!(!std::path::Path::new(&first_staged).exists());
+        assert_eq!(std::fs::read(second_staged).unwrap(), b"second");
+    }
+
     async fn staged_path(core: &Core, draft_id: i64) -> String {
         core.db
             .read(move |conn| {

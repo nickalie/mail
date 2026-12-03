@@ -813,6 +813,24 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(staged, 1);
+
+        // The copy of an attachment that the draft has is gone.
+        std::fs::remove_file(&draft.attachments[0].file_path).unwrap();
+        let error = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "subject": "Changed", "attach": [at("plan.txt")] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("can't read the attachment half.bin"),
+            "{error}"
+        );
+        let unchanged = host.core.get_draft(draft_id).await.unwrap();
+        assert_eq!(unchanged.subject, "Plans");
+        assert_eq!(unchanged.attachments.len(), 1);
+        assert_eq!(unchanged.attachments[0].filename, "half.bin");
     }
 
     /// The attachment has the name of the linked file. Thus a link cannot hide
