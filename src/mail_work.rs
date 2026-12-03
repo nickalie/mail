@@ -187,8 +187,7 @@ struct ActionResult {
     moved: Vec<i32>,
     /// The actions the batch queued, which Undo takes back.
     action_ids: Vec<i64>,
-    /// Set when every operation was the same undoable one. It covers those
-    /// that went.
+    /// Set when every operation was the same undoable one, and all went.
     undoable: Option<UndoableBatch>,
     error: Option<String>,
     deletion_queued: bool,
@@ -410,11 +409,6 @@ pub(super) fn register(
                 app.set_render_status(UiMessage::detail("Mail refresh failed: {}", error));
                 continue;
             }
-            // What Undo can take back has a notice of its own, also when some of
-            // the batch failed.
-            if let Some(batch) = result.undoable {
-                crate::undo::gesture(&app, result.action_ids, batch);
-            }
             match result.error {
                 Some(error) => {
                     app.set_render_status(UiMessage::detail("Message action failed: {}", error))
@@ -429,8 +423,12 @@ pub(super) fn register(
                 None if result.deletion_queued => app.set_render_status(UiMessage::plain(
                     "Permanent deletion queued. Mail will disappear after the server confirms.",
                 )),
-                None if result.reported || result.undoable.is_some() => {}
-                None => app.set_render_status(UiMessage::plain("Message action completed.")),
+                None if result.reported => {}
+                None => match result.undoable {
+                    // Something Undo can take back: its notice tells of it.
+                    Some(batch) => crate::undo::gesture(&app, result.action_ids, batch),
+                    None => app.set_render_status(UiMessage::plain("Message action completed.")),
+                },
             }
         }
         // Core events accumulated during a batch need only one metadata/list refresh.
@@ -681,7 +679,7 @@ where
             }
         }
     }
-    if !result.action_ids.is_empty() {
+    if result.error.is_none() && !result.action_ids.is_empty() {
         result.undoable = undo_kind.map(|kind| UndoableBatch {
             kind,
             conversations,
@@ -780,6 +778,8 @@ mod tests {
         assert_eq!(result.completed, vec![1, 3]);
         assert_eq!(result.moved, vec![1]);
         assert_eq!(result.action_ids, vec![1010, 1030]);
+        // A batch that partly failed offers no Undo.
+        assert_eq!(result.undoable, None);
         assert_eq!(result.error.as_deref(), Some("database busy"));
         assert_eq!(*calls.borrow(), vec![101, 102, 103]);
     }
@@ -822,18 +822,6 @@ mod tests {
                 count: 2,
             })
         );
-
-        // One that failed leaves Undo for the rest.
-        let partly = collect_results(1, vec![archive(1), archive(2)], |target, _| async move {
-            match target.thread_id() {
-                1 => Err("refused".into()),
-                id => Ok(vec![id]),
-            }
-        })
-        .await;
-        assert!(partly.error.is_some());
-        assert_eq!(partly.action_ids, vec![2]);
-        assert_eq!(partly.undoable.map(|batch| batch.count), Some(1));
 
         // Single messages moved to a folder.
         let message = MailTarget::Message {
