@@ -75,6 +75,10 @@ impl Core {
 
     /// A message as sync stored it, without the pictures `get_body` puts in
     /// its HTML. A body that isn't downloaded yet starts downloading.
+    ///
+    /// A draft with files from the composer or an agent lists these files in
+    /// place of its synced attachments. Their `id` is the `id` of a
+    /// `draft_attachments` row, thus `get_attachment` does not accept it.
     pub async fn stored_message(&self, message_id: i64) -> Result<MessageDetail> {
         let mut message = self
             .db
@@ -88,7 +92,8 @@ impl Core {
         Ok(message)
     }
 
-    /// A conversation's messages as sync stored them, oldest first.
+    /// A conversation's messages as sync stored them, oldest first. Its
+    /// drafts list their files as `stored_message` tells.
     pub async fn stored_thread_messages(&self, thread_id: i64) -> Result<Vec<MessageDetail>> {
         let mut messages = self
             .db
@@ -928,6 +933,20 @@ mod tests {
         let thread = core.stored_thread_messages(thread_id).await.unwrap();
         let draft = thread.iter().find(|message| message.id == id).unwrap();
         assert_eq!(files(draft), expected);
+
+        // A staged file that is gone does not stop the read. The draft still
+        // lists it, without a size.
+        let staged = core.get_draft(id).await.unwrap().attachments[0]
+            .file_path
+            .clone();
+        std::fs::remove_file(staged).unwrap();
+        assert_eq!(
+            files(&core.stored_message(id).await.unwrap()),
+            [
+                expected[0].clone(),
+                ("notes.txt".to_owned(), "text/plain".to_owned(), None, false),
+            ]
+        );
     }
 
     #[tokio::test]

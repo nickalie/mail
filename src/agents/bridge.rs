@@ -772,6 +772,46 @@ mod tests {
         assert!(!read["text"].as_str().unwrap().contains("Attachments:"));
     }
 
+    /// A read removes bidi and zero-width characters from a file name. The
+    /// agent removes the file with the name that it read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_remove_files_by_the_names_that_they_read() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let files = [
+            home.path().join("report\u{202E}fdp.txt"),
+            home.path().join("نامه\u{200C}ها.txt"),
+        ];
+        for file in &files {
+            std::fs::write(file, "text").unwrap();
+        }
+        let created = host.create(json!(files)).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        let read = host
+            .call("read_message", json!({ "message_id": draft_id }))
+            .await
+            .unwrap();
+        let names = read["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [json!("reportfdp.txt"), json!("نامهها.txt")]);
+        assert_eq!(created["attachments"], json!(names));
+
+        let updated = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "remove_attachments": names }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["attachments"], json!([]));
+        assert!(host.files(draft_id).await.is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_that_cant_be_attached_leaves_the_draft_as_it_was() {
         let profile = tempfile::tempdir().unwrap();
@@ -978,16 +1018,18 @@ mod tests {
         String::from_utf8_lossy(&host.core.message_original(draft_id).await.unwrap()).into_owned()
     }
 
-    /// Tells if the message file holds a file with this name, type and
-    /// contents. The app sends a short ASCII text as it is, and other files
-    /// in Base64.
+    /// Tells if the message file holds one part with this file name, type
+    /// and contents. The name is decoded, as a mail client shows it.
     fn carries(message: &str, name: &str, mime_type: &str, contents: &str) -> bool {
-        use base64::Engine as _;
+        use flectar_mail_core::mime::{extract_attachment, parse_message};
 
-        let encoded = base64::engine::general_purpose::STANDARD.encode(contents);
-        message.contains(name)
-            && message.contains(mime_type)
-            && (message.contains(&encoded) || message.contains(&format!("\r\n{contents}")))
+        let raw = message.as_bytes();
+        parse_message(raw).unwrap().attachments.iter().any(|part| {
+            part.filename.as_deref() == Some(name)
+                && part.mime_type.as_deref() == Some(mime_type)
+                && extract_attachment(raw, &part.part_id)
+                    .is_ok_and(|(bytes, _)| bytes == contents.as_bytes())
+        })
     }
 
     /// The flag that shows a paper clip on the draft in the message list.
@@ -1080,6 +1122,12 @@ mod tests {
             "{message}"
         );
         assert!(carries(&message, "photo.png", "image/png", "png data"));
+        assert!(carries(
+            &message,
+            "Résumé — Alex.txt",
+            "text/plain",
+            "résumé"
+        ));
         assert!(carries(
             &message,
             "notes.txt",

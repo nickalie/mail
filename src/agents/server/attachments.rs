@@ -4,7 +4,8 @@
 
 use super::Failure;
 use flectar_mail_core::{
-    Core, MAX_DRAFT_ATTACHMENT_BYTES, MAX_DRAFT_ATTACHMENTS, models::DraftAttachmentIn,
+    Core, MAX_DRAFT_ATTACHMENT_BYTES, MAX_DRAFT_ATTACHMENTS, mime::shown_attachment_name,
+    models::DraftAttachmentIn,
 };
 use std::{
     io::ErrorKind,
@@ -20,7 +21,8 @@ const SANDBOXED: &str = if cfg!(feature = "flatpak") {
 
 /// Adds the files at `paths` to the `attachments` of a draft and returns their
 /// names. A file replaces an attachment of the same name. Thus an agent can
-/// repeat its call, and a name always identifies one attachment.
+/// repeat its call, and a name always identifies one attachment. All names
+/// here are names as agents read them in the message: see `shown`.
 pub(super) async fn attach(
     core: &Core,
     attachments: &mut Vec<DraftAttachmentIn>,
@@ -35,14 +37,14 @@ pub(super) async fn attach(
             continue;
         }
         files.push(file.file_path.clone());
-        if attached.contains(&file.filename) {
+        let name = shown(&file.filename);
+        if attached.contains(&name) {
             return Err(Failure::Failed(format!(
-                "Two of the files are named {}. Give one of them another name.",
-                file.filename
+                "Two of the files are named {name}. Give one of them another name."
             )));
         }
-        attached.push(file.filename.clone());
-        attachments.retain(|attachment| attachment.filename != file.filename);
+        attachments.retain(|attachment| shown(&attachment.filename) != name);
+        attached.push(name);
         attachments.push(file);
     }
     if attached.is_empty() {
@@ -83,7 +85,8 @@ pub(super) fn remove(
 ) -> Result<(), Failure> {
     for name in names {
         let before = attachments.len();
-        attachments.retain(|attachment| attachment.filename != *name);
+        let name = shown(name);
+        attachments.retain(|attachment| shown(&attachment.filename) != name);
         if attachments.len() == before {
             return Err(Failure::Failed(format!(
                 "The draft has no attachment named {name}."
@@ -97,8 +100,14 @@ pub(super) fn remove(
 pub(super) fn names(attachments: &[DraftAttachmentIn]) -> Vec<String> {
     attachments
         .iter()
-        .map(|attachment| attachment.filename.clone())
+        .map(|attachment| shown(&attachment.filename))
         .collect()
+}
+
+/// The name of an attachment as `read_message` shows it to agents. Agents
+/// give this name back, thus the names of the drafts compare in this form.
+fn shown(filename: &str) -> String {
+    super::one_line(&shown_attachment_name(filename))
 }
 
 /// A sentence such as " Attached plan.pdf.", or nothing without `names`.
