@@ -8,8 +8,8 @@ use crate::db::repo;
 use crate::db::repo::agent_activity::{NewAgentActivity, Undo};
 use crate::error::Result;
 use crate::models::{
-    ActionKind, ActionParams, ActionTarget, Address, AgentAccess, AgentActivity, FolderInfo,
-    MailProtocol, MessageCursor, MessageDetail, MessagePage, MessageSearchCursor,
+    ActionKind, ActionParams, ActionTarget, Address, AgentAccess, AgentActivity, AttachmentMeta,
+    FolderInfo, MailProtocol, MessageCursor, MessageDetail, MessagePage, MessageSearchCursor,
     MessageSearchPage, PerformActionArgs, SaveDraftArgs, now_ms, roles,
 };
 use crate::search::{Filter, ParsedQuery};
@@ -76,21 +76,63 @@ impl Core {
     /// A message as sync stored it, without the pictures `get_body` puts in
     /// its HTML. A body that isn't downloaded yet starts downloading.
     pub async fn stored_message(&self, message_id: i64) -> Result<MessageDetail> {
-        let message = self
+        let mut message = self
             .db
             .read(move |conn| repo::messages::detail(conn, message_id))
             .await?;
         if message.body_state == "none" {
             self.request_body(message.account_id, message_id).await;
         }
+        self.show_staged_attachments(std::slice::from_mut(&mut message))
+            .await?;
         Ok(message)
     }
 
     /// A conversation's messages as sync stored them, oldest first.
     pub async fn stored_thread_messages(&self, thread_id: i64) -> Result<Vec<MessageDetail>> {
-        self.db
+        let mut messages = self
+            .db
             .read(move |conn| repo::messages::list_for_thread(conn, thread_id))
-            .await
+            .await?;
+        self.show_staged_attachments(&mut messages).await?;
+        Ok(messages)
+    }
+
+    /// Give each draft the files that the composer or an agent attached to
+    /// it, as the composer shows them. These files replace the attachments
+    /// that sync stored for the draft, as in `get_draft`. The paths of the
+    /// files stay out: an agent gets the name, the type and the size.
+    async fn show_staged_attachments(&self, messages: &mut [MessageDetail]) -> Result<()> {
+        for message in messages.iter_mut().filter(|message| message.is_draft) {
+            let draft_id = message.id;
+            let staged = self
+                .db
+                .read(move |conn| repo::messages::staged_attachments(conn, draft_id))
+                .await?;
+            if staged.is_empty() {
+                continue;
+            }
+            message
+                .attachments
+                .retain(|attachment| attachment.is_inline);
+            for file in staged {
+                let size = tokio::fs::metadata(&file.file_path)
+                    .await
+                    .ok()
+                    .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX));
+                message.attachments.push(AttachmentMeta {
+                    id: file.id,
+                    mime_type: Some(
+                        file.mime_type
+                            .unwrap_or_else(|| crate::queue::mime_guess_from_name(&file.filename)),
+                    ),
+                    filename: Some(crate::mime::shown_attachment_name(&file.filename)),
+                    size,
+                    is_inline: false,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Contacts matching `query` that `account_ids` know, or every account
@@ -382,7 +424,6 @@ mod tests {
     use super::*;
     use crate::db::testutil;
     use crate::error::CoreError;
-    use crate::models::AttachmentMeta;
 
     fn attachment(filename: &str, mime_type: &str) -> AttachmentMeta {
         AttachmentMeta {
@@ -782,6 +823,111 @@ mod tests {
             .await;
         assert!(matches!(taken, Err(CoreError::NotFound(_))), "{taken:?}");
         assert_eq!(core.get_draft(own).await.unwrap().body_text, "My own");
+    }
+
+    #[tokio::test]
+    async fn agents_read_the_files_attached_to_a_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(crate::config::Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        core.db
+            .write(|conn| {
+                testutil::seed_account(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let notes = temp.path().join("notes.txt");
+        std::fs::write(&notes, "Bring the plans.").unwrap();
+        let draft = SaveDraftArgs {
+            draft_id: None,
+            account_id: 1,
+            from: None,
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Plans".into(),
+            body_text: "Hi".into(),
+            body_html: None,
+            mode: "new".into(),
+            in_reply_to_message_id: None,
+            in_reply_to_header: None,
+            attachments: vec![crate::models::DraftAttachmentIn {
+                file_path: notes.to_string_lossy().into_owned(),
+                filename: "notes.txt".into(),
+                mime_type: None,
+            }],
+            request_read_receipt: false,
+            importance: Default::default(),
+        };
+        let id = core
+            .save_agent_draft(draft.clone(), "Test agent".into())
+            .await
+            .unwrap();
+        let plain = core
+            .save_agent_draft(
+                SaveDraftArgs {
+                    attachments: Vec::new(),
+                    ..draft
+                },
+                "Test agent".into(),
+            )
+            .await
+            .unwrap();
+        // Sync stored parts for both drafts, as for a draft from another
+        // device. The files of the composer replace them, except the inline
+        // image that the text shows.
+        core.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO attachments (message_id, filename, mime_type, size, is_inline)
+                     VALUES (?1, 'old.pdf', 'application/pdf', 5, 0),
+                            (?1, 'logo.png', 'image/png', 3, 1),
+                            (?2, 'kept.pdf', 'application/pdf', 7, 0)",
+                    [id, plain],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let files = |message: &MessageDetail| {
+            message
+                .attachments
+                .iter()
+                .map(|file| {
+                    (
+                        file.filename.clone().unwrap_or_default(),
+                        file.mime_type.clone().unwrap_or_default(),
+                        file.size,
+                        file.is_inline,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            ("logo.png".to_owned(), "image/png".to_owned(), Some(3), true),
+            (
+                "notes.txt".to_owned(),
+                "text/plain".to_owned(),
+                Some(16),
+                false,
+            ),
+        ];
+        assert_eq!(files(&core.stored_message(id).await.unwrap()), expected);
+        let kept = [(
+            "kept.pdf".to_owned(),
+            "application/pdf".to_owned(),
+            Some(7),
+            false,
+        )];
+        assert_eq!(files(&core.stored_message(plain).await.unwrap()), kept);
+
+        let thread_id = core.stored_message(id).await.unwrap().thread_id;
+        let thread = core.stored_thread_messages(thread_id).await.unwrap();
+        let draft = thread.iter().find(|message| message.id == id).unwrap();
+        assert_eq!(files(draft), expected);
     }
 
     #[tokio::test]

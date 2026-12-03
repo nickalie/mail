@@ -719,6 +719,59 @@ mod tests {
         assert!(off.contains("Writing drafts is off"), "{off}");
     }
 
+    /// An agent reads its draft back and sees the files of the draft, but not
+    /// where the app keeps them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_read_the_files_of_their_drafts() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let plan = home.path().join("plan.txt");
+        std::fs::write(&plan, "first plan").unwrap();
+        let created = host.create(json!([plan])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+
+        let expected = json!([{ "name": "plan.txt", "type": "text/plain", "size": 10 }]);
+        let read = host
+            .call("read_message", json!({ "message_id": draft_id }))
+            .await
+            .unwrap();
+        assert_eq!(read["draft"], true);
+        assert_eq!(read["attachments"], expected);
+        let text = read["text"].as_str().unwrap();
+        assert!(text.contains("Attachments: plan.txt (10 bytes)"), "{text}");
+        let conversation = host
+            .call(
+                "read_conversation",
+                json!({ "conversation_id": read["conversation_id"] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conversation["messages"][0]["attachments"], expected);
+        for answer in [&read, &conversation] {
+            let answer = answer.to_string();
+            assert!(!answer.contains("draft_attachments"), "{answer}");
+            assert!(
+                !answer.contains(&*profile.path().to_string_lossy()),
+                "{answer}"
+            );
+        }
+
+        // After the agent removes the file, the draft has no files.
+        host.call(
+            "update_draft",
+            json!({ "draft_id": draft_id, "remove_attachments": ["plan.txt"] }),
+        )
+        .await
+        .unwrap();
+        let read = host
+            .call("read_message", json!({ "message_id": draft_id }))
+            .await
+            .unwrap();
+        assert_eq!(read["attachments"], json!([]));
+        assert!(!read["text"].as_str().unwrap().contains("Attachments:"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_that_cant_be_attached_leaves_the_draft_as_it_was() {
         let profile = tempfile::tempdir().unwrap();
