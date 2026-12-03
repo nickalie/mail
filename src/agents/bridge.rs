@@ -466,18 +466,19 @@ mod tests {
 
     impl DraftingHost {
         async fn start(data_dir: &std::path::Path) -> Self {
+            Self::start_with(flectar_mail_core::config::Paths::for_tests(data_dir)).await
+        }
+
+        /// Starts the app with its own data and cache folders.
+        async fn start_with(paths: flectar_mail_core::config::Paths) -> Self {
             use flectar_mail_core::models::{
                 AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings,
                 MailProtocol, PortableAccountConfig, Provider,
             };
 
-            let core = Arc::new(
-                flectar_mail_core::Core::start_mail_ui(
-                    flectar_mail_core::config::Paths::for_tests(data_dir),
-                )
-                .await
-                .unwrap(),
-            );
+            let data_dir = paths.data_dir.clone();
+            let data_dir = data_dir.as_path();
+            let core = Arc::new(flectar_mail_core::Core::start_mail_ui(paths).await.unwrap());
             core.import_account_configs(vec![PortableAccountConfig {
                 email: "alex@example.com".into(),
                 display_name: None,
@@ -570,6 +571,18 @@ mod tests {
             let mut answer = result["structuredContent"].clone();
             answer["text"] = text.into();
             Ok(answer)
+        }
+
+        /// The tools as `tools/list` gives them to the app of an agent.
+        async fn list_tools(&mut self) -> Vec<Value> {
+            self.calls += 1;
+            send(
+                &mut self.write,
+                json!({ "jsonrpc": "2.0", "id": self.calls, "method": "tools/list" }),
+            )
+            .await;
+            let mut answer = receive(&mut self.lines).await;
+            answer["result"]["tools"].take().as_array().unwrap().clone()
         }
 
         async fn create(&mut self, attach: Value) -> Result<Value, String> {
@@ -846,6 +859,570 @@ mod tests {
         std::os::unix::fs::symlink(home.path().join("private.key"), &link).unwrap();
         let created = host.create(json!([link])).await.unwrap();
         assert_eq!(created["attachments"], json!(["private.key"]));
+    }
+
+    /// The input schema of a tool, as `tools/list` gives it.
+    fn schema<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+        &tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]
+    }
+
+    /// The app of an agent reads the tool list to know how to attach files.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tool_list_tells_agents_how_to_attach_files() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let tools = host.list_tools().await;
+        let paths = json!({
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 1024 },
+            "maxItems": 32,
+        });
+
+        for name in ["create_draft", "update_draft"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("attach"), "{name}: {description}");
+            let attach = &schema(&tools, name)["properties"]["attach"];
+            for key in ["type", "items", "maxItems"] {
+                assert_eq!(attach[key], paths[key], "{name}: {attach}");
+            }
+            let text = attach["description"].as_str().unwrap();
+            assert!(text.contains("Absolute paths"), "{name}: {text}");
+            assert!(text.contains("25 MB"), "{name}: {text}");
+            assert_eq!(schema(&tools, name)["additionalProperties"], false);
+        }
+        let create = schema(&tools, "create_draft");
+        assert_eq!(create["required"], json!(["subject", "text"]));
+        assert!(create["properties"].get("remove_attachments").is_none());
+
+        let update = schema(&tools, "update_draft");
+        assert_eq!(update["required"], json!(["draft_id"]));
+        let remove = &update["properties"]["remove_attachments"];
+        for key in ["type", "items", "maxItems"] {
+            assert_eq!(remove[key], paths[key], "{remove}");
+        }
+        assert!(
+            remove["description"]
+                .as_str()
+                .unwrap()
+                .contains("File names"),
+            "{remove}"
+        );
+        assert!(
+            update["properties"]["attach"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("replaces an attachment of the same name")
+        );
+    }
+
+    /// The text of the message file that "Show original" gives for a draft,
+    /// which is the message as the app sends it.
+    async fn original(host: &DraftingHost, draft_id: i64) -> String {
+        String::from_utf8_lossy(&host.core.message_original(draft_id).await.unwrap()).into_owned()
+    }
+
+    /// Tells if the message file holds a file with this name, type and
+    /// contents. The app sends a short ASCII text as it is, and other files
+    /// in Base64.
+    fn carries(message: &str, name: &str, mime_type: &str, contents: &str) -> bool {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(contents);
+        message.contains(name)
+            && message.contains(mime_type)
+            && (message.contains(&encoded) || message.contains(&format!("\r\n{contents}")))
+    }
+
+    /// The flag that shows a paper clip on the draft in the message list.
+    async fn listed_with_attachments(host: &mut DraftingHost, draft_id: i64) -> bool {
+        let account_id = host.account_id;
+        let folders = host
+            .call("list_folders", json!({ "account_id": account_id }))
+            .await
+            .unwrap();
+        let drafts = folders["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|folder| folder["role"] == "drafts")
+            .unwrap_or_else(|| panic!("no Drafts folder: {folders}"))["id"]
+            .as_i64()
+            .unwrap();
+        let listed = host
+            .call("list_messages", json!({ "folder_id": drafts }))
+            .await
+            .unwrap();
+        let message = listed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["id"] == draft_id)
+            .unwrap_or_else(|| panic!("draft {draft_id} is not listed: {listed}"));
+        assert_eq!(message["draft"], true);
+        message["has_attachments"].as_bool().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_attach_several_files_that_the_user_then_sends() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let at = |name: &str| home.path().join(name);
+        std::fs::create_dir(at("other")).unwrap();
+        for (name, contents) in [
+            ("Q3 plan.pdf", "%PDF-1.4 plan"),
+            ("notes.txt", "meeting notes"),
+            ("photo.png", "png data"),
+            ("Résumé — Alex.txt", "résumé"),
+            ("budget.csv", "a,b"),
+            ("other/notes.txt", "notes from Sam"),
+        ] {
+            std::fs::write(at(name), contents).unwrap();
+        }
+
+        // An empty list attaches nothing.
+        let plain = host.create(json!([])).await.unwrap();
+        assert_eq!(plain["attachments"], json!([]));
+        let text = plain["text"].as_str().unwrap();
+        assert!(!text.contains("Attached"), "{text}");
+
+        let created = host
+            .create(json!([
+                at("Q3 plan.pdf"),
+                at("notes.txt"),
+                at("photo.png"),
+                at("Résumé — Alex.txt"),
+            ]))
+            .await
+            .unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        assert_eq!(
+            created["attachments"],
+            json!(["Q3 plan.pdf", "notes.txt", "photo.png", "Résumé — Alex.txt"])
+        );
+        let text = created["text"].as_str().unwrap();
+        assert!(
+            text.contains("Attached Q3 plan.pdf, notes.txt, photo.png, Résumé — Alex.txt."),
+            "{text}"
+        );
+        assert_eq!(
+            host.files(draft_id).await,
+            [
+                file("Q3 plan.pdf", "%PDF-1.4 plan"),
+                file("notes.txt", "meeting notes"),
+                file("photo.png", "png data"),
+                file("Résumé — Alex.txt", "résumé"),
+            ]
+        );
+        // The user sees a paper clip on the draft, and the message goes out
+        // with each file and its type.
+        assert!(listed_with_attachments(&mut host, draft_id).await);
+        let message = original(&host, draft_id).await;
+        assert!(
+            carries(&message, "Q3 plan.pdf", "application/pdf", "%PDF-1.4 plan"),
+            "{message}"
+        );
+        assert!(carries(&message, "photo.png", "image/png", "png data"));
+        assert!(carries(
+            &message,
+            "notes.txt",
+            "text/plain",
+            "meeting notes"
+        ));
+
+        // A file from another folder replaces the attachment of the same name.
+        let updated = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "attach": [at("other/notes.txt")] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated["attachments"],
+            json!(["Q3 plan.pdf", "photo.png", "Résumé — Alex.txt", "notes.txt"])
+        );
+        let text = updated["text"].as_str().unwrap();
+        assert!(text.contains("Attached notes.txt."), "{text}");
+        assert!(!text.contains("Removed"), "{text}");
+        assert_eq!(
+            host.files(draft_id).await[3],
+            file("notes.txt", "notes from Sam")
+        );
+
+        // One call removes files and attaches others.
+        let updated = host
+            .call(
+                "update_draft",
+                json!({
+                    "draft_id": draft_id,
+                    "remove_attachments": ["Q3 plan.pdf", "photo.png"],
+                    "attach": [at("budget.csv")],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated["attachments"],
+            json!(["Résumé — Alex.txt", "notes.txt", "budget.csv"])
+        );
+        let text = updated["text"].as_str().unwrap();
+        assert!(
+            text.contains("Removed Q3 plan.pdf, photo.png. Attached budget.csv."),
+            "{text}"
+        );
+        let message = original(&host, draft_id).await;
+        assert!(!message.contains("Q3 plan.pdf"), "{message}");
+        assert!(carries(
+            &message,
+            "notes.txt",
+            "text/plain",
+            "notes from Sam"
+        ));
+
+        // A name that the agent removes and attaches again in one call
+        // stays on the draft.
+        let updated = host
+            .call(
+                "update_draft",
+                json!({
+                    "draft_id": draft_id,
+                    "remove_attachments": ["budget.csv"],
+                    "attach": [at("budget.csv")],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated["attachments"],
+            json!(["Résumé — Alex.txt", "notes.txt", "budget.csv"])
+        );
+
+        // When the agent removes the last file, the paper clip goes.
+        let updated = host
+            .call(
+                "update_draft",
+                json!({
+                    "draft_id": draft_id,
+                    "remove_attachments": ["Résumé — Alex.txt", "notes.txt", "budget.csv"],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["attachments"], json!([]));
+        assert!(host.files(draft_id).await.is_empty());
+        assert!(!listed_with_attachments(&mut host, draft_id).await);
+        let message = original(&host, draft_id).await;
+        assert!(!message.contains("budget.csv"), "{message}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_limits_count_the_files_that_the_draft_has() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let at = |name: &str| home.path().join(name);
+        let sized = |name: &str, bytes: u64| {
+            let path = at(name);
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+            path
+        };
+        let many = (0..33)
+            .map(|index| {
+                let path = at(&format!("{index:02}.txt"));
+                std::fs::write(&path, index.to_string()).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let names = |range: std::ops::Range<usize>| {
+            range
+                .map(|index| format!("{index:02}.txt"))
+                .collect::<Vec<_>>()
+        };
+
+        // 32 files is the most that a draft can hold.
+        let created = host.create(json!(many[..32])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        assert_eq!(created["attachments"], json!(names(0..32)));
+        let error = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "subject": "Changed", "attach": [many[32]] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("32 attachments at most"), "{error}");
+        let draft = host.core.get_draft(draft_id).await.unwrap();
+        assert_eq!(draft.subject, "Plans");
+        assert_eq!(draft.attachments.len(), 32);
+        // A file that replaces one of the same name does not add to the count.
+        let replaced = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "attach": [many[0]] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced["attachments"].as_array().unwrap().len(), 32);
+        // A file that the agent removes in the same call makes space.
+        let swapped = host
+            .call(
+                "update_draft",
+                json!({
+                    "draft_id": draft_id,
+                    "remove_attachments": ["05.txt"],
+                    "attach": [many[32]],
+                }),
+            )
+            .await
+            .unwrap();
+        let listed = swapped["attachments"].as_array().unwrap();
+        assert_eq!(listed.len(), 32);
+        assert!(!listed.contains(&json!("05.txt")));
+        assert_eq!(listed[31], "32.txt");
+
+        // 25 MB in all is the most that a draft can hold.
+        let full = sized("full.bin", 25 * 1024 * 1024);
+        let created = host.create(json!([full])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        let one_byte = sized("one.bin", 1);
+        let error = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "subject": "Changed", "attach": [one_byte] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("one.bin doesn't fit"), "{error}");
+        assert!(error.contains("25 MB in all"), "{error}");
+        let draft = host.core.get_draft(draft_id).await.unwrap();
+        assert_eq!(draft.subject, "Plans");
+        assert_eq!(names_of(&draft), ["full.bin"]);
+        // The file that a new file replaces does not count.
+        std::fs::create_dir(at("smaller")).unwrap();
+        let smaller = at("smaller/full.bin");
+        std::fs::write(&smaller, "small").unwrap();
+        let updated = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "attach": [smaller, one_byte] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["attachments"], json!(["full.bin", "one.bin"]));
+        assert_eq!(host.files(draft_id).await[0], file("full.bin", "small"));
+    }
+
+    fn names_of(draft: &flectar_mail_core::models::SaveDraftArgs) -> Vec<&str> {
+        draft
+            .attachments
+            .iter()
+            .map(|attachment| attachment.filename.as_str())
+            .collect()
+    }
+
+    /// The data and cache folders of Flectar Mail hold mail that the user
+    /// can hide from agents.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_cannot_attach_the_files_of_flectar_mail() {
+        let profile = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = profile.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        let mut host = DraftingHost::start_with(flectar_mail_core::config::Paths::new(
+            data_dir.clone(),
+            cache.path().to_path_buf(),
+        ))
+        .await;
+        let at = |name: &str| home.path().join(name);
+        std::fs::write(at("plan.txt"), "plan").unwrap();
+        let created = host.create(json!([at("plan.txt")])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        // The copy of a file that the app keeps for a draft.
+        let staged = host.core.get_draft(draft_id).await.unwrap().attachments[0]
+            .file_path
+            .clone();
+        assert!(std::path::Path::new(&staged).starts_with(&data_dir));
+        let cached = cache.path().join("files").join("1").join("invoice.pdf");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, "invoice").unwrap();
+
+        let mut refused = vec![
+            json!([data_dir.join("flectar-mail.db")]),
+            json!([staged]),
+            json!([cached]),
+            // A path that goes out of a folder and into the data folder.
+            json!([home
+                .path()
+                .join("..")
+                .join(
+                    data_dir
+                        .strip_prefix(home.path().parent().unwrap())
+                        .unwrap_or(&data_dir)
+                )
+                .join("flectar-mail.db")]),
+            // One file of the app also stops the files of the user.
+            json!([at("plan.txt"), data_dir.join("flectar-mail.db")]),
+        ];
+        #[cfg(unix)]
+        {
+            // A link to the data folder.
+            std::os::unix::fs::symlink(&data_dir, at("mail")).unwrap();
+            refused.push(json!([at("mail").join("flectar-mail.db")]));
+        }
+        for attach in &refused {
+            let error = host.create(attach.clone()).await.unwrap_err();
+            assert!(error.contains("keeps its own data"), "{attach}: {error}");
+            let error = host
+                .call(
+                    "update_draft",
+                    json!({ "draft_id": draft_id, "subject": "Changed", "attach": attach }),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.contains("keeps its own data"), "{attach}: {error}");
+        }
+        let draft = host.core.get_draft(draft_id).await.unwrap();
+        assert_eq!(draft.subject, "Plans");
+        assert_eq!(names_of(&draft), ["plan.txt"]);
+        // The activity log shows the refusals to the user.
+        let activity = host.core.agent_activity(1).await.unwrap();
+        assert_eq!(activity[0].tool, "update_draft");
+        assert_eq!(
+            activity[0].outcome,
+            flectar_mail_core::models::AgentOutcome::Refused
+        );
+    }
+
+    /// The setting "Write drafts" also controls the files of drafts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_files_change_while_agents_cannot_write_drafts() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let plan = home.path().join("plan.txt");
+        let notes = home.path().join("notes.txt");
+        std::fs::write(&plan, "plan").unwrap();
+        std::fs::write(&notes, "notes").unwrap();
+        let created = host.create(json!([plan])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+
+        host.core
+            .update_agent_access(|access| access.can_write_drafts = false)
+            .await
+            .unwrap();
+        for arguments in [
+            json!({ "draft_id": draft_id, "attach": [notes] }),
+            json!({ "draft_id": draft_id, "remove_attachments": ["plan.txt"] }),
+        ] {
+            let error = host.call("update_draft", arguments).await.unwrap_err();
+            assert!(error.contains("Writing drafts is off"), "{error}");
+        }
+        let error = host.create(json!([notes])).await.unwrap_err();
+        assert!(error.contains("Writing drafts is off"), "{error}");
+        host.core
+            .update_agent_access(|access| access.enabled = false)
+            .await
+            .unwrap();
+        let error = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "attach": [notes] }),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("Agent access is off"), "{error}");
+        assert_eq!(host.files(draft_id).await, [file("plan.txt", "plan")]);
+
+        // When the user allows it again, the agent can continue.
+        host.core
+            .update_agent_access(|access| {
+                access.enabled = true;
+                access.can_write_drafts = true;
+            })
+            .await
+            .unwrap();
+        let updated = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "attach": [notes] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["attachments"], json!(["plan.txt", "notes.txt"]));
+    }
+
+    /// Mistakes that an agent can make with `remove_attachments`, and paths
+    /// that are too long.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bad_lists_of_files_leave_the_draft_as_it_was() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let plan = home.path().join("plan.txt");
+        std::fs::write(&plan, "plan").unwrap();
+        let created = host.create(json!([plan])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        let long = format!("/{}", "a".repeat(1024));
+
+        for (arguments, reason) in [
+            (
+                json!({ "remove_attachments": "plan.txt" }),
+                "remove_attachments must be a list of files",
+            ),
+            (
+                json!({ "remove_attachments": [{ "name": "plan.txt" }] }),
+                "remove_attachments must be a list of files",
+            ),
+            // The agent gives the path that it attached, not the name.
+            (
+                json!({ "remove_attachments": [plan] }),
+                "no attachment named /",
+            ),
+            (
+                json!({ "remove_attachments": ["PLAN.TXT"] }),
+                "no attachment named PLAN.TXT",
+            ),
+            (json!({ "attach": [long] }), "1024 characters at most"),
+            (json!({ "attach": [""] }), "isn't the absolute path"),
+            // A good change of the files and a bad one: neither occurs.
+            (
+                json!({ "remove_attachments": ["plan.txt"], "attach": ["notes.txt"] }),
+                "isn't the absolute path",
+            ),
+        ] {
+            let mut arguments = arguments;
+            arguments["draft_id"] = draft_id.into();
+            arguments["subject"] = "Changed".into();
+            let error = host
+                .call("update_draft", arguments.clone())
+                .await
+                .unwrap_err();
+            assert!(error.contains(reason), "{arguments}: {error}");
+        }
+        let error = host.create(json!([long])).await.unwrap_err();
+        assert!(error.contains("1024 characters at most"), "{error}");
+        let draft = host.core.get_draft(draft_id).await.unwrap();
+        assert_eq!(draft.subject, "Plans");
+        assert_eq!(host.files(draft_id).await, [file("plan.txt", "plan")]);
+
+        // A null list is the same as no list.
+        let updated = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "attach": null, "remove_attachments": null }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["attachments"], json!(["plan.txt"]));
     }
 
     #[tokio::test]
