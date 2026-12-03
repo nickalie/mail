@@ -178,7 +178,7 @@ export component AgentAccessPage inherits VerticalLayout {
             SettingsSwitchRow {
                 compact: root.compact;
                 title: @tr("Write drafts");
-                description: @tr("Agents can save drafts in Drafts for you to check and send. They can't send anything themselves.");
+                description: @tr("Agents can save drafts in Drafts for you to check and send, and attach files from your computer to them. They can't send anything themselves.");
                 checked <=> AgentAccess.can-write-drafts;
                 title-color: root.body-text;
                 description-color: root.faint-text;

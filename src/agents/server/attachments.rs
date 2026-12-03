@@ -27,8 +27,14 @@ pub(super) async fn attach(
     paths: &[&str],
 ) -> Result<Vec<String>, Failure> {
     let mut attached = Vec::with_capacity(paths.len());
+    let mut files = Vec::with_capacity(paths.len());
     for path in paths {
         let file = local_file(core, path).await?;
+        // The same file, with another spelling of its path.
+        if files.contains(&file.file_path) {
+            continue;
+        }
+        files.push(file.file_path.clone());
         if attached.contains(&file.filename) {
             return Err(Failure::Failed(format!(
                 "Two of the files are named {}. Give one of them another name.",
@@ -51,7 +57,13 @@ pub(super) async fn attach(
     for attachment in attachments.iter() {
         let size = tokio::fs::metadata(&attachment.file_path)
             .await
-            .map_or(0, |metadata| metadata.len());
+            .map_err(|error| {
+                Failure::Failed(format!(
+                    "Flectar Mail can't read the attachment {}: {error}",
+                    attachment.filename
+                ))
+            })?
+            .len();
         total = total.saturating_add(size);
         if total > MAX_DRAFT_ATTACHMENT_BYTES as u64 {
             return Err(Failure::Failed(format!(

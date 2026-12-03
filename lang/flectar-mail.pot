@@ -4381,8 +4381,8 @@ msgstr ""
 
 #: ui/components/agent-access-page.slint:181
 msgid ""
-"Agents can save drafts in Drafts for you to check and send. They can't send "
-"anything themselves."
+"Agents can save drafts in Drafts for you to check and send, and attach files "
+"from your computer to them. They can't send anything themselves."
 msgstr ""
 
 #: ui/components/agent-access-page.slint:190

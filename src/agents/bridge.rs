@@ -613,11 +613,17 @@ mod tests {
         std::fs::write(&plan, "first plan").unwrap();
         std::fs::write(&notes, "notes").unwrap();
 
-        let created = host.create(json!([plan])).await.unwrap();
+        // Two spellings of one path give one attachment.
+        let created = host
+            .create(json!([plan, home.path().join(".").join("plan.txt")]))
+            .await
+            .unwrap();
         let draft_id = created["draft_id"].as_i64().unwrap();
         assert_eq!(created["attachments"], json!(["plan.txt"]));
         let text = created["text"].as_str().unwrap();
         assert!(text.contains("Attached plan.txt."), "{text}");
+        // The user opens the draft in a composer, which keeps it as it is now.
+        let open = host.core.get_draft(draft_id).await.unwrap();
         // The draft has its own copy of the file.
         std::fs::write(&plan, "second plan").unwrap();
         assert_eq!(host.files(draft_id).await, [file("plan.txt", "first plan")]);
@@ -676,17 +682,20 @@ mod tests {
         assert_eq!(draft.subject, "New plans");
         assert_eq!(host.files(draft_id).await, [file("notes.txt", "notes")]);
 
+        // The agent replaced and removed the file that the composer shows.
+        // The user can still save what the composer shows.
+        host.core.save_draft(open).await.unwrap();
+        assert_eq!(host.files(draft_id).await, [file("plan.txt", "first plan")]);
         // After the user saves the draft, agents cannot remove its files.
-        host.core.save_draft(draft).await.unwrap();
         let refused = host
             .call(
                 "update_draft",
-                json!({ "draft_id": draft_id, "remove_attachments": ["notes.txt"] }),
+                json!({ "draft_id": draft_id, "remove_attachments": ["plan.txt"] }),
             )
             .await
             .unwrap_err();
         assert!(refused.contains("only their own drafts"), "{refused}");
-        assert_eq!(host.files(draft_id).await, [file("notes.txt", "notes")]);
+        assert_eq!(host.files(draft_id).await, [file("plan.txt", "first plan")]);
 
         // The permission to write drafts also controls the attachments.
         host.core
@@ -786,7 +795,20 @@ mod tests {
         assert_eq!(draft.subject, "Plans");
         assert_eq!(draft.attachments.len(), 1);
         assert_eq!(draft.attachments[0].filename, "half.bin");
-        // No refused call saved a new draft.
+        // No refused call saved a new draft or kept a copy of a file.
+        let drafts: i64 = host
+            .core
+            .db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE is_draft = 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(drafts, 1);
         let staged = std::fs::read_dir(profile.path().join("draft_attachments"))
             .unwrap()
             .count();

@@ -33,7 +33,8 @@ pub(crate) struct Tool {
 }
 
 /// What a tool does to the user's mail, as MCP's annotations tell hosts.
-/// None reaches past the user's own mail.
+/// None reaches past the user's own mail, except that the draft tools attach
+/// files from the user's computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Effect {
     pub(crate) read_only: bool,

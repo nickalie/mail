@@ -1149,9 +1149,12 @@ own draft until you edit it, and never anyone else's.
 An agent can attach files from your computer to its own draft, and remove them.
 A draft can hold 32 files, and 25 MB in all. The agent gives the path of a file,
 and Flectar Mail copies the file into the draft. When you open the draft, you see
-its attachments. Examine them before you send the draft. Agents cannot attach
-files from the folders where Flectar Mail keeps its own data. The Flatpak can
-attach only files in folders that you share with it.
+its attachments. Examine them before you send the draft. Gmail and JMAP
+accounts keep drafts on the mail server too. Thus an agent's draft goes to the
+server with its attachments when the agent saves it, unless the account signs
+or encrypts its mail with OpenPGP. Agents cannot attach files from the folders where Flectar
+Mail keeps its own data. The Flatpak can attach only files in folders that you
+share with it.
 
 Three more switches let agents mark messages read or flagged, move them to the
 archive, to Trash or to another folder, and add or take off your labels. They
