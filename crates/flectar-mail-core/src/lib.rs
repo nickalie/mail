@@ -7222,6 +7222,14 @@ impl Core {
                         rusqlite::params![draft_id, att.file_path, att.filename, att.mime_type],
                     )?;
                 }
+                // `get_draft` gave the files that sync stored for the draft
+                // to the composer as attachments, thus the saved files replace
+                // them. If they stay, a draft without files gets them back
+                // when the app uploads or sends it.
+                tx.execute(
+                    "DELETE FROM attachments WHERE message_id = ?1 AND is_inline = 0",
+                    rusqlite::params![draft_id],
+                )?;
                 tx.execute(
                     "UPDATE messages SET has_attachments = ?2 WHERE id = ?1",
                     rusqlite::params![draft_id, (!staged.is_empty()) as i64],
@@ -15129,6 +15137,64 @@ mod draft_staging_tests {
             core.get_draft(id).await.unwrap().importance,
             Importance::High
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_removed_from_a_synced_draft_does_not_come_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        core.db
+            .write(|conn| {
+                db::testutil::seed_account(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let source = temp.path().join("note.txt");
+        tokio::fs::write(&source, b"note").await.unwrap();
+        let without_files = SaveDraftArgs {
+            attachments: Vec::new(),
+            ..draft_args(None, &source, "note.txt")
+        };
+        let id = core.save_draft(without_files.clone()).await.unwrap();
+        // Sync stores the parts of the draft, as for a draft from another
+        // client: a file and an image that the text shows.
+        core.db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO attachments (message_id, filename, mime_type, size, is_inline)
+                     VALUES (?1, 'old.pdf', 'application/pdf', 5, 0),
+                            (?1, 'logo.png', 'image/png', 3, 1)",
+                    [id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // The user removes the file and saves the draft.
+        core.save_draft(SaveDraftArgs {
+            draft_id: Some(id),
+            ..without_files
+        })
+        .await
+        .unwrap();
+        assert!(core.get_draft(id).await.unwrap().attachments.is_empty());
+        let parts = core
+            .db
+            .read(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT filename FROM attachments WHERE message_id = ?1 ORDER BY id",
+                )?;
+                Ok(statement
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(parts, ["logo.png"]);
     }
 
     #[tokio::test]
