@@ -7061,11 +7061,11 @@ impl Core {
             .db
             .write(move |conn| {
                 let tx = conn.transaction()?;
-                // Also a draft that the user threw away while its files
-                // were read stays as it is.
+                // Also a draft that the user changed or threw away while
+                // the files of the agent were read stays as it is.
                 if by_agent
                     && let Some(id) = in_place
-                    && repo::agent_drafts::thrown_away(&tx, id)?
+                    && !repo::agent_drafts::unchanged(&tx, id)?
                 {
                     return Err(CoreError::NotFound("draft".into()));
                 }

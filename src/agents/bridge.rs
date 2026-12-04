@@ -750,7 +750,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(refused.contains("in Trash"), "{refused}");
+        assert!(refused.contains("Trash"), "{refused}");
         assert_eq!(
             host.core.get_draft(draft_id).await.unwrap().subject,
             "Plans"

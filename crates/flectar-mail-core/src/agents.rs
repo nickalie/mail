@@ -190,22 +190,17 @@ impl Core {
 
     /// Saves a draft an agent wrote, remembering it as the agent's until
     /// someone else saves it. Saving over a draft that isn't the agent's, or
-    /// that changed since the agent's last save, fails with `NotFound`.
+    /// that changed or went to Trash or Spam since the agent's last save,
+    /// fails with `NotFound`.
     pub async fn save_agent_draft(&self, args: SaveDraftArgs, agent: String) -> Result<i64> {
         self.save_draft_as(args, Some(agent)).await
     }
 
-    /// Whether `draft_id` is a draft an agent wrote that nobody saved since.
+    /// Whether `draft_id` is a draft an agent wrote that nobody saved or
+    /// threw away since.
     pub async fn agent_draft_unchanged(&self, draft_id: i64) -> Result<bool> {
         self.db
             .read(move |conn| repo::agent_drafts::unchanged(conn, draft_id))
-            .await
-    }
-
-    /// Whether the user threw `draft_id` away, to Trash or Spam.
-    pub async fn agent_draft_thrown_away(&self, draft_id: i64) -> Result<bool> {
-        self.db
-            .read(move |conn| repo::agent_drafts::thrown_away(conn, draft_id))
             .await
     }
 
@@ -826,34 +821,24 @@ mod tests {
         assert_eq!(core.get_draft(id).await.unwrap().body_text, "Second");
 
         // The user throws it away, also while the agent reads its files.
-        let drafts = core
-            .db
+        core.db
             .write(move |conn| {
-                conn.execute(
-                    "INSERT INTO folders (id, account_id, path, role) VALUES (9, 1, 'Trash', 'trash')",
-                    [],
-                )?;
-                let drafts: i64 =
-                    conn.query_row("SELECT folder_id FROM messages WHERE id = ?1", [id], |row| {
-                        row.get(0)
-                    })?;
-                conn.execute("UPDATE messages SET folder_id = 9 WHERE id = ?1", [id])?;
-                Ok(drafts)
+                conn.execute_batch(&format!(
+                    "INSERT INTO folders (id, account_id, path, role) VALUES (9, 1, 'Trash', 'trash');
+                     INSERT INTO message_folders (message_id, folder_id) VALUES ({id}, 9);"
+                ))?;
+                Ok(())
             })
             .await
             .unwrap();
-        assert!(core.agent_draft_thrown_away(id).await.unwrap());
         let thrown = core
             .save_agent_draft(draft(Some(id), "Kept"), "Test agent".into())
             .await;
         assert!(matches!(thrown, Err(CoreError::NotFound(_))), "{thrown:?}");
         assert_eq!(core.get_draft(id).await.unwrap().body_text, "Second");
         core.db
-            .write(move |conn| {
-                conn.execute(
-                    "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
-                    [id, drafts],
-                )?;
+            .write(|conn| {
+                conn.execute("DELETE FROM message_folders WHERE folder_id = 9", [])?;
                 Ok(())
             })
             .await

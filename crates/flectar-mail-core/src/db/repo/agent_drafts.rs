@@ -39,26 +39,19 @@ pub fn forget(conn: &Connection, draft_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Whether the user threw `draft_id` away, to Trash or Spam, as a folder or
-/// a label. Agents leave such a draft alone.
-pub fn thrown_away(conn: &Connection, draft_id: i64) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
-                        WHERE m.id = ?1 AND f.role IN ('trash', 'spam'))
-             OR EXISTS (SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder_id
-                        WHERE mf.message_id = ?1 AND f.role IN ('trash', 'spam'))",
-        params![draft_id],
-        |r| r.get(0),
-    )?)
-}
-
-/// Whether `draft_id` is still a draft an agent wrote, unchanged since.
+/// Whether `draft_id` is still a draft an agent wrote, unchanged since and
+/// not thrown away to Trash or Spam, as a folder or a label.
 pub fn unchanged(conn: &Connection, draft_id: i64) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM agent_drafts d
                         JOIN messages m ON m.id = d.draft_id
                         WHERE d.draft_id = ?1 AND m.is_draft = 1
-                          AND m.date = d.saved_at)",
+                          AND m.date = d.saved_at)
+            AND NOT EXISTS (SELECT 1 FROM folders f
+                            WHERE f.role IN ('trash', 'spam')
+                              AND (f.id = (SELECT folder_id FROM messages WHERE id = ?1)
+                                   OR f.id IN (SELECT folder_id FROM message_folders
+                                               WHERE message_id = ?1)))",
         params![draft_id],
         |r| r.get(0),
     )?)
@@ -97,7 +90,6 @@ mod tests {
         record(&conn, draft, "Test agent").unwrap();
         assert!(unchanged(&conn, draft).unwrap());
         // Thrown away, as a label and then as its folder.
-        assert!(!thrown_away(&conn, draft).unwrap());
         conn.execute(
             "INSERT INTO folders (id, account_id, path, role) VALUES (9, 1, 'Trash', 'trash')",
             [],
@@ -108,12 +100,12 @@ mod tests {
             [draft],
         )
         .unwrap();
-        assert!(thrown_away(&conn, draft).unwrap());
+        assert!(!unchanged(&conn, draft).unwrap());
         conn.execute("DELETE FROM message_folders WHERE message_id = ?1", [draft])
             .unwrap();
         conn.execute("UPDATE messages SET folder_id = 9 WHERE id = ?1", [draft])
             .unwrap();
-        assert!(thrown_away(&conn, draft).unwrap());
+        assert!(!unchanged(&conn, draft).unwrap());
         // Sent, it's no draft anymore.
         conn.execute("UPDATE messages SET is_draft = 0 WHERE id = ?1", [draft])
             .unwrap();
