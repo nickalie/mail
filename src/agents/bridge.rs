@@ -1393,7 +1393,7 @@ mod tests {
         std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
         std::fs::write(&cached, "invoice").unwrap();
 
-        let mut refused = vec![
+        let refused = vec![
             json!([data_dir.join("flectar-mail.db")]),
             json!([staged]),
             json!([cached]),
@@ -1410,12 +1410,14 @@ mod tests {
             // One file of the app also stops the files of the user.
             json!([at("plan.txt"), data_dir.join("flectar-mail.db")]),
         ];
+        // A link to the data folder.
         #[cfg(unix)]
-        {
-            // A link to the data folder.
+        let refused = {
             std::os::unix::fs::symlink(&data_dir, at("mail")).unwrap();
+            let mut refused = refused;
             refused.push(json!([at("mail").join("flectar-mail.db")]));
-        }
+            refused
+        };
         for attach in &refused {
             let error = host.create(attach.clone()).await.unwrap_err();
             assert!(error.contains("keeps its own data"), "{attach}: {error}");
