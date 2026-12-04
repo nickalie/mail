@@ -719,7 +719,7 @@ mod tests {
         assert!(off.contains("Writing drafts is off"), "{off}");
     }
 
-    /// A save would bring the draft back from Trash.
+    /// Agents do not change a draft the user threw away.
     #[tokio::test(flavor = "multi_thread")]
     async fn agents_leave_their_drafts_in_trash() {
         let profile = tempfile::tempdir().unwrap();

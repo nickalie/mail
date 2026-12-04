@@ -202,6 +202,13 @@ impl Core {
             .await
     }
 
+    /// Whether the user threw `draft_id` away, to Trash or Spam.
+    pub async fn agent_draft_thrown_away(&self, draft_id: i64) -> Result<bool> {
+        self.db
+            .read(move |conn| repo::agent_drafts::thrown_away(conn, draft_id))
+            .await
+    }
+
     /// Tells if `path`, with its links resolved, is in a folder where Flectar
     /// Mail keeps mail, keys and settings. Agents cannot attach those files.
     pub async fn keeps_file(&self, path: &Path) -> bool {
@@ -817,6 +824,40 @@ mod tests {
         assert_eq!(again, id, "saved in place");
         assert!(core.agent_draft_unchanged(id).await.unwrap());
         assert_eq!(core.get_draft(id).await.unwrap().body_text, "Second");
+
+        // The user throws it away, also while the agent reads its files.
+        let drafts = core
+            .db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO folders (id, account_id, path, role) VALUES (9, 1, 'Trash', 'trash')",
+                    [],
+                )?;
+                let drafts: i64 =
+                    conn.query_row("SELECT folder_id FROM messages WHERE id = ?1", [id], |row| {
+                        row.get(0)
+                    })?;
+                conn.execute("UPDATE messages SET folder_id = 9 WHERE id = ?1", [id])?;
+                Ok(drafts)
+            })
+            .await
+            .unwrap();
+        assert!(core.agent_draft_thrown_away(id).await.unwrap());
+        let thrown = core
+            .save_agent_draft(draft(Some(id), "Kept"), "Test agent".into())
+            .await;
+        assert!(matches!(thrown, Err(CoreError::NotFound(_))), "{thrown:?}");
+        assert_eq!(core.get_draft(id).await.unwrap().body_text, "Second");
+        core.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
+                    [id, drafts],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         // The user saves it from the composer: from now on it's theirs, even
         // for a save the agent started before.

@@ -7061,6 +7061,14 @@ impl Core {
             .db
             .write(move |conn| {
                 let tx = conn.transaction()?;
+                // Also a draft that the user threw away while its files
+                // were read stays as it is.
+                if by_agent
+                    && let Some(id) = in_place
+                    && repo::agent_drafts::thrown_away(&tx, id)?
+                {
+                    return Err(CoreError::NotFound("draft".into()));
+                }
 
                 let mail_protocol: MailProtocol = tx.query_row(
                     "SELECT mail_protocol FROM accounts WHERE id = ?1",

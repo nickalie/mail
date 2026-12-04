@@ -21,7 +21,7 @@ use flectar_mail_core::{
     models::{
         ActionKind, ActionParams, ActionTarget, Address, AgentAccess, AgentOutcome, FolderInfo,
         MailProtocol, MessageCursor, MessageDetail, MessageSearchCursor, MessageSummary,
-        PerformActionArgs, SaveDraftArgs, now_ms, roles,
+        PerformActionArgs, SaveDraftArgs, now_ms,
     },
 };
 use serde_json::{Map, Value, json};
@@ -1246,12 +1246,9 @@ async fn update_draft(
     if scope.account(draft.account_id).is_none() {
         return Err(Failure::Refused(NOT_SHARED.to_owned()));
     }
-    // A save would bring back a draft the user threw away.
-    let folder_ids = core.agent_folder_ids(draft_id).await?;
-    if core.list_folders(None).await?.iter().any(|folder| {
-        folder_ids.contains(&folder.id)
-            && matches!(folder.role.as_deref(), Some(roles::TRASH | roles::SPAM))
-    }) {
+    // The user threw this draft away, so agents leave it alone. On Gmail
+    // and JMAP a save would also bring it back.
+    if core.agent_draft_thrown_away(draft_id).await? {
         return Err(Failure::Refused(DRAFT_IN_TRASH.to_owned()));
     }
     if let Some(to) = arguments.addresses("to")? {

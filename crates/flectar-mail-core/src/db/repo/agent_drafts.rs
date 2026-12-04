@@ -1,6 +1,8 @@
 //! Drafts AI agents wrote through the local MCP server (#237), so an agent
 //! can change its own draft but never one the user wrote or edited since.
 //! `Core::save_draft_as` records and forgets them in its save transaction.
+//! `saved_at` is the date of the draft after the save of the agent, or after
+//! the last Gmail sync of the same Gmail message.
 use crate::error::Result;
 use rusqlite::{Connection, params};
 
@@ -35,6 +37,19 @@ pub fn forget(conn: &Connection, draft_id: i64) -> Result<()> {
         params![draft_id],
     )?;
     Ok(())
+}
+
+/// Whether the user threw `draft_id` away, to Trash or Spam, as a folder or
+/// a label. Agents leave such a draft alone.
+pub fn thrown_away(conn: &Connection, draft_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
+                        WHERE m.id = ?1 AND f.role IN ('trash', 'spam'))
+             OR EXISTS (SELECT 1 FROM message_folders mf JOIN folders f ON f.id = mf.folder_id
+                        WHERE mf.message_id = ?1 AND f.role IN ('trash', 'spam'))",
+        params![draft_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether `draft_id` is still a draft an agent wrote, unchanged since.
@@ -81,6 +96,24 @@ mod tests {
         // The agent's next save takes it back.
         record(&conn, draft, "Test agent").unwrap();
         assert!(unchanged(&conn, draft).unwrap());
+        // Thrown away, as a label and then as its folder.
+        assert!(!thrown_away(&conn, draft).unwrap());
+        conn.execute(
+            "INSERT INTO folders (id, account_id, path, role) VALUES (9, 1, 'Trash', 'trash')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_folders (message_id, folder_id) VALUES (?1, 9)",
+            [draft],
+        )
+        .unwrap();
+        assert!(thrown_away(&conn, draft).unwrap());
+        conn.execute("DELETE FROM message_folders WHERE message_id = ?1", [draft])
+            .unwrap();
+        conn.execute("UPDATE messages SET folder_id = 9 WHERE id = ?1", [draft])
+            .unwrap();
+        assert!(thrown_away(&conn, draft).unwrap());
         // Sent, it's no draft anymore.
         conn.execute("UPDATE messages SET is_draft = 0 WHERE id = ?1", [draft])
             .unwrap();

@@ -1145,7 +1145,8 @@ withheld, and passwords, sign-in tokens and keys never reach an agent.
 
 With Write drafts on, agents can also save plain-text drafts, new messages or
 replies, in Drafts for you to check and send yourself. An agent can change its
-own draft until you edit it, and never anyone else's.
+own draft until you edit it or move it to Trash or Spam, and never anyone
+else's.
 
 An agent can attach files from your computer to its own draft, and remove them.
 A draft can hold 32 files, and 25 MB in all. The agent gives the path of a file,
