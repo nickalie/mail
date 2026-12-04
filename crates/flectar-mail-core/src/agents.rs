@@ -203,7 +203,8 @@ impl Core {
     }
 
     /// Tells if `path`, with its links resolved, is in a folder where Flectar
-    /// Mail keeps mail, keys and settings. Agents cannot attach those files.
+    /// Mail keeps mail, keys and settings. Agents cannot attach those files,
+    /// and cannot save files there.
     pub async fn keeps_file(&self, path: &Path) -> bool {
         for folder in [&self.paths.data_dir, &self.paths.cache_dir] {
             if let Ok(folder) = tokio::fs::canonicalize(folder).await

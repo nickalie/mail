@@ -340,14 +340,22 @@ impl DocumentProvider for DesktopDocuments {
             let Some(file) = dialog.file_dialog().set_file_name(name).save_file().await else {
                 return Ok(false);
             };
-            flectar_mail_core::files::save_cached_file(&path, file.path())
-                .await
-                .map_err(|e| e.to_string())?;
-            #[cfg(windows)]
-            mark_of_the_web(file.path());
+            save_copy(&path, file.path()).await?;
             Ok(true)
         })
     }
+}
+
+/// Saves a copy of `source` as the new file `destination`, marked as
+/// downloaded. Never replaces a file.
+#[cfg(desktop)]
+pub(crate) async fn save_copy(source: &Path, destination: &Path) -> Result<(), String> {
+    flectar_mail_core::files::save_cached_file(source, destination)
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    mark_of_the_web(destination);
+    Ok(())
 }
 
 /// Marks a saved file as downloaded from the internet, the way browsers mark

@@ -78,7 +78,7 @@ export component AgentAccessPage inherits VerticalLayout {
         SettingsSwitchRow {
             compact: root.compact;
             title: @tr("Let AI agents read your mail");
-            description: @tr("Agents can read the accounts and folders you choose, your contacts and your calendars, and nothing more unless you allow it below.");
+            description: @tr("Agents can read the accounts and folders you choose, your contacts and your calendars, and save attachments on your computer. They can do nothing more unless you allow it below.");
             checked <=> AgentAccess.enabled;
             title-color: root.body-text;
             description-color: root.faint-text;

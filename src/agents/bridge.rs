@@ -21,7 +21,7 @@ use rmcp::{
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 /// How long a tool call may take in the app.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 const NOT_REACHABLE: &str = "Flectar Mail isn't running, or agent access is off. Open Flectar \
 Mail and turn on AI agents in Settings, then try again.";
@@ -1563,6 +1563,277 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated["attachments"], json!(["plan.txt"]));
+    }
+
+    /// A folder of the user that is not hidden. The folders for temporary
+    /// files have hidden names, or are in AppData.
+    fn visible_folder() -> tempfile::TempDir {
+        let mut folder = tempfile::Builder::new();
+        folder.prefix("archive-");
+        if cfg!(windows) {
+            folder.tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
+        } else {
+            folder.tempdir().unwrap()
+        }
+    }
+
+    /// A PDF with each byte, and with line ends that a text copy changes.
+    fn invoice() -> Vec<u8> {
+        let mut bytes = b"%PDF-1.7\r\n\n\r".to_vec();
+        bytes.extend(0..=u8::MAX);
+        bytes.extend(b"\r\n%%EOF\n");
+        bytes
+    }
+
+    /// Receives a message with `text` and the PDF, and returns its id.
+    async fn receive_invoice(host: &mut DraftingHost, subject: &str, text: &str) -> i64 {
+        use base64::Engine;
+        use flectar_mail_core::mail_import::{
+            ChosenFile, Destination, MailImportProgress, MailImportRequest, scan_files,
+        };
+
+        let mail = tempfile::tempdir().unwrap();
+        let path = mail.path().join("message.eml");
+        let pdf = base64::engine::general_purpose::STANDARD.encode(invoice());
+        std::fs::write(
+            &path,
+            format!(
+                "From: Billing <billing@supplier.example>\r\n\
+                 To: alex@example.com\r\n\
+                 Subject: {subject}\r\n\
+                 Date: Fri, 20 Nov 2026 10:00:00 +0000\r\n\
+                 Message-ID: <{subject}@supplier.example>\r\n\
+                 MIME-Version: 1.0\r\n\
+                 Content-Type: multipart/mixed; boundary=part\r\n\r\n\
+                 --part\r\nContent-Type: text/plain\r\n\r\n{text}\r\n\
+                 --part\r\nContent-Type: application/pdf; name=invoice.pdf\r\n\
+                 Content-Disposition: attachment; filename=invoice.pdf\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{pdf}\r\n--part--\r\n"
+            ),
+        )
+        .unwrap();
+        let source = scan_files(&[ChosenFile {
+            path,
+            name: "message.eml".into(),
+        }])
+        .unwrap();
+        let (progress, _) = tokio::sync::watch::channel(MailImportProgress::default());
+        let report = host
+            .core
+            .import_mail(
+                MailImportRequest {
+                    folders: (0..source.folders.len()).collect(),
+                    source,
+                    destination: Destination::Local,
+                    parent_folder: None,
+                    loose_folder_name: "Invoices".into(),
+                    own_addresses: Vec::new(),
+                },
+                progress,
+                Arc::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.imported, 1);
+        let listed = host
+            .call("list_messages", json!({ "folder_id": report.folders[0] }))
+            .await
+            .unwrap();
+        listed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["subject"] == subject)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    /// The id of the only attachment, as an agent reads it.
+    async fn attachment_id(host: &mut DraftingHost, message_id: i64) -> i64 {
+        let read = host
+            .call("read_message", json!({ "message_id": message_id }))
+            .await
+            .unwrap();
+        let id = read["attachments"][0]["id"].as_i64().unwrap();
+        let text = read["text"].as_str().unwrap();
+        assert!(text.contains(&format!("id {id})")), "{text}");
+        id
+    }
+
+    fn names_in(folder: &std::path::Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_the_attachments_of_messages() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
+        let id = attachment_id(&mut host, message_id).await;
+        assert_eq!(attachment_id(&mut host, message_id).await, id);
+
+        let path = archive.path().join("2026-11 invoice.pdf");
+        let arguments = json!({ "message_id": message_id, "attachment_id": id, "path": path });
+        let saved = host
+            .call("save_attachment", arguments.clone())
+            .await
+            .unwrap();
+        assert_eq!(saved["path"], json!(path));
+        assert_eq!(saved["size"], invoice().len());
+        assert_eq!(std::fs::read(&path).unwrap(), invoice());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0);
+        }
+        let activity = host.core.agent_activity(1).await.unwrap();
+        assert_eq!(activity[0].tool, "save_attachment");
+        assert_eq!(
+            activity[0].outcome,
+            flectar_mail_core::models::AgentOutcome::Done
+        );
+
+        // A second call does not change the file that is there.
+        std::fs::write(&path, "the user's notes").unwrap();
+        let exists = host.call("save_attachment", arguments).await.unwrap_err();
+        assert!(exists.contains("already a file"), "{exists}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"the user's notes");
+        assert_eq!(names_in(archive.path()), ["2026-11 invoice.pdf"]);
+    }
+
+    /// An agent can save an attachment only where `read_message` shows it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_cannot_save_the_attachments_of_messages_they_cannot_read() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let encrypted = "-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA\r\n-----END PGP MESSAGE-----";
+        let encrypted = receive_invoice(&mut host, "Secret", encrypted).await;
+        let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
+        let encrypted_id = attachment_id(&mut host, encrypted).await;
+        let id = attachment_id(&mut host, message_id).await;
+        let path = archive.path().join("invoice.pdf");
+        let save = |message_id: i64, attachment_id: i64| json!({ "message_id": message_id, "attachment_id": attachment_id, "path": path });
+
+        let error = host
+            .call("save_attachment", save(encrypted, encrypted_id))
+            .await
+            .unwrap_err();
+        assert!(error.contains("end-to-end encrypted"), "{error}");
+        // The id of an attachment works only with its own message.
+        for unknown in [encrypted_id, 9999] {
+            let error = host
+                .call("save_attachment", save(message_id, unknown))
+                .await
+                .unwrap_err();
+            assert!(error.contains("no attachment with id"), "{error}");
+        }
+
+        let read = host
+            .call("read_message", json!({ "message_id": message_id }))
+            .await
+            .unwrap();
+        let account_id = read["account_id"].as_i64().unwrap();
+        let folders = host
+            .call("list_folders", json!({ "account_id": account_id }))
+            .await
+            .unwrap();
+        let folders = folders["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|folder| folder["id"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        for hide_account in [false, true] {
+            let folders = folders.clone();
+            host.core
+                .update_agent_access(move |access| {
+                    if hide_account {
+                        access.hidden_folders.clear();
+                        access.hidden_accounts = vec![account_id];
+                    } else {
+                        access.hidden_folders = folders;
+                    }
+                })
+                .await
+                .unwrap();
+            let unread = host
+                .call("read_message", json!({ "message_id": message_id }))
+                .await
+                .unwrap_err();
+            let refused = host
+                .call("save_attachment", save(message_id, id))
+                .await
+                .unwrap_err();
+            assert!(refused.contains("isn't available to agents"), "{refused}");
+            assert_eq!(refused, unread);
+            let activity = host.core.agent_activity(1).await.unwrap();
+            assert_eq!(activity[0].tool, "save_attachment");
+            assert_eq!(
+                activity[0].outcome,
+                flectar_mail_core::models::AgentOutcome::Refused
+            );
+        }
+        assert!(names_in(archive.path()).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_attachments_only_as_new_files_in_visible_folders() {
+        let profile = visible_folder();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
+        let id = attachment_id(&mut host, message_id).await;
+        let at = |name: &str| archive.path().join(name);
+        std::fs::create_dir(at("2026")).unwrap();
+        std::fs::create_dir(at(".config")).unwrap();
+        std::fs::write(at("notes.txt"), "notes").unwrap();
+
+        let cases = vec![
+            ("invoice.pdf".into(), "isn't the absolute path"),
+            (at("missing").join("invoice.pdf"), "There's no folder at"),
+            (at("notes.txt").join("invoice.pdf"), "There's no folder at"),
+            (at("2026"), "is a folder"),
+            (at("2025").join(""), "is a folder"),
+            (profile.path().join("invoice.pdf"), "keeps its own data"),
+            (at(".config").join("invoice.pdf"), "Hidden files"),
+            (at(".bashrc"), "Hidden files"),
+            (
+                at("2026").join("..").join(".config").join("invoice.pdf"),
+                "Hidden files",
+            ),
+        ];
+        #[cfg(unix)]
+        let cases = {
+            std::os::unix::fs::symlink(at(".config"), at("settings")).unwrap();
+            std::os::unix::fs::symlink(at("2026").join("new.pdf"), at("link.pdf")).unwrap();
+            let mut cases = cases;
+            cases.push((at("settings").join("invoice.pdf"), "Hidden files"));
+            cases.push((at("link.pdf"), "already a file"));
+            cases
+        };
+        let before = names_in(archive.path());
+        for (path, reason) in cases {
+            let error = host
+                .call(
+                    "save_attachment",
+                    json!({ "message_id": message_id, "attachment_id": id, "path": path }),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.contains(reason), "{path:?}: {error}");
+        }
+        assert_eq!(names_in(archive.path()), before);
+        assert!(names_in(&at("2026")).is_empty());
+        assert!(names_in(&at(".config")).is_empty());
     }
 
     #[tokio::test]

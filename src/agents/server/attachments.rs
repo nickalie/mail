@@ -13,7 +13,7 @@ use std::{
 };
 
 /// The text that the Flatpak adds when it does not find a file.
-const SANDBOXED: &str = if cfg!(feature = "flatpak") {
+pub(super) const SANDBOXED: &str = if cfg!(feature = "flatpak") {
     " Flectar Mail runs in a sandbox, and sees only the folders the user shares with it."
 } else {
     ""
@@ -125,8 +125,8 @@ pub(super) fn summary(what: &str, names: &[impl AsRef<str>]) -> String {
     format!(" {what} {}.", names.join(", "))
 }
 
-/// The file at `path`, checked.
-async fn local_file(core: &Core, path: &str) -> Result<DraftAttachmentIn, Failure> {
+/// `path`, when it is the absolute path of a place on this computer.
+pub(super) fn path_on_this_computer(path: &str) -> Result<&Path, Failure> {
     let given = Path::new(path);
     // On Windows, the user signs in to a server when the app opens its path.
     let on_a_server = matches!(
@@ -139,6 +139,12 @@ async fn local_file(core: &Core, path: &str) -> Result<DraftAttachmentIn, Failur
             "{path} isn't the absolute path of a file on this computer."
         )));
     }
+    Ok(given)
+}
+
+/// The file at `path`, checked.
+async fn local_file(core: &Core, path: &str) -> Result<DraftAttachmentIn, Failure> {
+    let given = path_on_this_computer(path)?;
     let unreadable =
         |error: std::io::Error| Failure::Failed(format!("Flectar Mail can't read {path}: {error}"));
     // The draft shows the name of the file itself, not the name of a link to it.

@@ -1154,14 +1154,22 @@ stays off until you turn it on. The agent's app starts `flectar-mail mcp`, which
 Flectar Mail while it runs, so mail still syncs in one place.
 
 Agents can list your accounts, folders and labels, list and search messages,
-read messages and conversations as plain text, search contacts and list
-calendar events, and nothing more unless you allow it. You choose which
+read messages and conversations as plain text, save attachments, search contacts
+and list calendar events, and nothing more unless you allow it. You choose which
 accounts they can read, mail imported to this device among them, and for each
 account which folders. Spam and Trash stay out until you add them, since junk
 mail is where hostile instructions are most likely to hide. A message stays
 out when any folder or label it's in is hidden from agents, even if it's also
 in one they can read, such as Gmail's All Mail. Encrypted messages are
 withheld, and passwords, sign-in tokens and keys never reach an agent.
+
+An agent can save an attachment of a message it can read as a new file on your
+computer, for example to file invoices. It gives the path, and Flectar Mail
+never replaces a file there. It doesn't save in hidden folders, in the folders
+where apps keep their settings, or in its own. The attachments of drafts and
+encrypted messages are withheld. A saved file comes from the sender, so examine
+it before you open it. The Flatpak can save only in folders that you share with
+it.
 
 With Write drafts on, agents can also save plain-text drafts, new messages or
 replies, in Drafts for you to check and send yourself. An agent can change its
