@@ -16,6 +16,18 @@ pub fn record(conn: &Connection, draft_id: i64, agent: &str) -> Result<()> {
     Ok(())
 }
 
+/// Keeps `draft_id` the agent's after sync gave the same message another
+/// date. The server dates a draft by its upload, not by the local save.
+pub fn redate(conn: &Connection, draft_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE agent_drafts
+         SET saved_at = (SELECT date FROM messages WHERE id = ?1)
+         WHERE draft_id = ?1",
+        params![draft_id],
+    )?;
+    Ok(())
+}
+
 /// Forgets `draft_id` as an agent's, once someone else saved it.
 pub fn forget(conn: &Connection, draft_id: i64) -> Result<()> {
     conn.execute(

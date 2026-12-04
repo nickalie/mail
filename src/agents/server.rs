@@ -21,7 +21,7 @@ use flectar_mail_core::{
     models::{
         ActionKind, ActionParams, ActionTarget, Address, AgentAccess, AgentOutcome, FolderInfo,
         MailProtocol, MessageCursor, MessageDetail, MessageSearchCursor, MessageSummary,
-        PerformActionArgs, SaveDraftArgs, now_ms,
+        PerformActionArgs, SaveDraftArgs, now_ms, roles,
     },
 };
 use serde_json::{Map, Value, json};
@@ -65,6 +65,8 @@ const ON_DEVICE_CANT_SEND: &str = "Mail on this device is answered from an email
 Pass the account_id of one agents can read.";
 const NOT_AGENTS_DRAFT: &str = "Agents can change only their own drafts, and only until the \
 user changes them. Write a new draft instead.";
+const DRAFT_IN_TRASH: &str = "The draft is in Trash or Spam, so agents can't change it. Write a \
+new draft instead.";
 const NOT_SHARED: &str = "That isn't available to agents. The user chooses what agents can read in Flectar Mail's \
      Settings.";
 
@@ -1243,6 +1245,14 @@ async fn update_draft(
     let mut draft = core.get_draft(draft_id).await?;
     if scope.account(draft.account_id).is_none() {
         return Err(Failure::Refused(NOT_SHARED.to_owned()));
+    }
+    // A save would bring back a draft the user threw away.
+    let folder_ids = core.agent_folder_ids(draft_id).await?;
+    if core.list_folders(None).await?.iter().any(|folder| {
+        folder_ids.contains(&folder.id)
+            && matches!(folder.role.as_deref(), Some(roles::TRASH | roles::SPAM))
+    }) {
+        return Err(Failure::Refused(DRAFT_IN_TRASH.to_owned()));
     }
     if let Some(to) = arguments.addresses("to")? {
         draft.to = to;
