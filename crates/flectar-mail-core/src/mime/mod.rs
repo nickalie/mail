@@ -930,7 +930,27 @@ pub fn decode_attachment_section(mime_header: &[u8], encoded_body: &[u8]) -> Res
     let msg = mail_parser::MessageParser::default()
         .parse(&raw)
         .ok_or_else(|| CoreError::Mime("unparseable attachment MIME section".into()))?;
-    Ok(msg.root_part().contents().to_vec())
+    Ok(attachment_bytes(&msg, msg.root_part()))
+}
+
+/// The bytes of the file that `part` of `message` carries. The parser changes
+/// text to UTF-8, but a file keeps the charset that its sender gave it.
+fn attachment_bytes(message: &mail_parser::Message, part: &mail_parser::MessagePart) -> Vec<u8> {
+    use mail_parser::{Encoding, PartType, parsers::MessageStream};
+
+    if !matches!(part.body, PartType::Text(_) | PartType::Html(_)) {
+        return part.contents().to_vec();
+    }
+    let body = message
+        .raw_message
+        .get(part.offset_body as usize..part.offset_end as usize)
+        .unwrap_or_default();
+    let mut stream = MessageStream::new(body);
+    match part.encoding {
+        Encoding::None => body.to_vec(),
+        Encoding::Base64 => stream.decode_base64_mime(b"").1.into_owned(),
+        Encoding::QuotedPrintable => stream.decode_quoted_printable_mime(b"").1.into_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -1353,6 +1373,53 @@ mod selective_section_tests {
         )
         .unwrap();
         assert_eq!(bytes, vec![0, 1, 2, 255]);
+    }
+
+    #[test]
+    fn text_attachments_keep_their_charset() {
+        // "Счёт" in windows-1251, below a declaration that names it.
+        let file = b"<?xml version=\"1.0\" encoding=\"windows-1251\"?>\r\n<a>\xd1\xf7\xb8\xf2</a>";
+        let base64 = base64_lines(file).into_bytes();
+        let quoted =
+            b"<?xml version=3D\"1.0\" encoding=3D\"windows-1251\"?>\r\n<a>=D1=F7=\r\n=B8=F2</a>";
+        for content_type in ["text/xml", "text/xml; charset=windows-1251", "text/html"] {
+            for (encoding, body) in [
+                ("8bit", file.as_slice()),
+                ("base64", base64.as_slice()),
+                ("quoted-printable", quoted.as_slice()),
+            ] {
+                let header = format!(
+                    "Content-Type: {content_type}\r\n\
+                     Content-Disposition: attachment; filename=invoice.xml\r\n\
+                     Content-Transfer-Encoding: {encoding}\r\n\r\n"
+                );
+                let case = format!("{content_type}, {encoding}");
+                assert_eq!(
+                    decode_attachment_section(header.as_bytes(), body).unwrap(),
+                    file,
+                    "{case}"
+                );
+
+                let mixed = |boundary: &str, part: &[u8]| {
+                    let mut raw = format!(
+                        "Subject: Invoice\r\nMIME-Version: 1.0\r\n\
+                         Content-Type: multipart/mixed; boundary={boundary}\r\n\r\n\
+                         --{boundary}\r\nContent-Type: text/plain\r\n\r\nHello.\r\n\
+                         --{boundary}\r\n"
+                    )
+                    .into_bytes();
+                    raw.extend_from_slice(part);
+                    raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                    raw
+                };
+                let message = mixed("inner", &[header.as_bytes(), body].concat());
+                assert_eq!(extract_attachment(&message, "0").unwrap().0, file, "{case}");
+                // The file of a message inside this one.
+                let forwarded = [b"Content-Type: message/rfc822\r\n\r\n", &message[..]].concat();
+                let outer = mixed("outer", &forwarded);
+                assert_eq!(extract_attachment(&outer, "0.0").unwrap().0, file, "{case}");
+            }
+        }
     }
 }
 
@@ -3721,7 +3788,7 @@ pub fn extract_attachment(raw: &[u8], part_id: &str) -> Result<(Vec<u8>, Option<
             .ok_or_else(|| CoreError::NotFound("attachment".into()))?;
         if indexes.peek().is_none() {
             return Ok((
-                part.contents().to_vec(),
+                attachment_bytes(message, part),
                 part.attachment_name().map(|s| s.to_string()),
             ));
         }
