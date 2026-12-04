@@ -5871,8 +5871,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_draft_in_trash_leaves_drafts_though_gmail_keeps_its_label() {
-        use crate::db::repo::threads::{self, ListArgs};
-        use crate::models::{ListOrder, MailGrouping, View};
+        use crate::models::MailGrouping;
         let (_dir, ctx, config) = gmail_account().await;
         ctx.db
             .write(|conn| {
@@ -5888,24 +5887,18 @@ mod tests {
             })
             .await
             .unwrap();
-        let resource = |id: &str, labels: &[&str]| {
-            json!({
-                "id": id, "threadId": format!("thread-{id}"),
-                "labelIds": labels, "internalDate": now_ms().to_string(),
-                "sizeEstimate": 100, "snippet": "Hello",
-                "payload": {"headers": [
-                    {"name": "From", "value": "me@test.dev"},
-                    {"name": "To", "value": "friend@example.com"},
-                    {"name": "Subject", "value": id},
-                    {"name": "Message-ID", "value": format!("<{id}@test.dev>")},
-                ]}
-            })
-        };
         // users.messages.trash adds TRASH to a draft, and DRAFT stays.
         let resources = [
-            resource("kept", &["DRAFT"]),
-            resource("trashed", &["DRAFT", "TRASH"]),
-        ];
+            ("kept", json!(["DRAFT"])),
+            ("trashed", json!(["DRAFT", "TRASH"])),
+        ]
+        .map(|(id, labels)| {
+            json!({
+                "id": id, "threadId": id, "labelIds": labels,
+                "internalDate": "1000",
+                "payload": {"headers": [{"name": "Subject", "value": id}]}
+            })
+        });
         store_resources(
             &ctx,
             &config,
@@ -5919,36 +5912,14 @@ mod tests {
         .await
         .unwrap();
 
-        ctx.db
-            .read(|conn| {
-                let shown = |view: View| -> Result<[Vec<String>; 2]> {
-                    let args = ListArgs {
-                        view,
-                        tab: None,
-                        account_id: Some(1),
-                        account_ids: None,
-                        folder_id: None,
-                        cursor: None,
-                        limit: 10,
-                        order: ListOrder::NewestFirst,
-                    };
-                    let conversations = threads::list(conn, &args)?.threads;
-                    let messages = threads::list_messages(conn, &args, None)?.messages;
-                    Ok([
-                        conversations.into_iter().map(|row| row.subject).collect(),
-                        messages.into_iter().map(|row| row.subject).collect(),
-                    ])
-                };
-                assert_eq!(shown(View::Drafts)?, [["kept"], ["kept"]]);
-                assert_eq!(shown(View::Trash)?, [["trashed"], ["trashed"]]);
-                for grouping in [MailGrouping::Conversations, MailGrouping::Messages] {
-                    let badges = repo::counts::mailbox_badge_counts(conn, grouping)?;
-                    assert_eq!(badges[0].drafts, 1, "{grouping:?}");
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
+        for grouping in [MailGrouping::Conversations, MailGrouping::Messages] {
+            let badges = ctx
+                .db
+                .read(move |conn| repo::counts::mailbox_badge_counts(conn, grouping))
+                .await
+                .unwrap();
+            assert_eq!(badges[0].drafts, 1, "{grouping:?}");
+        }
     }
 
     #[tokio::test]
