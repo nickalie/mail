@@ -691,6 +691,15 @@ original's images, and a message edited as new keeps its images and
 formatting, also when another app wrote it. Images and attachments can take up
 to 25 MB in all, the size most mail servers accept.
 
+A click on an attached file, or Enter when it has the focus, opens it in the
+app your system opens that type of file with. This works in a draft and in a
+message you read. In a message, **Preview** beside a PDF, a picture or a text
+file shows it in Flectar Mail, and **Download** saves it. A file that can run
+code, such as a program, a script or an installer, asks first and names its
+type, and so does a file marked as a program. If no app opens the file, a
+message says why. On phones, a click on a message's file shows its preview or
+downloads it.
+
 A selected image gets a bar of its own. **Size** makes it small, medium or large,
 or its own size again, and only changes how wide it shows, so the file goes
 out as it is. **Alt text** gives the words screen readers read in its place,

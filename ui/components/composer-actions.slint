@@ -654,6 +654,8 @@ export component ComposerAttachments inherits Rectangle {
     in property <color> subtle-border-color;
     callback remove-attachment(int);
     callback remove-link(int);
+    // Opens an attached file in the app the system opens its type with.
+    callback open-attachment(int);
     // Chips hold a name and a detail line; both grow with the platform font.
     private property <length> chip-growth: max(16px, attachment-name-probe.preferred-height)
         + max(13px, attachment-detail-probe.preferred-height) - 29px;
@@ -692,9 +694,40 @@ export component ComposerAttachments inherits Rectangle {
                         width: 194px;
                         height: 36px + root.chip-growth;
                         border-radius: LayoutMetrics.corner-base * 0.7;
-                        border-width: 1px;
-                        border-color: root.subtle-border-color;
-                        background: root.background-color;
+                        border-width: attachment-focus.focus-visible ? 2px : 1px;
+                        border-color: attachment-focus.focus-visible ? root.accent-color : root.subtle-border-color;
+                        background: attachment-hit.has-hover ? root.control-hover-color : root.background-color;
+
+                        // A click, Enter or Space opens the file in the app the
+                        // system opens its type with. The remove button stays apart.
+                        attachment-focus := FocusVisibleScope {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width - 30px;
+                            height: parent.height;
+                            key-pressed(event) => {
+                                if event.text == Key.Return || event.text == Key.Space {
+                                    root.open-attachment(index);
+                                    return accept;
+                                }
+                                reject
+                            }
+                            attachment-hit := TouchArea {
+                                accessible-role: button;
+                                accessible-label: attachment.name;
+                                accessible-description: attachment.detail;
+                                accessible-action-default => {
+                                    attachment-focus.focus();
+                                    root.open-attachment(index);
+                                }
+                                clicked => {
+                                    attachment-focus.focus();
+                                    attachment-focus.pointer-activated();
+                                    root.open-attachment(index);
+                                }
+                                mouse-cursor: pointer;
+                            }
+                        }
 
                         Image {
                             x: 17px - self.width / 2;

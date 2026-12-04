@@ -8,6 +8,7 @@ import { BoundReadingPane, ReaderUi } from "reader-ui.slint";
 import { ActionTooltipLayer } from "components/tooltip-bubble.slint";
 import { ConfirmationDialog } from "components/confirmation-dialog.slint";
 import { AttachmentPreviewDialog } from "dialogs/attachment-preview-dialog.slint";
+import { AttachmentOpenDialog } from "dialogs/attachment-open-dialog.slint";
 import { BlockSenderDialog } from "dialogs/block-sender-dialog.slint";
 import { MoveDialog, MovePickerUi } from "dialogs/move-dialog.slint";
 import { UnsubscribeDialog } from "dialogs/unsubscribe-dialog.slint";
@@ -82,7 +83,7 @@ export component ReaderWindow inherits Window {
             if event.text == Key.Escape && !EmailReader.find-open && !ReaderUi.has_selection
                 && !EmailReader.caret-mode && !ReaderUi.rendering_info_open && !root.trash-delete-open
                 && !MovePickerUi.open && !WhenUi.open && Unsubscribe.stage == "" && BlockSender.stage == ""
-                && !MailAttachments.open && !AccountMailPreferences.reader-open {
+                && !MailAttachments.open && !MailAttachments.open-confirmation && MailAttachments.open-error == "" && !AccountMailPreferences.reader-open {
                 root.request-close();
                 return accept;
             }
@@ -181,6 +182,12 @@ export component ReaderWindow inherits Window {
     AttachmentPreviewDialog {
         width: parent.width;
         height: parent.height;
+    }
+
+    AttachmentOpenDialog {
+        width: parent.width;
+        height: parent.height;
+        z: 2100;
     }
 
     OpenPgpReader {

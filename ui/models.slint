@@ -768,5 +768,17 @@ export global MailAttachments {
     in-out property <int> page: 0;
     in-out property <int> pages: 0;
     in-out property <int> revision: 0;
+    // The file that opens in another app: its id while it gets ready, and
+    // its name. A file that can run code asks first, naming its type, such
+    // as ".exe", or "" for a file marked as a program. A file that did not
+    // open says why.
+    in-out property <string> opening;
+    in-out property <string> open-name;
+    in-out property <bool> open-confirmation: false;
+    in-out property <string> open-type;
+    in-out property <string> open-error;
+    // Commands: "open", "preview", "download" and "thumbnail" with a file's
+    // id; "open-confirmed", "open-download", "open-cancelled", "page",
+    // "download-current" and "close".
     callback command(string, string);
 }

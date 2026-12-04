@@ -1602,7 +1602,7 @@ export component MailReadingPane inherits FocusScope {
                                                 model-titles: MailAttachments.names;
                                                 activated(id, index) => {
                                                     let attachment = MailAttachments.rows[index];
-                                                    MailAttachments.command(attachment.previewable ? "preview" : "download", attachment.id);
+                                                    MailAttachments.command("open", attachment.id);
                                                 }
                                             }
                                         }
@@ -2131,7 +2131,7 @@ export component MailReadingPane inherits FocusScope {
                                             horizontal-stretch: 1;
                                             key-pressed(event) => {
                                                 if event.text == Key.Return || event.text == Key.Space {
-                                                    MailAttachments.command(attachment.previewable ? "preview" : "download", attachment.id); return accept;
+                                                    MailAttachments.command("open", attachment.id); return accept;
                                                 }
                                                 reject
                                             }
@@ -2187,29 +2187,40 @@ export component MailReadingPane inherits FocusScope {
                                                     y: 1px + root.attachment-name-line;
                                                     width: max(0px, parent.width - self.x - 6px);
                                                     height: root.attachment-detail-line;
-                                                    text: attachment.detail;
+                                                    // The file can take a moment to download before it opens.
+                                                    text: MailAttachments.opening == attachment.id ? @tr("Opening…") : attachment.detail;
                                                     color: root.secondary-text;
                                                     font-size: TypeScale.caption;
                                                     overflow: elide;
                                                     vertical-alignment: center;
                                                 }
 
+                                                // A click opens the file in the app the system
+                                                // opens its type with.
                                                 attachment-hit := TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: attachment.name;
                                                     accessible-description: attachment.detail;
                                                     accessible-action-default => {
                                                         attachment-focus.focus();
-                                                        MailAttachments.command(attachment.previewable ? "preview" : "download", attachment.id);
+                                                        MailAttachments.command("open", attachment.id);
                                                     }
                                                     clicked => {
                                                         attachment-focus.focus();
                                                         attachment-focus.pointer-activated();
-                                                        MailAttachments.command(attachment.previewable ? "preview" : "download", attachment.id);
+                                                        MailAttachments.command("open", attachment.id);
                                                     }
                                                     mouse-cursor: pointer;
                                                 }
                                             }
+                                        }
+                                        if attachment.previewable : ToolbarIconButton {
+                                            compact: root.compact;
+                                            icon: @image-url("../icons/lucide/outline/eye.svg");
+                                            icon-color: AppTheme.secondary;
+                                            tooltip-text: @tr("Preview");
+                                            accessible-description: attachment.name;
+                                            clicked => { MailAttachments.command("preview", attachment.id); }
                                         }
                                         ToolbarIconButton {
                                             compact: root.compact;

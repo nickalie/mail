@@ -10,6 +10,7 @@ mod app_icon;
 mod account_removal_tests;
 mod app_runtime;
 mod attachment_controller;
+mod attachment_open;
 mod attachment_reminder;
 mod auto_replies;
 #[cfg(desktop)]
@@ -2497,6 +2498,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         &state,
         &runtime,
         platform.documents.clone(),
+        platform.external_urls.clone(),
     );
 
     let state_for_mail_drag = Rc::clone(&state);
@@ -6859,6 +6861,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         &state,
         &runtime,
         platform.documents.clone(),
+        platform.external_urls.clone(),
         platform.paths.temp_dir(),
         cfg!(desktop),
     );

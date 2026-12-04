@@ -7,6 +7,7 @@ import { ComposerAttachments, ComposerFooter, ComposerNotice, ComposerPhotos, Co
 import { EmailTemplates } from "email-templates.slint";
 import { TypeScale } from "../typography.slint";
 import { ConfirmationDialog } from "confirmation-dialog.slint";
+import { AttachmentOpenConfirmation } from "attachment-open-confirmation.slint";
 import { IconButton } from "controls.slint";
 import { LayoutMetrics } from "../design-system.slint";
 import { PopupMenu, PopupMenuEntry } from "popup-menu.slint";
@@ -155,6 +156,14 @@ export component EmailComposer inherits Rectangle {
     callback remind;
     callback insert-images;
     callback remove-attachment(int);
+    // Opens an attached file in the app the system opens its type with.
+    callback open-attachment(int);
+    callback open-attachment-confirmed();
+    // A file that can run code asks before it opens: its name, and its type,
+    // such as ".exe", or "" for a file marked as a program.
+    in-out property <bool> open-confirmation: false;
+    in property <string> open-name;
+    in property <string> open-type;
     callback remove-link(int);
     callback share-by-link();
     callback shrink-photos-toggled(bool);
@@ -1185,6 +1194,7 @@ export component EmailComposer inherits Rectangle {
             subtle-border-color: root.subtle-border-color;
             remove-attachment(index) => { root.remove-attachment(index); }
             remove-link(index) => { root.remove-link(index); }
+            open-attachment(index) => { root.open-attachment(index); }
         }
 
         if !root.signature-mode : ComposerPhotos {
@@ -1271,6 +1281,26 @@ export component EmailComposer inherits Rectangle {
             root.send-check-open = false;
             root.answer-send-check("attach");
         }
+    }
+
+    if root.open-confirmation : AttachmentOpenConfirmation {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        open: true;
+        subject: root.open-name;
+        file-type: root.open-type;
+        surface: root.background-color;
+        dialog-border-color: root.frame-border-color;
+        title-color: root.title-color;
+        body-color: root.body-color;
+        muted-color: root.muted-color;
+        confirmed => {
+            root.open-confirmation = false;
+            root.open-attachment-confirmed();
+        }
+        cancelled => { root.open-confirmation = false; }
     }
 
     DiscardConfirmation {

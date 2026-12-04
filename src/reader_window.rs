@@ -714,6 +714,7 @@ fn connect(windows: &Rc<Windows>, app: &AppWindow, reader: &Rc<WindowReader>) {
         &windows.state,
         &windows.runtime,
         windows.documents.clone(),
+        windows.opener.clone(),
     );
     crate::move_picker::attach(&host, &windows.state, &windows.runtime);
     crate::when_picker::attach_reader(&host, &windows.state, &windows.runtime);
