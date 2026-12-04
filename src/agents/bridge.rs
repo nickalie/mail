@@ -773,20 +773,32 @@ mod tests {
     }
 
     /// A read removes bidi and zero-width characters from a file name. The
-    /// agent removes the file with the name that it read.
+    /// agent removes the file with the name that it read, and a file with the
+    /// same read name replaces it.
     #[tokio::test(flavor = "multi_thread")]
     async fn agents_remove_files_by_the_names_that_they_read() {
         let profile = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let mut host = DraftingHost::start(profile.path()).await;
-        let files = [
+        let mut files = vec![
             home.path().join("report\u{202E}fdp.txt"),
             home.path().join("نامه\u{200C}ها.txt"),
         ];
-        for file in &files {
+        let mut expected = vec![json!("reportfdp.txt"), json!("نامهها.txt")];
+        // Windows does not permit `?` in a file name. The read name looks
+        // like an encoded word, but the draft tools do not decode it again.
+        if cfg!(unix) {
+            files.push(home.path().join("=\u{200B}?utf-8?q?b?=.txt"));
+            expected.push(json!("=?utf-8?q?b?=.txt"));
+        }
+        let kept = home.path().join("b.txt");
+        for file in files.iter().chain([&kept]) {
             std::fs::write(file, "text").unwrap();
         }
-        let created = host.create(json!(files)).await.unwrap();
+        let created = host
+            .create(json!(files.iter().chain([&kept]).collect::<Vec<_>>()))
+            .await
+            .unwrap();
         let draft_id = created["draft_id"].as_i64().unwrap();
         let read = host
             .call("read_message", json!({ "message_id": draft_id }))
@@ -798,18 +810,37 @@ mod tests {
             .iter()
             .map(|file| file["name"].clone())
             .collect::<Vec<_>>();
-        assert_eq!(names, [json!("reportfdp.txt"), json!("نامهها.txt")]);
+        expected.push(json!("b.txt"));
+        assert_eq!(names, expected);
         assert_eq!(created["attachments"], json!(names));
 
         let updated = host
             .call(
                 "update_draft",
-                json!({ "draft_id": draft_id, "remove_attachments": names }),
+                json!({ "draft_id": draft_id, "remove_attachments": names[..names.len() - 1] }),
             )
             .await
             .unwrap();
-        assert_eq!(updated["attachments"], json!([]));
-        assert!(host.files(draft_id).await.is_empty());
+        assert_eq!(updated["attachments"], json!(["b.txt"]));
+        assert_eq!(host.files(draft_id).await, [file("b.txt", "text")]);
+
+        // A file replaces the attachment with the same read name, also when
+        // the stored names are different.
+        std::fs::create_dir(home.path().join("other")).unwrap();
+        let other = home.path().join("other").join("b\u{200B}.txt");
+        std::fs::write(&other, "other text").unwrap();
+        let updated = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "attach": [other] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["attachments"], json!(["b.txt"]));
+        assert_eq!(
+            host.files(draft_id).await,
+            [file("b\u{200B}.txt", "other text")]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -827,6 +858,7 @@ mod tests {
         std::fs::write(at("plan.txt"), "plan").unwrap();
         std::fs::create_dir(at("other")).unwrap();
         std::fs::write(at("other/plan.txt"), "other plan").unwrap();
+        std::fs::write(at("plan\u{202E}.txt"), "plan").unwrap();
         let half = sized("half.bin", 13);
         let too_large = sized("large.bin", 26);
         let many = (0..33)
@@ -847,6 +879,10 @@ mod tests {
             (json!([home.path()]), "isn't a regular file"),
             (
                 json!([at("plan.txt"), at("other/plan.txt")]),
+                "Two of the files",
+            ),
+            (
+                json!([at("plan.txt"), at("plan\u{202E}.txt")]),
                 "Two of the files",
             ),
             (json!(many), "32 files at most"),
@@ -886,8 +922,9 @@ mod tests {
                 .unwrap_err();
             assert!(error.contains(reason), "{attach}: {error}");
         }
-        // Each file is below the limit, but the total is above it.
-        let second_half = sized("second.bin", 13);
+        // Each file is below the limit, but the total is above it. The error
+        // gives the name that the agent reads.
+        let second_half = sized("second\u{202E}.bin", 13);
         let error = host
             .call(
                 "update_draft",

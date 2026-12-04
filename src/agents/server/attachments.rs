@@ -43,7 +43,7 @@ pub(super) async fn attach(
                 "Two of the files are named {name}. Give one of them another name."
             )));
         }
-        attachments.retain(|attachment| shown(&attachment.filename) != name);
+        attachments.retain(|attachment| !is_named(attachment, &name));
         attached.push(name);
         attachments.push(file);
     }
@@ -62,7 +62,7 @@ pub(super) async fn attach(
             .map_err(|error| {
                 Failure::Failed(format!(
                     "Flectar Mail can't read the attachment {}: {error}",
-                    attachment.filename
+                    shown(&attachment.filename)
                 ))
             })?
             .len();
@@ -70,7 +70,7 @@ pub(super) async fn attach(
         if total > MAX_DRAFT_ATTACHMENT_BYTES as u64 {
             return Err(Failure::Failed(format!(
                 "{} doesn't fit. A draft's attachments can take {} MB in all.",
-                attachment.filename,
+                shown(&attachment.filename),
                 MAX_DRAFT_ATTACHMENT_BYTES / (1024 * 1024)
             )));
         }
@@ -78,15 +78,15 @@ pub(super) async fn attach(
     Ok(attached)
 }
 
-/// Removes the attachments with these `names` from a draft.
+/// Removes the attachments with these `names` from a draft. The names are
+/// names as agents read them: see `shown`.
 pub(super) fn remove(
     attachments: &mut Vec<DraftAttachmentIn>,
     names: &[&str],
 ) -> Result<(), Failure> {
     for name in names {
         let before = attachments.len();
-        let name = shown(name);
-        attachments.retain(|attachment| shown(&attachment.filename) != name);
+        attachments.retain(|attachment| !is_named(attachment, name));
         if attachments.len() == before {
             return Err(Failure::Failed(format!(
                 "The draft has no attachment named {name}."
@@ -106,8 +106,14 @@ pub(super) fn names(attachments: &[DraftAttachmentIn]) -> Vec<String> {
 
 /// The name of an attachment as `read_message` shows it to agents. Agents
 /// give this name back, thus the names of the drafts compare in this form.
+/// Apply it only to a stored name: a second pass can change a shown name.
 fn shown(filename: &str) -> String {
     super::one_line(&shown_attachment_name(filename))
+}
+
+/// Whether an agent that reads the draft sees `attachment` as `name`.
+fn is_named(attachment: &DraftAttachmentIn, name: &str) -> bool {
+    shown(&attachment.filename) == name
 }
 
 /// A sentence such as " Attached plan.pdf.", or nothing without `names`.
