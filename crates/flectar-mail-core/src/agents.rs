@@ -115,6 +115,13 @@ impl Core {
                 .read(move |conn| repo::messages::staged_attachments(conn, draft_id))
                 .await?;
             if staged.is_empty() {
+                // The synced files without a name get the names that
+                // `get_draft` gives them. Thus the draft tools find them.
+                for file in message.attachments.iter_mut() {
+                    if !file.is_inline && file.filename.as_deref().is_none_or(str::is_empty) {
+                        file.filename = Some(crate::mime::unnamed_attachment_name(file.id));
+                    }
+                }
                 continue;
             }
             message
@@ -882,14 +889,17 @@ mod tests {
             .unwrap();
         // Sync stored parts for both drafts, as for a draft from another
         // device. The files of the composer replace them, except the inline
-        // image that the text shows.
+        // image that the text shows. Parts without a name get the names that
+        // `get_draft` gives them.
         core.db
             .write(move |conn| {
                 conn.execute(
-                    "INSERT INTO attachments (message_id, filename, mime_type, size, is_inline)
-                     VALUES (?1, 'old.pdf', 'application/pdf', 5, 0),
-                            (?1, 'logo.png', 'image/png', 3, 1),
-                            (?2, 'kept.pdf', 'application/pdf', 7, 0)",
+                    "INSERT INTO attachments (id, message_id, filename, mime_type, size, is_inline)
+                     VALUES (1, ?1, 'old.pdf', 'application/pdf', 5, 0),
+                            (2, ?1, 'logo.png', 'image/png', 3, 1),
+                            (3, ?2, 'kept.pdf', 'application/pdf', 7, 0),
+                            (4, ?2, NULL, 'application/pdf', 4, 0),
+                            (5, ?2, '\u{202E}', 'application/pdf', 4, 0)",
                     [id, plain],
                 )?;
                 Ok(())
@@ -921,12 +931,19 @@ mod tests {
             ),
         ];
         assert_eq!(files(&core.stored_message(id).await.unwrap()), expected);
-        let kept = [(
-            "kept.pdf".to_owned(),
-            "application/pdf".to_owned(),
-            Some(7),
-            false,
-        )];
+        let synced = |name: &str, size| {
+            (
+                name.to_owned(),
+                "application/pdf".to_owned(),
+                Some(size),
+                false,
+            )
+        };
+        let kept = [
+            synced("kept.pdf", 7),
+            synced("attachment-4", 4),
+            synced("attachment-5", 4),
+        ];
         assert_eq!(files(&core.stored_message(plain).await.unwrap()), kept);
 
         let thread_id = core.stored_message(id).await.unwrap().thread_id;
