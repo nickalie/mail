@@ -1379,12 +1379,14 @@ pub fn replace_attachments(
         content_id: Option<String>,
         has_file: bool,
         has_imap_section: bool,
+        has_jmap_blob: bool,
     }
 
     let existing = {
         let mut stmt = conn.prepare(
             "SELECT id, part_id, filename, mime_type, size, content_id,
-                    file_path IS NOT NULL, imap_section IS NOT NULL
+                    file_path IS NOT NULL, imap_section IS NOT NULL,
+                    jmap_blob_id IS NOT NULL
              FROM attachments WHERE message_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![message_id], |row| {
@@ -1397,6 +1399,7 @@ pub fn replace_attachments(
                 content_id: row.get(5)?,
                 has_file: row.get::<_, i64>(6)? != 0,
                 has_imap_section: row.get::<_, i64>(7)? != 0,
+                has_jmap_blob: row.get::<_, i64>(8)? != 0,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1407,12 +1410,16 @@ pub fn replace_attachments(
         // Full-message parsing uses attachment indexes while BODYSTRUCTURE
         // uses IMAP section ids. Match by the strongest immutable metadata so
         // an explicit-open fallback does not destroy planned row IDs or an
-        // attachment file already cached on disk.
+        // attachment file already cached on disk. The part ids of a JMAP server
+        // are not such indexes: an equal one can be a different file.
         let matched = existing
             .iter()
             .filter(|item| !used.contains(&item.id))
             .filter_map(|item| {
-                let score = if a.part_id.is_some() && item.part_id.as_deref() == a.part_id {
+                let score = if a.part_id.is_some()
+                    && !item.has_jmap_blob
+                    && item.part_id.as_deref() == a.part_id
+                {
                     Some(0)
                 } else if a.content_id.is_some() && item.content_id.as_deref() == a.content_id {
                     Some(1)
@@ -3316,6 +3323,61 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn jmap_attachments_keep_the_blobs_of_their_files() {
+        let c = testutil::conn();
+        testutil::seed_account(&c);
+        let (_, message_id) = testutil::seed_message(&c, "a@test.dev", "Invoices", false);
+        c.execute(
+            "INSERT INTO attachments (message_id, part_id, filename, mime_type, jmap_blob_id)
+             VALUES (?1, '2', 'a.pdf', 'application/pdf', 'blob-a'),
+                    (?1, '3', 'b.pdf', 'application/pdf', 'blob-b')",
+            params![message_id],
+        )
+        .unwrap();
+        let files = || {
+            c.prepare(
+                "SELECT id, filename, jmap_blob_id FROM attachments
+                 WHERE filename IS NOT NULL ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(i64, String, Option<String>)>>>()
+            .unwrap()
+        };
+        let listed = files();
+
+        // The server does not list the images that the text shows, but the
+        // full message counts them. Thus the index of a file is also the part
+        // id of a different one.
+        let part = |part_id, filename, content_id| NewAttachment {
+            message_id,
+            part_id: Some(part_id),
+            filename,
+            mime_type: Some(if filename.is_some() {
+                "application/pdf"
+            } else {
+                "image/png"
+            }),
+            size: Some(10),
+            content_id,
+            is_inline: content_id.is_some(),
+        };
+        let parts = [
+            part("0", None, Some("one@mail.example")),
+            part("1", None, Some("two@mail.example")),
+            part("2", None, Some("three@mail.example")),
+            part("3", Some("a.pdf"), None),
+            part("4", Some("b.pdf"), None),
+        ];
+        // Also when the body arrives again.
+        for _ in 0..2 {
+            replace_attachments(&c, message_id, &parts).unwrap();
+            assert_eq!(files(), listed);
+        }
     }
 
     #[test]
