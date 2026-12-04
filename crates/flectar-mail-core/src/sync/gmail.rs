@@ -5866,6 +5866,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_draft_in_trash_leaves_drafts_though_gmail_keeps_its_label() {
+        use crate::db::repo::threads::{self, ListArgs};
+        use crate::models::{ListOrder, MailGrouping, View};
+        let (_dir, ctx, config) = gmail_account().await;
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO folders (id, account_id, path, role) VALUES
+                       (6, 1, '[Gmail]/Drafts', 'drafts'),
+                       (7, 1, '[Gmail]/Trash', 'trash');
+                     INSERT INTO gmail_labels (account_id, provider_id, name, folder_id) VALUES
+                       (1, 'DRAFT', 'DRAFT', 6),
+                       (1, 'TRASH', 'TRASH', 7);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let resource = |id: &str, labels: &[&str]| {
+            json!({
+                "id": id, "threadId": format!("thread-{id}"),
+                "labelIds": labels, "internalDate": now_ms().to_string(),
+                "sizeEstimate": 100, "snippet": "Hello",
+                "payload": {"headers": [
+                    {"name": "From", "value": "me@test.dev"},
+                    {"name": "To", "value": "friend@example.com"},
+                    {"name": "Subject", "value": id},
+                    {"name": "Message-ID", "value": format!("<{id}@test.dev>")},
+                ]}
+            })
+        };
+        // users.messages.trash adds TRASH to a draft, and DRAFT stays.
+        let resources = [
+            resource("kept", &["DRAFT"]),
+            resource("trashed", &["DRAFT", "TRASH"]),
+        ];
+        store_resources(
+            &ctx,
+            &config,
+            &resources,
+            None,
+            false,
+            true,
+            None,
+            Arrivals::None,
+        )
+        .await
+        .unwrap();
+
+        ctx.db
+            .read(|conn| {
+                let shown = |view: View| -> Result<[Vec<String>; 2]> {
+                    let args = ListArgs {
+                        view,
+                        tab: None,
+                        account_id: Some(1),
+                        account_ids: None,
+                        folder_id: None,
+                        cursor: None,
+                        limit: 10,
+                        order: ListOrder::NewestFirst,
+                    };
+                    let conversations = threads::list(conn, &args)?.threads;
+                    let messages = threads::list_messages(conn, &args, None)?.messages;
+                    Ok([
+                        conversations.into_iter().map(|row| row.subject).collect(),
+                        messages.into_iter().map(|row| row.subject).collect(),
+                    ])
+                };
+                assert_eq!(shown(View::Drafts)?, [["kept"], ["kept"]]);
+                assert_eq!(shown(View::Trash)?, [["trashed"], ["trashed"]]);
+                for grouping in [MailGrouping::Conversations, MailGrouping::Messages] {
+                    let badges = repo::counts::mailbox_badge_counts(conn, grouping)?;
+                    assert_eq!(badges[0].drafts, 1, "{grouping:?}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn rules_sort_only_the_mail_the_history_added() {
         use crate::models::{MailRule, RuleAction, RuleCondition, RuleField, RuleOp};
         let (_dir, ctx, config) = gmail_account().await;

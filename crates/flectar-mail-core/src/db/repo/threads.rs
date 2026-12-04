@@ -360,6 +360,11 @@ const AUTO_BUCKET: &str = "(SELECT m.is_automated FROM messages m
 const SCHEDULED_SEND: &str = "pa.kind = 'send' AND pa.state IN ('pending', 'inflight', 'failed')
     AND json_extract(pa.payload, '$.scheduled') = 1";
 
+/// Draft `m` is not in Trash or Spam. Gmail keeps the DRAFT label of a draft
+/// that moves there, so the label alone does not put it in Drafts.
+pub(super) const DRAFT_NOT_THROWN_AWAY: &str = "NOT EXISTS (SELECT 1 FROM folders home
+    WHERE home.id = m.folder_id AND home.role IN ('trash', 'spam'))";
+
 fn build_filter(
     args: &ListArgs,
     grouping: MailGrouping,
@@ -436,7 +441,8 @@ fn build_filter(
         View::Drafts if messages => {
             let c = role_exists(roles::DRAFTS, &mut bind);
             where_clauses.push(format!(
-                "m.is_draft = 1 AND {c} AND NOT EXISTS (SELECT 1 FROM pending_actions pa
+                "m.is_draft = 1 AND {c} AND {DRAFT_NOT_THROWN_AWAY}
+                 AND NOT EXISTS (SELECT 1 FROM pending_actions pa
                    WHERE pa.message_id = m.id AND {SCHEDULED_SEND})"
             ));
         }
@@ -453,6 +459,7 @@ fn build_filter(
                        JOIN message_folders mf ON mf.message_id = m.id
                        JOIN folders f ON f.id = mf.folder_id
                        WHERE m.thread_id = t.id AND m.is_draft = 1 AND f.role = ?{0}
+                         AND {DRAFT_NOT_THROWN_AWAY}
                          AND NOT EXISTS (SELECT 1 FROM pending_actions pa
                                WHERE pa.message_id = m.id AND {SCHEDULED_SEND})
                   ))",

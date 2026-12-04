@@ -1,6 +1,7 @@
 //! Exact sidebar badges, sharing the predicate shapes of `threads::list`.
 //! Kept out of threads.rs so the two evolve independently.
 
+use super::threads::DRAFT_NOT_THROWN_AWAY;
 use crate::error::Result;
 use crate::models::{MailGrouping, MailboxBadgeCounts, Settings, roles};
 use rusqlite::Connection;
@@ -396,6 +397,7 @@ fn drafts_sql(messages: bool) -> String {
              CROSS JOIN messages m ON m.id = mf.message_id
              JOIN accounts a ON a.id = m.account_id AND a.provider = 'gmail'
              WHERE f.role = 'drafts' AND m.is_draft = 1 AND m.thread_id IS NOT NULL
+               AND {DRAFT_NOT_THROWN_AWAY}
          )
          GROUP BY account_id"
     )
@@ -859,7 +861,12 @@ mod tests {
                         };
                         (folder, Vec::new())
                     } else if draft {
-                        (11, vec![16])
+                        // Gmail keeps the label of a draft in Trash.
+                        if thread_id % 2 == 0 {
+                            (15, vec![11, 15, 16])
+                        } else {
+                            (11, vec![16])
+                        }
                     } else if outgoing {
                         (11, vec![13])
                     } else {
