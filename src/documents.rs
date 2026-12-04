@@ -346,8 +346,8 @@ impl DocumentProvider for DesktopDocuments {
     }
 }
 
-/// Saves a copy of `source` as the new file `destination`, marked as
-/// downloaded. Never replaces a file.
+/// Saves a copy of `source` as the new file `destination`. Never replaces a
+/// file. On Windows, marks the copy as downloaded from the internet.
 #[cfg(desktop)]
 pub(crate) async fn save_copy(source: &Path, destination: &Path) -> Result<(), String> {
     flectar_mail_core::files::save_cached_file(source, destination)

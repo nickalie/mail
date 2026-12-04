@@ -965,6 +965,23 @@ struct RenderedMessage {
     structured: Value,
 }
 
+/// The attachments of `message` that agents see. The draft tools do not change
+/// the inline parts of a draft.
+fn listed_attachments(message: &MessageDetail) -> impl Iterator<Item = &AttachmentMeta> {
+    message.attachments.iter().filter(|attachment| {
+        if message.is_draft {
+            !attachment.is_inline
+        } else {
+            attachment.is_file()
+        }
+    })
+}
+
+/// Tells if the text of `message` is on this computer.
+fn is_downloaded(message: &MessageDetail) -> bool {
+    message.body_state == "cached"
+}
+
 fn render_message(
     message: &MessageDetail,
     folders: &[String],
@@ -996,13 +1013,11 @@ fn render_message(
     if !folders.is_empty() {
         lines.push(format!("Folders: {}", folders.join(", ")));
     }
-    let attachments = message
-        .attachments
-        .iter()
-        .filter(|attachment| !attachment.is_inline)
-        .collect::<Vec<_>>();
-    // The id that save_attachment takes. It does not save the files of drafts.
-    let saved_by = |attachment: &AttachmentMeta| (!message.is_draft).then_some(attachment.id);
+    let attachments = listed_attachments(message).collect::<Vec<_>>();
+    // The id that save_attachment takes. It does not save the files of drafts
+    // and encrypted messages.
+    let saved_by =
+        |attachment: &AttachmentMeta| (!message.is_draft && !encrypted).then_some(attachment.id);
     if !attachments.is_empty() {
         lines.push(format!(
             "Attachments: {}",
@@ -1033,7 +1048,7 @@ fn render_message(
             ),
             0,
         )
-    } else if matches!(message.body_state.as_str(), "none" | "pending") {
+    } else if !is_downloaded(message) {
         (
             None,
             Some("The message's text is still downloading. Try again in a moment.".to_owned()),
@@ -2176,7 +2191,7 @@ mod tests {
             is_draft: false,
             is_outgoing: false,
             snippet: String::new(),
-            body_state: "full".into(),
+            body_state: "cached".into(),
             text_body: Some(text.into()),
             html_body: None,
             automation_note: None,
@@ -2309,7 +2324,7 @@ mod tests {
         );
 
         // What the app says about the message follows the markers.
-        mail.body_state = "pending".into();
+        mail.body_state = "fetching".into();
         let rendered = render_message(&mail, &[], 100);
         let (inside, after) = between_markers(&rendered.text);
         assert!(inside.ends_with("(10 bytes, id 1)"));

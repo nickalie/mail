@@ -1762,6 +1762,24 @@ pub struct AttachmentMeta {
     pub is_inline: bool,
 }
 
+impl AttachmentMeta {
+    /// Tells if the part is a file of the message, and not only an image that
+    /// the text shows. Some apps send files with a name as inline parts.
+    pub fn is_file(&self) -> bool {
+        !self.is_inline
+            || self
+                .filename
+                .as_ref()
+                .is_some_and(|name| !name.trim().is_empty())
+            // A message forwarded inside this one is a file as well as what the
+            // body shows, as mail apps list it (#455).
+            || self
+                .mime_type
+                .as_deref()
+                .is_some_and(crate::mime::is_message_type)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageDetail {

@@ -5,9 +5,9 @@
 use super::{
     Answer, Arguments, Changes, Failure, Scope,
     attachments::{SANDBOXED, path_on_this_computer},
-    readable_message,
+    is_downloaded, listed_attachments, readable_message,
 };
-use crate::agents::{bridge::ANSWER_TIMEOUT, tools::MAX_PATH_CHARS};
+use crate::agents::{protocol::ANSWER_TIMEOUT, tools::MAX_PATH_CHARS};
 use flectar_mail_core::{Core, agents::is_end_to_end_encrypted, models::MessageDetail};
 use serde_json::json;
 use std::{
@@ -82,16 +82,12 @@ fn check_attachment(message: &MessageDetail, attachment_id: i64) -> Result<(), F
         ));
     }
     // Only the text tells if some messages are encrypted.
-    if message.body_state != "cached" {
+    if !is_downloaded(message) {
         return Err(Failure::Failed(
             "The message is still downloading. Try again in a moment.".to_owned(),
         ));
     }
-    if !message
-        .attachments
-        .iter()
-        .any(|attachment| attachment.id == attachment_id && !attachment.is_inline)
-    {
+    if !listed_attachments(message).any(|attachment| attachment.id == attachment_id) {
         return Err(Failure::Failed(format!(
             "The message has no attachment with id {attachment_id}. Use read_message to find it."
         )));
@@ -208,18 +204,28 @@ mod tests {
     #[test]
     fn only_listed_attachments_of_downloaded_messages_are_saved() {
         let mut message = super::super::tests::message("Hello.");
-        let attachment = |id, is_inline| AttachmentMeta {
+        let attachment = |id, filename: Option<&str>, is_inline| AttachmentMeta {
             id,
-            filename: Some("invoice.pdf".into()),
+            filename: filename.map(Into::into),
             mime_type: Some("application/pdf".into()),
             size: Some(10),
             is_inline,
         };
-        message.attachments = vec![attachment(1, false), attachment(2, true)];
+        // Some apps send a file with a name as an inline part.
+        message.attachments = vec![
+            attachment(1, Some("invoice.pdf"), false),
+            attachment(2, None, true),
+            attachment(4, Some("act.pdf"), true),
+        ];
         message.body_state = "cached".into();
         assert!(check_attachment(&message, 1).is_ok());
         assert!(check_attachment(&message, 2).is_err());
         assert!(check_attachment(&message, 3).is_err());
+        assert!(check_attachment(&message, 4).is_ok());
+        let read = super::super::render_message(&message, &[], 100).structured;
+        assert_eq!(read["attachments"][0]["id"], 1);
+        assert_eq!(read["attachments"][1]["id"], 4);
+        assert_eq!(read["attachments"].as_array().unwrap().len(), 2);
 
         // Before the text is here, the app cannot tell if it is encrypted.
         for state in ["none", "fetching"] {

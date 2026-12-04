@@ -18,10 +18,7 @@ use rmcp::{
     },
     service::RequestContext,
 };
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
-
-/// How long a tool call may take in the app.
-pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+use std::{io, path::PathBuf, sync::Arc};
 
 const NOT_REACHABLE: &str = "Flectar Mail isn't running, or agent access is off. Open Flectar \
 Mail and turn on AI agents in Settings, then try again.";
@@ -174,7 +171,7 @@ async fn forward(data_dir: &std::path::Path, request: &Request) -> Response {
         return Response::error(NOT_REACHABLE);
     }
     match tokio::time::timeout(
-        ANSWER_TIMEOUT,
+        protocol::ANSWER_TIMEOUT,
         protocol::read_line::<Response>(reader, protocol::MAX_RESPONSE),
     )
     .await
@@ -195,6 +192,7 @@ async fn forward(data_dir: &std::path::Path, request: &Request) -> Response {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 
     async fn send(host: &mut (impl tokio::io::AsyncWrite + Unpin), message: Value) {
@@ -1718,7 +1716,20 @@ mod tests {
         let encrypted = "-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA\r\n-----END PGP MESSAGE-----";
         let encrypted = receive_invoice(&mut host, "Secret", encrypted).await;
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
-        let encrypted_id = attachment_id(&mut host, encrypted).await;
+        // An agent does not see this id.
+        let read = host
+            .call("read_message", json!({ "message_id": encrypted }))
+            .await
+            .unwrap();
+        assert_eq!(read["attachments"][0]["name"], "invoice.pdf");
+        assert_eq!(read["attachments"][0]["id"], json!(null));
+        let encrypted_id = host
+            .core
+            .stored_message(encrypted)
+            .await
+            .unwrap()
+            .attachments[0]
+            .id;
         let id = attachment_id(&mut host, message_id).await;
         let path = archive.path().join("invoice.pdf");
         let save = |message_id: i64, attachment_id: i64| json!({ "message_id": message_id, "attachment_id": attachment_id, "path": path });
