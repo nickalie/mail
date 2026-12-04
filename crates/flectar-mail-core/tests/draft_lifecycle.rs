@@ -337,3 +337,44 @@ async fn deleting_a_remote_draft_queues_trash_instead_of_allowing_resurrection()
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn a_gmail_draft_edited_in_trash_goes_back_to_drafts() {
+    let (_tmp, core) = setup().await;
+    core.db
+        .write(|conn| {
+            conn.execute_batch(
+                "UPDATE accounts SET provider='gmail', mail_protocol='gmail', auth_kind='oauth2'",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let draft_id = core.save_draft(args(None)).await.unwrap();
+    let count = async |view| {
+        core.list_threads(view, None, None, None, None, (None, 10))
+            .await
+            .unwrap()
+            .threads
+            .len()
+    };
+    core.perform_action(PerformActionArgs {
+        kind: ActionKind::Trash,
+        target: ActionTarget::Messages(vec![draft_id]),
+        params: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (count(View::Drafts).await, count(View::Trash).await),
+        (0, 1)
+    );
+
+    let mut edited = args(None);
+    edited.draft_id = Some(draft_id);
+    core.save_draft(edited).await.unwrap();
+    assert_eq!(
+        (count(View::Drafts).await, count(View::Trash).await),
+        (1, 0)
+    );
+}
