@@ -4027,6 +4027,22 @@ async fn save_remote_draft(
     api: &GmailApi,
     draft_id: i64,
 ) -> Result<()> {
+    // An agent changes its draft only until the user edits it. Gmail can
+    // hold an edit from another app that sync did not get yet, so the save
+    // compares the draft in Gmail with the version it replaces.
+    let uploaded = ctx
+        .db
+        .read(move |conn| uploaded_agent_draft(conn, draft_id))
+        .await?;
+    if let Some((provider_draft_id, uploaded)) = uploaded
+        && replaced(api.get_draft(&provider_draft_id).await, &uploaded)?
+    {
+        // Sync gets the version of the user. The agent loses the draft.
+        return ctx
+            .db
+            .write(move |conn| repo::agent_drafts::forget(conn, draft_id))
+            .await;
+    }
     let prepared = prepare_draft(ctx, config, api, draft_id).await?;
     let value = match api
         .upsert_draft(
@@ -4073,6 +4089,40 @@ async fn save_remote_draft(
         api.delete_draft(&cleanup_draft_id).await?;
     }
     Ok(())
+}
+
+/// For a draft of an agent that is in Gmail: the Gmail draft id, and the
+/// Gmail message id of the version of the last upload or sync.
+fn uploaded_agent_draft(
+    conn: &rusqlite::Connection,
+    draft_id: i64,
+) -> Result<Option<(String, String)>> {
+    if !repo::agent_drafts::unchanged(conn, draft_id)? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT gmail_draft_id, gm_msgid FROM messages
+             WHERE id = ?1 AND gmail_draft_id IS NOT NULL AND gm_msgid IS NOT NULL",
+            params![draft_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Whether `draft`, as Gmail gives it, is no longer the version `uploaded`:
+/// someone edited it or deleted it in another app.
+fn replaced(draft: Result<Value>, uploaded: &str) -> Result<bool> {
+    match draft {
+        Ok(draft) => Ok(draft_message(&draft) != Some(uploaded)),
+        Err(CoreError::NotFound(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// The id of the message of Gmail's `draft`, which changes with every edit.
+fn draft_message(draft: &Value) -> Option<&str> {
+    draft.pointer("/message/id").and_then(Value::as_str)
 }
 
 async fn persist_remote_draft_identity(
@@ -4295,12 +4345,8 @@ async fn send_draft_as_is(
 /// since waits for its new version to be shared, and one no longer shared
 /// stays with the device that scheduled it.
 fn shared_version(draft: &Value, shared: Option<&str>) -> Result<()> {
-    let current = draft
-        .get("message")
-        .and_then(|message| message.get("id"))
-        .and_then(Value::as_str);
     match shared {
-        Some(shared) if current == Some(shared) => Ok(()),
+        Some(shared) if draft_message(draft) == Some(shared) => Ok(()),
         Some(_) => Err(CoreError::Other(
             "the draft changed after it was scheduled; it waits for its new version".into(),
         )),
@@ -5850,6 +5896,36 @@ mod tests {
             .unwrap();
         assert_eq!(date, 1_788_265_800_000);
         assert!(unchanged);
+    }
+
+    /// The save of an agent does not replace an edit that the user made in
+    /// another app and that sync did not get yet, or bring back a draft
+    /// that the user deleted there.
+    #[test]
+    fn an_agents_save_keeps_an_edit_made_in_another_app() {
+        let conn = crate::db::testutil::conn();
+        crate::db::testutil::seed_account(&conn);
+        let (_, draft) = crate::db::testutil::seed_message(&conn, "me@test.dev", "Plans", false);
+        conn.execute(
+            "UPDATE messages SET is_draft = 1, gmail_draft_id = 'r-1', gm_msgid = 'uploaded'
+             WHERE id = ?1",
+            [draft],
+        )
+        .unwrap();
+        // The draft of the user is uploaded as it is.
+        assert_eq!(uploaded_agent_draft(&conn, draft).unwrap(), None);
+        repo::agent_drafts::record(&conn, draft, "Test agent").unwrap();
+        assert_eq!(
+            uploaded_agent_draft(&conn, draft).unwrap(),
+            Some(("r-1".to_owned(), "uploaded".to_owned()))
+        );
+
+        let gmail = |message: &str| Ok(json!({"id": "r-1", "message": {"id": message}}));
+        assert!(!replaced(gmail("uploaded"), "uploaded").unwrap());
+        assert!(replaced(gmail("edited"), "uploaded").unwrap());
+        assert!(replaced(Err(CoreError::NotFound("draft".into())), "uploaded").unwrap());
+        // Without an answer from Gmail, the save tries again later.
+        assert!(replaced(Err(CoreError::Offline), "uploaded").is_err());
     }
 
     #[tokio::test]
