@@ -12,7 +12,6 @@ use flectar_mail_core::accounts::credentials::{
     CredentialStore, DevelopmentFileCredentialStore, Slot,
 };
 use flectar_mail_core::config::Paths;
-use flectar_mail_core::error::CoreError;
 use flectar_mail_core::models::{
     ActionKind, ActionTarget, MailGrouping, PerformActionArgs, SaveDraftArgs, View, now_ms,
 };
@@ -21,7 +20,6 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -257,20 +255,13 @@ async fn start_core(dir: &std::path::Path, port: u16) -> Core {
     };
     let own = proxy::AccountOverride::Own(proxy::Manual::new(&server, None));
     proxy::set_account(1, Some(own));
-    core.notify_ui_ready();
+    core.start_accounts_now().await;
     core
 }
 
 /// Check the Gmail account for mail, as its "Sync now" does.
 async fn sync(core: &Core) {
-    for _ in 0..100 {
-        match core.sync_accounts(Some(&[1])).await {
-            // The worker of the account is not ready yet.
-            Err(CoreError::NotFound(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
-            result => return result.unwrap(),
-        }
-    }
-    panic!("the Gmail account did not start");
+    core.sync_accounts(Some(&[1])).await.unwrap();
 }
 
 /// The subjects in `view` of all accounts together, sorted.
