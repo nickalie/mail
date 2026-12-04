@@ -160,7 +160,7 @@ export component EmailComposer inherits Rectangle {
     callback open-attachment(int);
     callback open-attachment-confirmed();
     // A file that can run code asks before it opens: its name, and its type,
-    // such as ".exe", or "" for a file marked as a program.
+    // such as ".exe", or "" for a file that looks like a program.
     in-out property <bool> open-confirmation: false;
     in property <string> open-name;
     in property <string> open-type;

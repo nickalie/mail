@@ -73,9 +73,10 @@ platform.external_urls = flectar_mail::ExternalUrlOpener::new(bridge::open_url);
 ```
 
 A host that can open a file in another app, such as an attachment, adds
-`.with_files(bridge::open_file)`. The callback gets the file's absolute path
-on a worker thread. Without it, a click on an attachment shows the app's
-preview of the file, or downloads it.
+`.with_files(bridge::open_file)`. The callback gets the absolute path of a
+read-only copy on a worker thread. Without it, a click on a message's
+attachment shows the app's preview of the file, or downloads it, and a click on
+a draft's file does nothing.
 
 This replaces the process-global `set_external_url_opener` registration. The
 callback may capture host state; cloned contexts share it. Mail links invoke it

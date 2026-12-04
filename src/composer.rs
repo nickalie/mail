@@ -4,6 +4,7 @@
 //! main window free to read mail or start another message.
 
 use super::*;
+use crate::attachment_open::{FileOpener, Opening};
 use crate::rich_compose::{EditMark, EditState, PastedLayout};
 use flectar_mail_core::models::{
     Address, AttachmentMeta, AutomaticCopies, CancelledSend, Importance, SaveDraftArgs,
@@ -77,9 +78,7 @@ pub(super) struct ComposeSession {
     /// left on the one it moved from no longer reach it.
     host_id: Cell<u64>,
     files: RefCell<Vec<ComposeFile>>,
-    /// The attached file that waits for the user to confirm it opens, since
-    /// it can run code: its name and where it is.
-    open_pending: RefCell<Option<(String, PathBuf)>>,
+    opener: Rc<FileOpener>,
     /// Downloads of a forward's files still on their way, and uploads of files sent by link,
     /// which sending waits for.
     attaching: Cell<u32>,
@@ -826,7 +825,11 @@ impl Composers {
             host: RefCell::new(host),
             host_id: Cell::new(0),
             files: RefCell::default(),
-            open_pending: RefCell::default(),
+            opener: FileOpener::new(
+                self.opener.clone(),
+                self.runtime.clone(),
+                self.temp_dir.clone(),
+            ),
             attaching: Cell::new(0),
             links: RefCell::default(),
             next_link: Cell::new(0),
@@ -1721,6 +1724,7 @@ impl ComposeSession {
         self.reset_send_checks();
         self.opened_subject.borrow_mut().clear();
         ui.set_send_check_open(false);
+        ui.set_open_confirmation(false);
         ui.set_editor_tiles(ModelRc::default());
         apply_compose_files(&ui, &[]);
         ui.set_links(ModelRc::default());
@@ -2011,6 +2015,7 @@ impl ComposeSession {
             crate::agents::review_ended(draft_id);
         }
         self.files.borrow_mut().clear();
+        self.opener.cancel();
         self.attaching.set(0);
         // Files already shared stay so: a sent message links to them.
         self.links.borrow_mut().clear();
@@ -2288,9 +2293,10 @@ impl ComposeSession {
         let weak = self.reference();
         ui.on_open_attachment_confirmed(move || {
             if let Some(session) = weak.upgrade()
-                && let Some((name, path)) = session.open_pending.take()
+                && let Some(host) = session.host()
             {
-                session.open_file(name, path, true);
+                let name = host.ui().get_open_name().into();
+                session.opener.open_confirmed(session.show_opening(name));
             }
         });
         let weak = self.reference();
@@ -3857,9 +3863,8 @@ impl ComposeSession {
         true
     }
 
-    /// Opens an attached file in the app the system opens its type with,
-    /// from where the draft keeps it: the file the user picked, or Core's
-    /// copy. A file that can run code asks first.
+    /// Opens an attached file in the app the system opens its type with. A
+    /// file that can run code asks first.
     fn open_attachment(self: &Rc<Self>, index: i32) {
         let file = usize::try_from(index).ok().and_then(|index| {
             self.files
@@ -3867,62 +3872,37 @@ impl ComposeSession {
                 .get(index)
                 .map(|file| (file.filename.clone(), file.path.clone()))
         });
-        if let Some((name, path)) = file {
-            self.open_file(name, path, false);
+        if let Some((name, path)) = file
+            && let Some(host) = self.host()
+            && self.opener.ready()
+        {
+            host.ui().set_open_confirmation(false);
+            host.ui().set_open_name(name.as_str().into());
+            let source = Box::pin(std::future::ready(Ok(path)));
+            self.opener
+                .open(name.clone(), source, self.show_opening(name));
         }
     }
 
-    fn open_file(self: &Rc<Self>, name: String, path: PathBuf, confirmed: bool) {
-        let Some(composers) = self.composers() else {
-            return;
-        };
-        if !composers.opener.opens_files() {
-            return;
-        }
-        let opener = composers.opener.clone();
-        let shown = name.clone();
-        // The launcher can take a moment to start: never on the UI thread.
-        let task = composers
-            .runtime
-            .spawn_blocking(move || crate::attachment_open::open(&opener, &shown, path, confirmed));
-        let abort = task.abort_handle();
+    /// Shows what came of opening the file `name`.
+    fn show_opening(&self, name: String) -> impl FnOnce(Opening) + 'static {
         let weak = self.this.clone();
-        let started_in = self.generation.get();
-        if slint::spawn_local(async move {
-            let opening = task
-                .await
-                .unwrap_or_else(|error| crate::attachment_open::Opening::Failed(error.to_string()));
-            let Some(session) = weak.upgrade() else {
-                return;
-            };
-            // The message was sent, discarded or replaced meanwhile.
-            if session.generation.get() != started_in {
-                return;
-            }
-            let Some(host) = session.host() else {
+        move |opening| {
+            let Some(host) = weak.upgrade().and_then(|session| session.host()) else {
                 return;
             };
             let ui = host.ui();
             match opening {
-                crate::attachment_open::Opening::Opened => {}
-                crate::attachment_open::Opening::Confirm(path, program) => {
-                    ui.set_open_name(name.as_str().into());
+                Opening::Opened => {}
+                Opening::Confirm(program) => {
                     ui.set_open_type(program.label().into());
-                    *session.open_pending.borrow_mut() = Some((name, path));
                     ui.set_open_confirmation(true);
                 }
-                crate::attachment_open::Opening::Failed(error) => {
-                    tracing::warn!(%error, "an attached file did not open");
-                    ui.set_notice(
-                        UiMessage::arguments("Could not open {}: {}", name, error),
-                        true,
-                    );
-                }
+                Opening::Failed(error) => ui.set_notice(
+                    UiMessage::arguments("Could not open {}: {}", name, error),
+                    true,
+                ),
             }
-        })
-        .is_err()
-        {
-            abort.abort();
         }
     }
 
@@ -5227,7 +5207,7 @@ mod tests {
             runtime.handle(),
             documents::default_provider(),
             opener,
-            std::env::temp_dir(),
+            dir.path().to_owned(),
             true,
         );
 
@@ -5240,37 +5220,11 @@ mod tests {
     }
 
     /// A click on a draft's file opens it in the app the system opens its
-    /// type with, from where the draft keeps it. A file that can run code
-    /// asks first and names its type, and a file that did not open says why.
+    /// type with. A file that can run code asks first and names its type, and
+    /// a file that did not open says why.
     #[test]
     fn a_drafts_files_open_in_the_system_app_and_programs_ask_first() {
-        use slint::platform::EventLoopProxy;
-        use std::sync::mpsc;
-        type Event = Box<dyn FnOnce() + Send>;
-        struct Proxy(mpsc::Sender<Event>);
-        impl EventLoopProxy for Proxy {
-            fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
-                Ok(())
-            }
-            fn invoke_from_event_loop(&self, event: Event) -> Result<(), slint::EventLoopError> {
-                self.0
-                    .send(event)
-                    .map_err(|_| slint::EventLoopError::EventLoopTerminated)
-            }
-        }
-        /// Windows, and an event loop the test turns, for the results that
-        /// come back from the opener's thread.
-        struct Looping(mpsc::Sender<Event>);
-        impl Platform for Looping {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
-            }
-            fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
-                Some(Box::new(Proxy(self.0.clone())))
-            }
-        }
-        let (events, receiver) = mpsc::channel::<Event>();
-        slint::platform::set_platform(Box::new(Looping(events))).unwrap();
+        let events = crate::attachment_open::test_loop::TestLoop::install();
         let opened = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
         let seen = opened.clone();
         let opener = ExternalUrlOpener::new(|_| panic!("a file reached the URL callback"))
@@ -5328,29 +5282,33 @@ mod tests {
         );
         let ui = app.global::<ComposerUi>();
         assert!(ui.get_open());
-        let turn_until = |done: &dyn Fn() -> bool| {
-            while !done() {
-                receiver
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .expect("the opener answers")();
-            }
+        let turn_until = |done: &dyn Fn() -> bool| events.turn_until(&_runtime, done);
+        let names = || {
+            let opened = opened.lock().unwrap();
+            opened
+                .iter()
+                .map(|path| path.file_name().unwrap().to_owned())
+                .collect::<Vec<_>>()
         };
+        let session = composers.sessions.borrow()[0].clone();
 
-        // A document opens at once, from the draft's own file.
+        // A document opens at once, and once for a double click.
         ui.invoke_open_attachment(0);
-        turn_until(&|| opened.lock().unwrap().len() == 1);
-        assert_eq!(*opened.lock().unwrap(), [paths[0].clone()]);
+        ui.invoke_open_attachment(0);
+        turn_until(&|| session.opener.ready());
+        assert_eq!(names(), ["Budget 2027.xlsx"]);
+        assert_ne!(opened.lock().unwrap()[0], paths[0], "the draft's own file");
 
         // A script asks first and names its type. It opens once confirmed.
         ui.invoke_open_attachment(1);
         turn_until(&|| ui.get_open_confirmation());
         assert_eq!(ui.get_open_name(), "install.sh");
         assert_eq!(ui.get_open_type(), ".sh");
-        assert_eq!(opened.lock().unwrap().len(), 1, "nothing opened yet");
+        assert_eq!(names().len(), 1, "nothing opened yet");
         ui.set_open_confirmation(false);
         ui.invoke_open_attachment_confirmed();
-        turn_until(&|| opened.lock().unwrap().len() == 2);
-        assert_eq!(opened.lock().unwrap()[1], paths[1]);
+        turn_until(&|| session.opener.ready());
+        assert_eq!(names()[1..], ["install.sh"]);
 
         // A file that did not open says which and why.
         ui.invoke_open_attachment(2);
@@ -5358,7 +5316,15 @@ mod tests {
         assert_eq!(ui.get_message().key, "Could not open {}: {}");
         assert_eq!(ui.get_message().argument, "broken.odt");
         assert_eq!(ui.get_message().second_argument, "no app for this type");
-        assert_eq!(opened.lock().unwrap().len(), 3);
+        assert_eq!(names().len(), 3);
+
+        // The question goes with its message.
+        ui.invoke_open_attachment(1);
+        turn_until(&|| ui.get_open_confirmation());
+        session.dispose();
+        assert!(!ui.get_open_confirmation());
+        ui.invoke_open_attachment_confirmed();
+        assert!(session.opener.ready(), "nothing opens");
     }
 
     /// With "Write in a new window" on, each new message and each draft

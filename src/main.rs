@@ -2493,12 +2493,15 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         platform.paths.temp_dir(),
     );
 
+    let opened_copies = platform.paths.temp_dir();
+    runtime.spawn_blocking(move || attachment_open::remove_copies(&opened_copies));
     attachment_controller::register(
         &ReaderRef::main(&app),
         &state,
         &runtime,
         platform.documents.clone(),
         platform.external_urls.clone(),
+        platform.paths.temp_dir(),
     );
 
     let state_for_mail_drag = Rc::clone(&state);
@@ -6906,6 +6909,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         &runtime,
         platform.documents.clone(),
         platform.external_urls.clone(),
+        platform.paths.temp_dir(),
     );
     let app_weak = app.as_weak();
     let state_for_account = Rc::clone(&state);

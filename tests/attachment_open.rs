@@ -268,13 +268,13 @@ fn a_draft_program_asks_first_and_names_its_type() {
     assert!(!ui.get_open_confirmation());
     assert_eq!(confirmed.get(), 0);
 
-    // A file marked as a program says so, and Open opens it.
+    // A file that looks like a program says so, and Open opens it.
     ui.set_open_type("".into());
     ui.set_open_confirmation(true);
     screen.settle(ui.window());
     assert!(shows(
         ui.window(),
-        "This file is marked as a program. Opening it can run code on this device."
+        "This file looks like a program. Opening it can run code on this device."
     ));
     screen.click(ui.window(), &find_last(ui.window(), "Open").unwrap());
     assert!(!ui.get_open_confirmation());

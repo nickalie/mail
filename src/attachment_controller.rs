@@ -1,6 +1,6 @@
 //! Mail attachment metadata and an independent dialog session. Files and Mail
 //! share bounded decoders/PDF workers; opening Mail never changes Files state.
-use crate::attachment_open::Opening;
+use crate::attachment_open::{FileOpener, Opening};
 use crate::document_preview::{Preview, image_thumbnail, preview};
 use crate::reader_host::{ReaderKey, ReaderRef};
 use crate::{
@@ -234,7 +234,7 @@ fn split_extension(name: &str) -> (&str, &str) {
 /// What a file is, by its type and otherwise its name: pdf, document,
 /// spreadsheet, presentation, image, video, audio, archive, code, calendar,
 /// message or file. It picks the file's icon.
-fn file_kind(name: &str, media: &str) -> &'static str {
+pub(crate) fn file_kind(name: &str, media: &str) -> &'static str {
     let extension = split_extension(name)
         .1
         .trim_start_matches('.')
@@ -363,9 +363,6 @@ struct Session {
     task: Option<tokio::task::AbortHandle>,
     document: Option<Arc<Vec<u8>>>,
     selected: Option<flectar_mail_core::models::AttachmentMeta>,
-    /// The cached file that waits for the user to confirm it opens, since
-    /// it can run code.
-    pending_open: Option<std::path::PathBuf>,
 }
 impl Session {
     fn stop(&mut self) {
@@ -374,7 +371,6 @@ impl Session {
         }
         self.document = None;
         self.selected = None;
-        self.pending_open = None;
     }
 }
 impl Drop for Session {
@@ -393,83 +389,56 @@ fn close(ui: &MailAttachments<'_>, generation: &AtomicU64, session: &RefCell<Ses
     ui.set_status("".into());
     ui.set_pages(0);
     ui.set_is_image(false);
+}
+
+/// Forget the file that opens in another app, with what it asks or says.
+fn end_opening(ui: &MailAttachments<'_>, opener: &FileOpener) {
+    opener.cancel();
     ui.set_opening("".into());
     ui.set_open_confirmation(false);
     ui.set_open_error("".into());
 }
 
-/// Show what came of opening a file: the question a program asks first, or
+/// Shows what came of opening a file: the question a program asks first, or
 /// why the file did not open.
-fn opened(ui: &MailAttachments<'_>, session: &RefCell<Session>, opening: Opening) {
-    match opening {
-        Opening::Opened => {}
-        Opening::Confirm(path, program) => {
-            session.borrow_mut().pending_open = Some(path);
-            ui.set_open_type(program.label().into());
-            ui.set_open_confirmation(true);
-        }
-        Opening::Failed(error) => {
-            tracing::warn!(%error, "an attachment did not open");
-            ui.set_open_error(if error.trim().is_empty() {
-                "The file did not open.".into()
-            } else {
-                error.into()
-            });
-        }
-    }
-}
-
-/// Open a file in the background, and show what came of it once the reader
-/// still waits for that file.
-fn open_in_background(
-    reader: &ReaderRef,
-    session: &Rc<RefCell<Session>>,
-    id: slint::SharedString,
-    task: tokio::task::JoinHandle<Opening>,
-) {
-    let ui = reader.global::<MailAttachments>();
-    ui.set_opening(id.clone());
-    let window = reader.host();
-    let session = session.clone();
-    let abort = task.abort_handle();
-    if slint::spawn_local(async move {
-        let opening = task
-            .await
-            .unwrap_or_else(|error| Opening::Failed(error.to_string()));
+fn show_opening(window: crate::reader_host::ReaderHost) -> impl FnOnce(Opening) + 'static {
+    move |opening| {
         let Some(reader) = window.upgrade() else {
             return;
         };
         let ui = reader.global::<MailAttachments>();
-        // The reader moved to another message, or closed what it opened.
-        if ui.get_opening() != id {
-            return;
+        match opening {
+            Opening::Opened => ui.set_opening("".into()),
+            Opening::Confirm(program) => {
+                ui.set_open_type(program.label().into());
+                ui.set_open_confirmation(true);
+            }
+            Opening::Failed(error) if error.trim().is_empty() => {
+                ui.set_open_error("The file did not open.".into());
+            }
+            Opening::Failed(error) => ui.set_open_error(error.into()),
         }
-        ui.set_opening("".into());
-        opened(&ui, &session, opening);
-    })
-    .is_err()
-    {
-        abort.abort();
-        ui.set_opening("".into());
     }
 }
 
 /// Attachments for a reader: the files of the message it shows, their
 /// thumbnails, the app the system opens one with, and the dialog that
-/// previews one. Each reader's window has its
-/// own, so a preview in one doesn't close another's.
+/// previews one. Each reader's window has its own, so a preview in one
+/// doesn't close another's.
 pub(crate) fn register(
     reader: &ReaderRef,
     inbox: &Rc<RefCell<InboxState>>,
     runtime: &tokio::runtime::Handle,
     documents: Arc<dyn crate::documents::DocumentProvider>,
     opener: crate::ExternalUrlOpener,
+    temp_dir: std::path::PathBuf,
 ) {
+    let opens_files = opener.opens_files();
+    let opener = FileOpener::new(opener, runtime.clone(), temp_dir);
     let session = Rc::new(RefCell::new(Session {
         task: None,
         document: None,
         selected: None,
-        pending_open: None,
     }));
     let generation = Arc::new(AtomicU64::new(0));
     let host = reader.host();
@@ -492,6 +461,7 @@ pub(crate) fn register(
     let state = inbox.clone();
     let observed = context.clone();
     let window = host.clone();
+    let observed_opener = opener.clone();
     timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(100),
@@ -511,9 +481,9 @@ pub(crate) fn register(
                 _ => true,
             };
             if changed {
-                reader
-                    .global::<MailAttachments>()
-                    .invoke_command("close".into(), "".into());
+                let ui = reader.global::<MailAttachments>();
+                end_opening(&ui, &observed_opener);
+                ui.invoke_command("close".into(), "".into());
                 *observed.borrow_mut() = current;
             }
         },
@@ -668,52 +638,41 @@ pub(crate) fn register(
                 return;
             }
             if action == "open-cancelled" {
-                session.borrow_mut().pending_open = None;
-                ui.set_open_confirmation(false);
-                ui.set_open_error("".into());
+                end_opening(&ui, &opener);
                 return;
             }
             if action == "open-confirmed" {
                 ui.set_open_confirmation(false);
-                let Some(path) = session.borrow_mut().pending_open.take() else {
-                    return;
-                };
-                let name = ui.get_open_name().to_string();
-                let opener = opener.clone();
-                let task = handle.spawn_blocking(move || {
-                    crate::attachment_open::open(&opener, &name, path, true)
-                });
-                let id = session
-                    .borrow()
-                    .selected
-                    .as_ref()
-                    .map(|selected| selected.id.to_string().into())
-                    .unwrap_or_default();
-                open_in_background(&reader, &session, id, task);
+                opener.open_confirmed(show_opening(host.clone()));
                 return;
             }
-            // A file that did not open can still be saved.
-            let action = if action == "open-download" {
-                ui.set_open_error("".into());
-                "download-current".into()
-            } else {
-                action
-            };
             let Some(core) = state.borrow().core.as_ref().map(|core| core.file_core()) else {
                 return;
             };
             let message = reader.global::<EmailReader>().get_message_id();
             // A profile switch may happen before the lifecycle timer's next
             // tick. Never use a retained attachment ID with a different Core.
-            if (action == "page" || action == "download-current")
-                && !context
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(owner, id)| Arc::ptr_eq(owner, &core) && *id == message)
+            if matches!(
+                action.as_str(),
+                "page" | "download-current" | "open-download"
+            ) && !context
+                .borrow()
+                .as_ref()
+                .is_some_and(|(owner, id)| Arc::ptr_eq(owner, &core) && *id == message)
             {
                 close(&ui, &generation, &session);
                 return;
             }
+            // A file that did not open can still be saved, also while a preview
+            // of another one loads.
+            let failed = action == "open-download";
+            let (action, value) = if failed {
+                let id = ui.get_opening();
+                end_opening(&ui, &opener);
+                ("download".into(), id)
+            } else {
+                (action, value)
+            };
             // A message-list chip offers the first file of a conversation
             // that may not be open, so its file comes from the list rows.
             let listed = matches!(action.as_str(), "preview-listed" | "download-listed");
@@ -759,7 +718,7 @@ pub(crate) fn register(
                 "download-listed" => "download".into(),
                 // Where no other app can open files, the file shows in the
                 // preview, or else downloads, as before.
-                "open" if !opener.opens_files() => {
+                "open" if !opens_files => {
                     if previewable(&file_name(&selected), &media_type(&selected)) {
                         "preview".into()
                     } else {
@@ -769,33 +728,21 @@ pub(crate) fn register(
                 _ => action,
             };
             if action == "open" {
-                // One file opens at a time.
-                if !ui.get_opening().is_empty() {
+                if !opener.ready() {
                     return;
                 }
-                let name = file_name(&selected).into_owned();
-                session.borrow_mut().selected = Some(selected.clone());
+                end_opening(&ui, &opener);
                 *context.borrow_mut() = Some((core.clone(), message));
+                let name = file_name(&selected).into_owned();
+                ui.set_opening(selected.id.to_string().into());
                 ui.set_open_name(name.as_str().into());
-                ui.set_open_error("".into());
-                let opener = opener.clone();
-                let id = selected.id;
-                // The same cached file, under the same safe name, as the
-                // preview and Download use.
-                let task = handle.spawn(async move {
-                    let path = match core.get_attachment(id).await {
-                        Ok(path) => std::path::PathBuf::from(path),
-                        Err(error) => return Opening::Failed(error.to_string()),
-                    };
-                    #[cfg(windows)]
-                    crate::documents::mark_of_the_web(&path);
-                    tokio::task::spawn_blocking(move || {
-                        crate::attachment_open::open(&opener, &name, path, false)
-                    })
-                    .await
-                    .unwrap_or_else(|error| Opening::Failed(error.to_string()))
+                let source = Box::pin(async move {
+                    core.get_attachment(selected.id)
+                        .await
+                        .map(Into::into)
+                        .map_err(|error| error.to_string())
                 });
-                open_in_background(&reader, &session, id.to_string().into(), task);
+                opener.open(name, source, show_opening(host.clone()));
                 return;
             }
             if action == "thumbnail" {
@@ -817,7 +764,7 @@ pub(crate) fn register(
                 }
                 return;
             }
-            if ui.get_busy() {
+            if ui.get_busy() && !failed {
                 return;
             }
             let page = value.parse::<u32>().unwrap_or(0);

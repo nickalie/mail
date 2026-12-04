@@ -6,6 +6,8 @@ use std::{path::Path, sync::Arc};
 type OpenUrl = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 type OpenFile = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
 
+const NO_FILE_APPS: &str = "This device can't open files in other apps";
+
 /// The URL service carried by [`crate::PlatformContext`].
 ///
 /// The default uses the system browser, preferring Linux's desktop portal for
@@ -66,8 +68,8 @@ impl ExternalUrlOpener {
         }
         match (&self.files, &self.handler) {
             (Some(open), _) => open(path),
-            (None, None) if cfg!(desktop) => open_system_file(path),
-            _ => Err("This device can't open files in other apps".into()),
+            (None, None) => open_system_file(path),
+            (None, Some(_)) => Err(NO_FILE_APPS.into()),
         }
     }
 
@@ -198,7 +200,8 @@ fn open_system_authorization(address: &url::Url) -> Result<(), String> {
 #[cfg(linux_desktop)]
 fn open_system_file(path: &Path) -> Result<(), String> {
     // xdg-open reaches the host's apps from Flatpak through the portal and
-    // from an AppImage directly. gio is the fallback where it is missing.
+    // from an AppImage directly. gio is the fallback where it is missing
+    // or fails.
     let mut xdg = quiet_command("xdg-open");
     xdg.arg(path);
     let Err(error) = launch(xdg) else {
@@ -253,14 +256,9 @@ fn open_system_file(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(all(desktop, not(any(linux_desktop, target_os = "macos", windows))))]
+#[cfg(not(any(linux_desktop, target_os = "macos", windows)))]
 fn open_system_file(_path: &Path) -> Result<(), String> {
-    Err("This device can't open files in other apps".into())
-}
-
-#[cfg(mobile)]
-fn open_system_file(_path: &Path) -> Result<(), String> {
-    Err("This device can't open files in other apps".into())
+    Err(NO_FILE_APPS.into())
 }
 
 #[cfg(test)]

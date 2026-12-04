@@ -72,6 +72,7 @@ struct Windows {
     runtime: tokio::runtime::Handle,
     documents: Arc<dyn documents::DocumentProvider>,
     opener: ExternalUrlOpener,
+    temp_dir: std::path::PathBuf,
     next_id: Cell<u64>,
     open: RefCell<Vec<Rc<WindowReader>>>,
 }
@@ -106,6 +107,7 @@ pub(super) fn install(
     runtime: &tokio::runtime::Handle,
     documents: Arc<dyn documents::DocumentProvider>,
     opener: ExternalUrlOpener,
+    temp_dir: std::path::PathBuf,
 ) {
     WINDOWS.set(Some(Rc::new(Windows {
         app: app.as_weak(),
@@ -113,6 +115,7 @@ pub(super) fn install(
         runtime: runtime.clone(),
         documents,
         opener,
+        temp_dir,
         next_id: Cell::new(0),
         open: RefCell::default(),
     })));
@@ -715,6 +718,7 @@ fn connect(windows: &Rc<Windows>, app: &AppWindow, reader: &Rc<WindowReader>) {
         &windows.runtime,
         windows.documents.clone(),
         windows.opener.clone(),
+        windows.temp_dir.clone(),
     );
     crate::move_picker::attach(&host, &windows.state, &windows.runtime);
     crate::when_picker::attach_reader(&host, &windows.state, &windows.runtime);
