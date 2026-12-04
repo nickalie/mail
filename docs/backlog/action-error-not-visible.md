@@ -1,16 +1,19 @@
 ---
 worth: yes
-where: src/mail_work.rs:414
+where: src/main.rs:6508
 added: 2026-12-04
 ---
-# The error of a message action does not show
+# Some errors of a message action do not show
 
-When archive, trash, spam or move fails, the app calls `set_render_status` with "Message action failed: …". That
-sets `render-message` in `ui/app.slint`, and only the private property `render_status` reads it. No visible element
-shows it. Thus the user does not see why a row stayed in the list.
+The core can refuse a queued archive, trash, spam or move. `src/mail_work.rs` then shows the error in the notice
+toast. Other callers still give "Message action failed: …" only to `set_render_status`. That sets `render-message`
+in `ui/app.slint`, and only the private property `render_status` reads it. No visible element shows it.
 
-For example, Trash refuses a message in **Scheduled**, or a conversation that contains one. Delete then seems to do
-nothing. `src/main.rs` and `src/reader_window.rs` send other action errors to the same property.
+These callers stay:
 
-Show the error in the notice toast (`crate::undo::tell`) when no Undo notice shows. See
+- `src/main.rs`: the toolbar, the row menu, Empty Trash and a drop on a mailbox. They report an error that occurs
+  before the action goes to the queue, for example "a message action is already pending".
+- `src/reader_window.rs`: an action from the reader window.
+
+Show these errors in the notice toast (`crate::undo::tell`) too. See
 [partial-failure-removes-undo.md](partial-failure-removes-undo.md) for a batch in which some rows moved.
