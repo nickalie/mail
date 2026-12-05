@@ -748,8 +748,8 @@ pub(crate) fn register(
                                 .into(),
                         );
                     }
-                    let charset = core
-                        .attachment_charset(selected.id)
+                    let bytes = core
+                        .utf8_attachment(selected.id, bytes)
                         .await
                         .map_err(|e| e.to_string())?;
                     preview(
@@ -759,7 +759,6 @@ pub(crate) fn register(
                             .as_deref()
                             .unwrap_or("application/octet-stream"),
                         selected.filename.as_deref().unwrap_or(""),
-                        charset.as_deref(),
                     )
                     .await
                     .map(Some)

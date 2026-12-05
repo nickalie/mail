@@ -8041,7 +8041,7 @@ impl Core {
                     .await
                 {
                     Ok(raw) => match crate::mime::extract_attachment(&raw, part_id) {
-                        Ok(file) => Some(file),
+                        Ok(value) => Some(value),
                         Err(error) if imap_section.is_none() => return Err(error),
                         Err(_) => None,
                     },
@@ -8054,10 +8054,8 @@ impl Core {
             }
             _ => None,
         };
-        // The charset of a text file comes with the file. When the account
-        // reads the file, it also keeps the charset that it knows.
-        let (bytes, parsed_name, charset) = if let Some(file) = legacy {
-            (file.bytes, file.name, Some(file.charset))
+        let file = if let Some(file) = legacy {
+            file
         } else {
             let handle = self
                 .handles
@@ -8066,12 +8064,12 @@ impl Core {
                 .get(&row.account_id)
                 .cloned()
                 .ok_or_else(|| CoreError::NotFound(format!("account {}", row.account_id)))?;
-            (handle.fetch_attachment(attachment_id).await?, None, None)
+            handle.fetch_attachment(attachment_id).await?
         };
 
         let mut safe_name = safe_filename(
             &filename
-                .or(parsed_name)
+                .or(file.name)
                 .map(|name| crate::mime::shown_attachment_name(&name))
                 .unwrap_or_else(|| crate::mime::unnamed_attachment_name(attachment_id)),
         );
@@ -8099,23 +8097,16 @@ impl Core {
                 "attachment name did not reduce to a safe file name".into(),
             ));
         }
-        crate::file_io::write_atomic(&path, &bytes, "attachment cache").await?;
+        crate::file_io::write_atomic(&path, &file.bytes, "attachment cache").await?;
 
         let path_str = path.to_string_lossy().to_string();
         let p = path_str.clone();
         self.db
             .write(move |conn| {
                 conn.execute(
-                    "UPDATE attachments SET file_path = ?2 WHERE id = ?1",
-                    rusqlite::params![attachment_id, p],
+                    "UPDATE attachments SET file_path = ?2, charset = ?3 WHERE id = ?1",
+                    rusqlite::params![attachment_id, p, file.charset],
                 )?;
-                if let Some(charset) = charset {
-                    repo::messages::set_attachment_charset(
-                        conn,
-                        attachment_id,
-                        charset.as_deref(),
-                    )?;
-                }
                 Ok(())
             })
             .await?;
@@ -8125,21 +8116,28 @@ impl Core {
         Ok(path_str)
     }
 
-    /// The charset of the text in the file of an attachment, when its part
-    /// declared one. The file keeps the bytes of its sender.
-    pub async fn attachment_charset(&self, attachment_id: i64) -> Result<Option<String>> {
-        self.db
+    /// The bytes of a cached attachment, with its text in UTF-8. The file
+    /// keeps the charset of its sender.
+    pub async fn utf8_attachment(&self, attachment_id: i64, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let charset: Option<String> = self
+            .db
             .read(move |conn| {
                 Ok(conn
                     .query_row(
                         "SELECT charset FROM attachments WHERE id = ?1",
-                        rusqlite::params![attachment_id],
+                        [attachment_id],
                         |row| row.get(0),
                     )
                     .optional()?
                     .flatten())
             })
-            .await
+            .await?;
+        Ok(
+            match charset.and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes())) {
+                Some(encoding) => encoding.decode(&bytes).0.into_owned().into_bytes(),
+                None => bytes,
+            },
+        )
     }
 
     /// Compose "To" autocomplete. `account_id` Some scopes suggestions to the

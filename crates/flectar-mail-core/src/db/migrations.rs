@@ -1944,50 +1944,6 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_takes_text_attachments_again_from_their_source() {
-        let mut conn = staged(80);
-        conn.execute_batch(
-            "INSERT INTO accounts (
-               id, email, provider, auth_kind, mail_protocol, username, incoming_host,
-               incoming_port, smtp_host, smtp_port, created_at, settings_json
-             ) VALUES (1, 'me@imap.example', 'generic', 'password', 'imap', 'me', 'h', 993,
-                       'h', 587, 0, '{}');
-             INSERT INTO folders (id, account_id, path, role) VALUES (1, 1, 'INBOX', 'inbox');
-             INSERT INTO threads (id, account_id, subject_norm) VALUES (1, 1, 's');
-             INSERT INTO messages (
-               id, account_id, thread_id, folder_id, uid, subject, from_addr, date,
-               raw_path, is_draft, is_outgoing
-             ) VALUES
-               (1, 1, 1, 1, 1, 'kept', 'a@mail.example', 1, '/m/1.eml', 0, 0),
-               (2, 1, 1, 1, 2, 'on the server', 'a@mail.example', 2, NULL, 0, 0),
-               (3, 1, 1, 1, 3, 'draft', 'a@mail.example', 3, '/m/3.eml', 1, 0),
-               (4, 1, 1, 1, 4, 'sent', 'a@mail.example', 4, '/m/4.eml', 0, 1);
-             INSERT INTO attachments (
-               id, message_id, filename, mime_type, file_path, imap_section, jmap_blob_id
-             ) VALUES
-               (1, 1, 'a.csv', 'text/csv', '/c/1', NULL, NULL),
-               (2, 1, 'a.pdf', 'application/pdf', '/c/2', NULL, NULL),
-               (3, 1, 'b.xml', 'text/xml', '/c/3', NULL, 'blob-3'),
-               (4, 2, 'c.txt', 'TEXT/plain', '/c/4', '2', NULL),
-               (5, 2, 'd.txt', 'text/plain', '/c/5', NULL, NULL),
-               (6, 3, 'e.txt', 'text/plain', '/c/6', NULL, NULL),
-               (7, 4, 'f.txt', 'text/plain', '/c/7', NULL, NULL);",
-        )
-        .unwrap();
-
-        upgrade_to(&mut conn, 81).unwrap();
-
-        let cached: Vec<i64> = conn
-            .prepare("SELECT id FROM attachments WHERE file_path IS NOT NULL ORDER BY id")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(cached, [2, 3, 5, 6, 7]);
-    }
-
-    #[test]
     fn a_rebuild_that_orphans_rows_changes_nothing() {
         let mut conn = fresh();
         seed_mail_graph(&conn);

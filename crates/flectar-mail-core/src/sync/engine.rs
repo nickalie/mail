@@ -30,6 +30,7 @@ use crate::db::repo::{self, folders::Folder};
 use crate::error::{CoreError, Result};
 use crate::events::{CoreEvent, EventBus, SyncProgress};
 use crate::imap::{self, FetchedHeader, ImapCredentials, Session};
+use crate::mime::PartFile;
 use crate::models::*;
 use crate::oauth::tokens::TokenProvider;
 use crate::queue;
@@ -208,7 +209,7 @@ pub(crate) enum PriorityFetchCmd {
     Body(i64),
     Attachment {
         attachment_id: i64,
-        complete: oneshot::Sender<std::result::Result<Vec<u8>, String>>,
+        complete: oneshot::Sender<std::result::Result<PartFile, String>>,
     },
     /// Search the account's server past the mail kept here.
     Search {
@@ -363,7 +364,7 @@ impl AccountHandle {
             .map_err(CoreError::Other)
     }
 
-    pub async fn fetch_attachment(&self, attachment_id: i64) -> Result<Vec<u8>> {
+    pub async fn fetch_attachment(&self, attachment_id: i64) -> Result<PartFile> {
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -875,7 +876,7 @@ async fn fetch_attachment_bytes(
     ctx: &SyncCtx,
     session: &mut Session,
     attachment_id: i64,
-) -> Result<Vec<u8>> {
+) -> Result<PartFile> {
     let (message_id, section) = ctx
         .db
         .read(move |conn| {
@@ -911,14 +912,7 @@ async fn fetch_attachment_bytes(
     let fetched = imap::fetch_attachment_section(session, uid as u32, &section)
         .await?
         .ok_or_else(|| CoreError::NotFound(format!("attachment section {section}")))?;
-    let file = crate::mime::decode_attachment_section(&fetched.mime_header, &fetched.body)?;
-    let charset = file.charset;
-    ctx.db
-        .write(move |conn| {
-            repo::messages::set_attachment_charset(conn, attachment_id, charset.as_deref())
-        })
-        .await?;
-    Ok(file.bytes)
+    crate::mime::decode_attachment_section(&fetched.mime_header, &fetched.body)
 }
 
 /// Fetch bodies for a set of messages, grouping by folder so each folder's UIDs

@@ -925,83 +925,60 @@ fn decode_text_section_inner(
 
 /// Decode one on-demand attachment MIME entity without parsing or retaining a
 /// complete RFC 5322 message.
-pub fn decode_attachment_section(
-    mime_header: &[u8],
-    encoded_body: &[u8],
-) -> Result<AttachmentFile> {
+pub fn decode_attachment_section(mime_header: &[u8], encoded_body: &[u8]) -> Result<PartFile> {
     let raw = section_entity(mime_header, encoded_body);
     let msg = mail_parser::MessageParser::default()
         .parse(&raw)
         .ok_or_else(|| CoreError::Mime("unparseable attachment MIME section".into()))?;
-    Ok(AttachmentFile::new(&msg, msg.root_part()))
+    Ok(PartFile::new(&msg, msg.root_part()))
 }
 
-/// A file of a message, as its sender gave it.
-#[derive(Debug, PartialEq)]
-pub struct AttachmentFile {
+/// A file of a message, with the bytes of its sender.
+#[derive(Debug, Default, PartialEq)]
+pub struct PartFile {
     pub bytes: Vec<u8>,
     pub name: Option<String>,
-    /// The charset of the text in `bytes`, as the part declared it.
+    /// The charset that the part of a text file declared.
     pub charset: Option<String>,
 }
 
-impl AttachmentFile {
+impl PartFile {
     fn new(message: &mail_parser::Message, part: &mail_parser::MessagePart) -> Self {
-        let text = sender_text(message, part);
-        let charset = text.is_some().then(|| part_charset(part)).flatten();
+        use mail_parser::{Encoding, MimeHeaders, PartType, parsers::MessageStream};
+
+        let name = part.attachment_name().map(str::to_owned);
+        let content_type = part.content_type();
+        // A forwarded message that the parser cannot read also becomes text. Its
+        // part can continue past the closing boundary.
+        if !matches!(part.body, PartType::Text(_) | PartType::Html(_))
+            || content_type.is_some_and(|value| value.ctype().eq_ignore_ascii_case("message"))
+        {
+            return Self {
+                bytes: part.contents().to_vec(),
+                name,
+                charset: None,
+            };
+        }
+        // The parser changes text to UTF-8. Undo only the transfer encoding.
+        let body = message
+            .raw_message
+            .get(part.offset_body as usize..part.offset_end as usize)
+            .unwrap_or_default();
+        let mut stream = MessageStream::new(body);
         Self {
-            bytes: text.unwrap_or_else(|| part.contents().to_vec()),
-            name: part.attachment_name().map(str::to_owned),
-            charset,
+            bytes: match part.encoding {
+                Encoding::None => body.to_vec(),
+                Encoding::Base64 => stream.decode_base64_mime(b"").1.into_owned(),
+                Encoding::QuotedPrintable => {
+                    stream.decode_quoted_printable_mime(b"").1.into_owned()
+                }
+            },
+            name,
+            charset: content_type
+                .and_then(|value| value.attribute("charset"))
+                .map(str::to_owned),
         }
     }
-}
-
-/// The text of a file as its sender gave it. The parser changes text to
-/// UTF-8, but a file keeps its charset. None for a part that the parser does
-/// not keep as text.
-fn sender_text(message: &mail_parser::Message, part: &mail_parser::MessagePart) -> Option<Vec<u8>> {
-    use mail_parser::{Encoding, MimeHeaders, PartType, parsers::MessageStream};
-
-    if !matches!(part.body, PartType::Text(_) | PartType::Html(_))
-        // The parser keeps a message that it cannot read as text. The part of
-        // such a message can continue past its closing boundary, but its text
-        // stops there.
-        || part
-            .content_type()
-            .is_some_and(|content_type| content_type.ctype().eq_ignore_ascii_case("message"))
-    {
-        return None;
-    }
-    let body = message
-        .raw_message
-        .get(part.offset_body as usize..part.offset_end as usize)
-        .unwrap_or_default();
-    let mut stream = MessageStream::new(body);
-    Some(match part.encoding {
-        Encoding::None => body.to_vec(),
-        Encoding::Base64 => stream.decode_base64_mime(b"").1.into_owned(),
-        Encoding::QuotedPrintable => stream.decode_quoted_printable_mime(b"").1.into_owned(),
-    })
-}
-
-fn part_charset(part: &mail_parser::MessagePart) -> Option<String> {
-    use mail_parser::MimeHeaders;
-    part.content_type()?
-        .attribute("charset")
-        .map(|charset| charset.trim().to_owned())
-        .filter(|charset| !charset.is_empty())
-}
-
-/// The text of a text file: in the charset of its byte order mark, else in
-/// `charset`, else in UTF-8. The flag is true when some bytes are not valid
-/// in that charset.
-pub fn file_text<'a>(bytes: &'a [u8], charset: Option<&str>) -> (std::borrow::Cow<'a, str>, bool) {
-    let encoding = charset
-        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
-    let (text, _, errors) = encoding.decode(bytes);
-    (text, errors)
 }
 
 #[cfg(test)]
@@ -1461,7 +1438,7 @@ mod selective_section_tests {
                      Content-Transfer-Encoding: {encoding}\r\n\r\n"
                 );
                 let case = format!("{content_type}, {encoding}");
-                let expected = AttachmentFile {
+                let expected = PartFile {
                     bytes: file.to_vec(),
                     name: Some("invoice.xml".into()),
                     charset: content_type
@@ -1492,9 +1469,6 @@ mod selective_section_tests {
                     expected,
                     "{case}"
                 );
-                // The list gives the size of the file that a save writes.
-                let listed = parse_message(&message).unwrap().attachments;
-                assert_eq!(listed[0].size, file.len() as i64, "{case}");
                 // The file of a message inside this one.
                 let forwarded = [b"Content-Type: message/rfc822\r\n\r\n", &message[..]].concat();
                 let outer = mixed("outer", &forwarded);
@@ -3773,8 +3747,7 @@ fn collect_attachments(
             part_id: part_id.clone(),
             filename,
             mime_type,
-            size: sender_text(message, part).map_or(part.contents().len(), |text| text.len())
-                as i64,
+            size: part.contents().len() as i64,
             is_inline,
             content_id,
         });
@@ -3858,7 +3831,7 @@ pub fn parse_header_block(raw: &[u8]) -> Result<ParsedHeaders> {
 /// Extract one attachment's bytes from a raw message by its part id: its
 /// index among the message's attachments, after those of the messages it is
 /// inside of, as [`parse_message`] numbers them.
-pub fn extract_attachment(raw: &[u8], part_id: &str) -> Result<AttachmentFile> {
+pub fn extract_attachment(raw: &[u8], part_id: &str) -> Result<PartFile> {
     let msg = mail_parser::MessageParser::default()
         .parse(raw)
         .ok_or_else(|| CoreError::Mime("unparseable message".into()))?;
@@ -3873,7 +3846,7 @@ pub fn extract_attachment(raw: &[u8], part_id: &str) -> Result<AttachmentFile> {
             .nth(index)
             .ok_or_else(|| CoreError::NotFound("attachment".into()))?;
         if indexes.peek().is_none() {
-            return Ok(AttachmentFile::new(message, part));
+            return Ok(PartFile::new(message, part));
         }
         message = part
             .message()

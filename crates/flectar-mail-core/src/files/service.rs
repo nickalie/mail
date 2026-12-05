@@ -18,8 +18,6 @@ pub enum Preview {
         data: Vec<u8>,
         media: String,
         name: String,
-        /// The charset of a text file, as its part declared it.
-        charset: Option<String>,
     },
 }
 #[derive(Clone)]
@@ -1133,7 +1131,10 @@ async fn perform(
                         .attachment_file_content(a)
                         .await
                         .map_err(|e| e.to_string())?;
-                    read_bounded(Path::new(&path), 16 * 1024 * 1024).await?
+                    let data = read_bounded(Path::new(&path), 16 * 1024 * 1024).await?;
+                    core.utf8_attachment(a.id, data)
+                        .await
+                        .map_err(|e| e.to_string())?
                 }
                 Entry::Remote(n) => {
                     if n.size.is_some_and(|n| n > 16 * 1024 * 1024) {
@@ -1155,25 +1156,11 @@ async fn perform(
                     read_bounded(&path, 16 * 1024 * 1024).await?
                 }
             };
-            let (media, name, charset) = match entry {
-                Entry::Attachment(a) => {
-                    let charset = match a.remote {
-                        Some(_) => None,
-                        None => core
-                            .attachment_charset(a.id)
-                            .await
-                            .map_err(|e| e.to_string())?,
-                    };
-                    (a.media_type, a.filename, charset)
-                }
-                Entry::Remote(n) => (n.media_type.unwrap_or_default(), n.name, None),
+            let (media, name) = match entry {
+                Entry::Attachment(a) => (a.media_type, a.filename),
+                Entry::Remote(n) => (n.media_type.unwrap_or_default(), n.name),
             };
-            return Ok(Output::Preview(Preview::Data {
-                data,
-                media,
-                name,
-                charset,
-            }));
+            return Ok(Output::Preview(Preview::Data { data, media, name }));
         }
         "folder" => {
             if !dir.can_create {

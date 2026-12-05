@@ -34,14 +34,7 @@ pub(crate) fn declared_pdf(media: &str, name: &str) -> bool {
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pdf"))
 }
 
-/// `charset` is the charset that the part of a text file declared. The file
-/// keeps the bytes of its sender.
-pub(crate) async fn preview(
-    data: Vec<u8>,
-    media: &str,
-    name: &str,
-    charset: Option<&str>,
-) -> Result<Preview> {
+pub(crate) async fn preview(data: Vec<u8>, media: &str, name: &str) -> Result<Preview> {
     let normalized = media
         .split(';')
         .next()
@@ -89,8 +82,7 @@ pub(crate) async fn preview(
     if (media.starts_with("text/") || matches!(media, "application/json" | "application/xml"))
         && data.len() <= 1024 * 1024
     {
-        let (text, _) = flectar_mail_core::mime::file_text(&data, charset);
-        return Ok(Preview::Text(text.into_owned()));
+        return Ok(Preview::Text(String::from_utf8_lossy(&data).into_owned()));
     }
     Ok(Preview::Text("Preview is available for PDF, images and text files. Download this file to view it in a local application.".into()))
 }
@@ -185,13 +177,13 @@ mod tests {
         };
         runtime.block_on(async {
             // An image decoder, not PDFium, rejects it.
-            let image = preview(pdf.clone(), "image/png", "photo.png", None).await;
+            let image = preview(pdf.clone(), "image/png", "photo.png").await;
             assert_eq!(
                 image.err().as_deref(),
                 Some("Could not decode this image safely. Download it to view locally.")
             );
             // Text is shown as text.
-            let shown = text(preview(pdf.clone(), "text/plain", "notes.txt", None).await);
+            let shown = text(preview(pdf.clone(), "text/plain", "notes.txt").await);
             assert!(shown.starts_with("%PDF-1.7"));
             // Other types, and generic types without a PDF name, are not previewed.
             for (media, name) in [
@@ -199,7 +191,7 @@ mod tests {
                 ("application/octet-stream", "report.bin"),
                 ("application/octet-stream", ""),
             ] {
-                let shown = text(preview(pdf.clone(), media, name, None).await);
+                let shown = text(preview(pdf.clone(), media, name).await);
                 assert!(
                     shown.starts_with("Preview is available for PDF"),
                     "{media} {name}"
@@ -207,29 +199,12 @@ mod tests {
             }
             // A declared PDF must also start like one before PDFium sees it.
             let html = b"<html>not a PDF</html>".to_vec();
-            let disguised = preview(html, "application/pdf", "report.pdf", None).await;
+            let disguised = preview(html, "application/pdf", "report.pdf").await;
             assert_eq!(
                 disguised.err().as_deref(),
                 Some("This file does not look like a PDF. Download it to view locally.")
             );
         });
-    }
-
-    #[test]
-    fn text_files_show_in_the_charset_of_their_part() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        // "Счёт" in windows-1251. The file keeps the bytes of its sender.
-        let invoice = b"\xd1\xf7\xb8\xf2".to_vec();
-        let shown = runtime.block_on(preview(
-            invoice,
-            "text/csv",
-            "invoice.csv",
-            Some("windows-1251"),
-        ));
-        assert!(matches!(shown, Ok(Preview::Text(text)) if text == "Счёт"));
     }
 
     #[test]

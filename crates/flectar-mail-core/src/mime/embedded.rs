@@ -402,8 +402,7 @@ fn push_escaped(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        AttachmentFile, MimePlan, TextSectionKind, extract_attachment, parse_message,
-        plan_bodystructure,
+        MimePlan, PartFile, TextSectionKind, extract_attachment, parse_message, plan_bodystructure,
     };
     use super::*;
 
@@ -636,7 +635,7 @@ mod tests {
         assert!(parsed.calendar_parts.is_empty());
         assert_eq!(
             extract_attachment(raw.as_bytes(), "0.1").unwrap(),
-            AttachmentFile {
+            PartFile {
                 bytes: b"%PDF-1.4\n".to_vec(),
                 name: Some("plan.pdf".to_owned()),
                 charset: None,

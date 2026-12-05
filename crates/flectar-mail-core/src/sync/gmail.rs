@@ -16,6 +16,7 @@ use crate::db::repo::{self, messages::NewMessage};
 use crate::error::{CoreError, LimitKind, Result};
 use crate::events::{CoreEvent, SyncProgress};
 use crate::http_body;
+use crate::mime::PartFile;
 use crate::models::{
     AccountConfig, AccountSettings, Address, AuthKind, AutoReply, LabelListVisibility, MailHistory,
     Provider, ServerSearchCursor, now_ms, roles,
@@ -5534,7 +5535,7 @@ async fn search_server(
     })
 }
 
-async fn fetch_attachment(ctx: &SyncCtx, api: &GmailApi, attachment_id: i64) -> Result<Vec<u8>> {
+async fn fetch_attachment(ctx: &SyncCtx, api: &GmailApi, attachment_id: i64) -> Result<PartFile> {
     let (message_id, provider_attachment_id): (String, Option<String>) = ctx
         .db
         .read(move |conn| {
@@ -5550,7 +5551,10 @@ async fn fetch_attachment(ctx: &SyncCtx, api: &GmailApi, attachment_id: i64) -> 
         .await?;
     let provider_attachment_id = provider_attachment_id
         .ok_or_else(|| CoreError::NotFound("Gmail attachment resource".into()))?;
-    api.attachment(&message_id, &provider_attachment_id).await
+    Ok(PartFile {
+        bytes: api.attachment(&message_id, &provider_attachment_id).await?,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
