@@ -10,6 +10,8 @@ mod app_icon;
 mod account_removal_tests;
 mod app_runtime;
 mod attachment_controller;
+#[cfg(all(test, linux_desktop))]
+mod attachment_launcher_tests;
 mod attachment_open;
 mod attachment_reminder;
 mod auto_replies;

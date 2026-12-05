@@ -63,7 +63,7 @@ fn settle(app: &AppWindow, runtime: &tokio::runtime::Runtime, state: &Rc<RefCell
 }
 
 /// The inbox of [`seed_inbox`], shown in `app`.
-fn open_inbox(
+pub(super) fn open_inbox(
     app: &AppWindow,
 ) -> (
     tokio::runtime::Runtime,
