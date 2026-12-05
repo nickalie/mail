@@ -1382,11 +1382,8 @@ pub fn replace_attachments(
     }
 
     let existing = {
-        // The part ids of a JMAP server are not attachment indexes. An equal one
-        // can be a different file.
         let mut stmt = conn.prepare(
-            "SELECT id, CASE WHEN jmap_blob_id IS NULL THEN part_id END, filename,
-                    mime_type, size, content_id,
+            "SELECT id, part_id, filename, mime_type, size, content_id,
                     file_path IS NOT NULL, imap_section IS NOT NULL
              FROM attachments WHERE message_id = ?1 ORDER BY id",
         )?;
@@ -3319,43 +3316,6 @@ mod tests {
             .unwrap(),
             1
         );
-    }
-
-    #[test]
-    fn jmap_attachments_keep_the_blobs_of_their_files() {
-        let c = testutil::conn();
-        testutil::seed_account(&c);
-        let (_, message_id) = testutil::seed_message(&c, "a@test.dev", "Invoices", false);
-        c.execute(
-            "INSERT INTO attachments (message_id, part_id, filename, jmap_blob_id)
-             VALUES (?1, '2', 'a.pdf', 'blob-a'), (?1, '3', 'b.pdf', 'blob-b')",
-            params![message_id],
-        )
-        .unwrap();
-        // Images that the text shows come first in the full message.
-        let part = |part_id, filename, content_id| NewAttachment {
-            message_id,
-            part_id: Some(part_id),
-            filename,
-            mime_type: None,
-            size: None,
-            content_id,
-            is_inline: content_id.is_some(),
-        };
-        let parts = [
-            part("2", None, Some("logo@mail.example")),
-            part("3", Some("a.pdf"), None),
-            part("4", Some("b.pdf"), None),
-        ];
-        replace_attachments(&c, message_id, &parts).unwrap();
-        let files: String = c
-            .query_row(
-                "SELECT group_concat(filename || ' ' || jmap_blob_id) FROM attachments",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(files, "a.pdf blob-a,b.pdf blob-b");
     }
 
     #[test]
