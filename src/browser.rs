@@ -234,7 +234,14 @@ fn open_system_file(path: &Path) -> Result<(), String> {
 fn open_system_file(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Windows keeps the files of the Store build in its package's folder, and
+    // other apps find them only there. The way through an address drops the
+    // `\\?\` of the real path, which many apps don't take.
+    let real = std::fs::canonicalize(path)
+        .ok()
+        .and_then(|path| url::Url::from_file_path(path).ok()?.to_file_path().ok());
+    let file = real.as_deref().unwrap_or(path).as_os_str();
+    let file: Vec<u16> = file.encode_wide().chain([0]).collect();
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     // SAFETY: `file` and `verb` are live, NUL-terminated UTF-16 strings, and
     // every other pointer argument may be null.
