@@ -3,6 +3,7 @@ import { OpenPgpReader } from "components/account-mail-preferences.slint";
 import { MailAttachments } from "models.slint";
 import { ReaderUi } from "reader-ui.slint";
 import { AttachmentPreviewDialog } from "dialogs/attachment-preview-dialog.slint";
+import { AttachmentOpenDialog } from "dialogs/attachment-open-dialog.slint";
 export { MailAttachments, MailAttachment } from "models.slint";
 export { ReaderUi, ReaderWindows } from "reader-ui.slint";
 export { ReaderWindow } from "reader-window.slint";
@@ -907,6 +908,7 @@ export global I18n {
         if (key == "Added {} attachments.") { return @tr("Added {} attachments.", argument); }
         if (key == "Attachments added: {}. Skipped: {} (duplicate, unreadable, or over the 25 MB total limit).") { return @tr("Attachments added: {}. Skipped: {} (duplicate, unreadable, or over the 25 MB total limit).", argument, second-argument); }
         if (key == "Attachment removed.") { return @tr("Attachment removed."); }
+        if (key == "Could not open {}: {}") { return @tr("Could not open {}: {}", argument, second-argument); }
         if (key == "Insert images in this email") { return @tr("Insert images in this email"); }
         if (key == "Images") { return @tr("Images"); }
         if (key == "Could not add images: {}") { return @tr("Could not add images: {}", argument); }
@@ -1760,6 +1762,8 @@ export component AppWindow inherits Window {
         || BlockSender.stage != ""
         || ContactImport.stage != ""
         || root.trash-delete-open
+        || MailAttachments.open-confirmation
+        || MailAttachments.open-error != ""
         || root.mark-all-read-open
         || MailRules.run-open
         || AutoReplies.question-open
@@ -1917,6 +1921,7 @@ export component AppWindow inherits Window {
         // The import dialog covers everything; accounts being written cannot
         // be abandoned, so back waits for that step to finish.
         if AccountImport.open { return "import"; }
+        if MailAttachments.open-confirmation || MailAttachments.open-error != "" { return "attachment-open"; }
         if MailAttachments.open { return "attachments"; }
         if root.active_view == "files" {
             if FilesUi.transfers-open { return "files-transfers"; }
@@ -1945,6 +1950,8 @@ export component AppWindow inherits Window {
     function take-back-step(step: string) -> bool {
         if step == "import" {
             if AccountImport.stage != "importing" { AccountImport.close(); }
+        } else if step == "attachment-open" {
+            MailAttachments.command("open-cancelled", "");
         } else if step == "attachments" {
             MailAttachments.command("close", "");
         } else if step == "files-transfers" {
@@ -3332,6 +3339,12 @@ export component AppWindow inherits Window {
         width: root.content-width;
         height: root.content-height;
         compact: root.compact-layout;
+    }
+    AttachmentOpenDialog {
+        x: root.content-x; y: root.content-y;
+        width: root.content-width;
+        height: root.content-height;
+        z: 2100;
     }
 
     // Below the tab strip and inside the safe area, like the dialogs.

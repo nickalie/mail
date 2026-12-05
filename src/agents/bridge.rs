@@ -717,6 +717,44 @@ mod tests {
         assert!(off.contains("Writing drafts is off"), "{off}");
     }
 
+    /// Agents do not change a draft the user threw away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_leave_their_drafts_in_trash() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let created = host.create(json!([])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        let account_id = host.account_id;
+        host.core
+            .db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO folders (account_id, path, role) VALUES (?1, 'Trash', 'trash')",
+                    [account_id],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET folder_id = (SELECT id FROM folders WHERE role = 'trash')
+                     WHERE id = ?1",
+                    [draft_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let refused = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "subject": "Changed" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("Trash"), "{refused}");
+        assert_eq!(
+            host.core.get_draft(draft_id).await.unwrap().subject,
+            "Plans"
+        );
+    }
+
     /// An agent reads its draft back and sees the files of the draft, but not
     /// where the app keeps them.
     #[tokio::test(flavor = "multi_thread")]

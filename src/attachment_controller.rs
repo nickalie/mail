@@ -1,5 +1,6 @@
 //! Mail attachment metadata and an independent dialog session. Files and Mail
 //! share bounded decoders/PDF workers; opening Mail never changes Files state.
+use crate::attachment_open::{FileOpener, Opening};
 use crate::document_preview::{Preview, image_thumbnail, preview};
 use crate::reader_host::{ReaderKey, ReaderRef};
 use crate::{
@@ -379,15 +380,52 @@ fn close(ui: &MailAttachments<'_>, generation: &AtomicU64, session: &RefCell<Ses
     ui.set_is_image(false);
 }
 
+/// Forget the file that opens in another app, with what it asks or says.
+fn end_opening(ui: &MailAttachments<'_>, opener: &FileOpener) {
+    opener.cancel();
+    ui.set_opening("".into());
+    ui.set_open_confirmation(false);
+    ui.set_open_error("".into());
+}
+
+/// Shows what came of opening a file: the question a program asks first, or
+/// why the file did not open.
+fn show_opening(window: crate::reader_host::ReaderHost) -> impl FnOnce(Opening) + 'static {
+    move |opening| {
+        let Some(reader) = window.upgrade() else {
+            return;
+        };
+        let ui = reader.global::<MailAttachments>();
+        if let Opening::Confirm(file_type) = opening {
+            ui.set_open_type(file_type.into());
+            ui.set_open_confirmation(true);
+            return;
+        }
+        ui.set_opening("".into());
+        match opening {
+            Opening::Failed(error) if error.trim().is_empty() => {
+                ui.set_open_error("The file did not open.".into());
+            }
+            Opening::Failed(error) => ui.set_open_error(error.into()),
+            _ => {}
+        }
+    }
+}
+
 /// Attachments for a reader: the files of the message it shows, their
-/// thumbnails, and the dialog that previews one. Each reader's window has its
-/// own, so a preview in one doesn't close another's.
+/// thumbnails, the app the system opens one with, and the dialog that
+/// previews one. Each reader's window has its own, so a preview in one
+/// doesn't close another's.
 pub(crate) fn register(
     reader: &ReaderRef,
     inbox: &Rc<RefCell<InboxState>>,
     runtime: &tokio::runtime::Handle,
     documents: Arc<dyn crate::documents::DocumentProvider>,
+    opener: crate::ExternalUrlOpener,
+    temp_dir: std::path::PathBuf,
 ) {
+    let opens_files = opener.opens_files();
+    let opener = FileOpener::new(opener, runtime.clone(), temp_dir);
     let session = Rc::new(RefCell::new(Session {
         task: None,
         document: None,
@@ -414,6 +452,7 @@ pub(crate) fn register(
     let state = inbox.clone();
     let observed = context.clone();
     let window = host.clone();
+    let observed_opener = opener.clone();
     timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(100),
@@ -433,9 +472,9 @@ pub(crate) fn register(
                 _ => true,
             };
             if changed {
-                reader
-                    .global::<MailAttachments>()
-                    .invoke_command("close".into(), "".into());
+                let ui = reader.global::<MailAttachments>();
+                end_opening(&ui, &observed_opener);
+                ui.invoke_command("close".into(), "".into());
                 *observed.borrow_mut() = current;
             }
         },
@@ -589,6 +628,15 @@ pub(crate) fn register(
                 close(&ui, &generation, &session);
                 return;
             }
+            if action == "open-cancelled" {
+                end_opening(&ui, &opener);
+                return;
+            }
+            if action == "open-confirmed" {
+                ui.set_open_confirmation(false);
+                opener.open_confirmed(show_opening(host.clone()));
+                return;
+            }
             let Some(core) = state.borrow().core.as_ref().map(|core| core.file_core()) else {
                 return;
             };
@@ -647,8 +695,35 @@ pub(crate) fn register(
             let action = match action.as_str() {
                 "preview-listed" => "preview".into(),
                 "download-listed" => "download".into(),
+                // Where no other app can open files, the file shows in the
+                // preview, or else downloads, as before.
+                "open" if !opens_files => {
+                    if previewable(&file_name(&selected), &media_type(&selected)) {
+                        "preview".into()
+                    } else {
+                        "download".into()
+                    }
+                }
                 _ => action,
             };
+            if action == "open" {
+                if !opener.ready() {
+                    return;
+                }
+                end_opening(&ui, &opener);
+                *context.borrow_mut() = Some((core.clone(), message));
+                let name = file_name(&selected).into_owned();
+                ui.set_opening(selected.id.to_string().into());
+                ui.set_open_name(name.as_str().into());
+                let source = Box::pin(async move {
+                    core.get_attachment(selected.id)
+                        .await
+                        .map(Into::into)
+                        .map_err(|error| error.to_string())
+                });
+                opener.open(name, source, show_opening(host.clone()));
+                return;
+            }
             if action == "thumbnail" {
                 let core_id = Arc::as_ptr(&core) as usize;
                 if !thumbnail_candidate(&selected)

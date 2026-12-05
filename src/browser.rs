@@ -1,8 +1,12 @@
-//! Host URL dispatch, with separate policies for mail links and authorization.
+//! Host URL dispatch, with separate policies for mail links and authorization,
+//! and the dispatch of files to the app the system opens them with.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 type OpenUrl = dyn Fn(&str) -> Result<(), String> + Send + Sync;
+type OpenFile = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
+
+const NO_FILE_APPS: &str = "This device can't open files in other apps";
 
 /// The URL service carried by [`crate::PlatformContext`].
 ///
@@ -10,10 +14,15 @@ type OpenUrl = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 /// authorization. Hosts without desktop launchers supply a callback with
 /// [`Self::new`], and hosts with a dedicated sign-in session add it with
 /// [`Self::with_authorization`]. Clones share the callbacks' state.
+///
+/// Files, such as a message's attachments, open in the app the system opens
+/// them with. The default hands them to the desktop's launcher. A host with
+/// its own URL callback opens files only through [`Self::with_files`].
 #[derive(Clone, Default)]
 pub struct ExternalUrlOpener {
     handler: Option<Arc<OpenUrl>>,
     authorization: Option<Arc<OpenUrl>>,
+    files: Option<Arc<OpenFile>>,
 }
 
 impl ExternalUrlOpener {
@@ -28,6 +37,39 @@ impl ExternalUrlOpener {
         Self {
             handler: Some(Arc::new(opener)),
             authorization: None,
+            files: None,
+        }
+    }
+
+    /// Open files with a host callback, which gets the file's absolute path.
+    /// It runs on a worker thread and must return once the host has the
+    /// file, without waiting for its app to close. Errors are shown to the
+    /// user.
+    pub fn with_files(
+        mut self,
+        open: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.files = Some(Arc::new(open));
+        self
+    }
+
+    /// Whether files can open in another app here: the host opens them, or
+    /// this is a desktop with its launcher.
+    pub(crate) fn opens_files(&self) -> bool {
+        self.files.is_some() || (cfg!(desktop) && self.handler.is_none())
+    }
+
+    /// Open a file in the app the system opens its type with. Blocks for up
+    /// to a second while the launcher starts, so call it off the UI thread.
+    pub(crate) fn open_file(&self, path: &Path) -> Result<(), String> {
+        // A relative path or one like "-x" could read as a launcher option.
+        if !path.is_absolute() {
+            return Err("The file's location is not a full path".into());
+        }
+        match (&self.files, &self.handler) {
+            (Some(open), _) => open(path),
+            (None, None) => open_system_file(path),
+            (None, Some(_)) => Err(NO_FILE_APPS.into()),
         }
     }
 
@@ -98,7 +140,7 @@ fn launch(mut command: Command) -> Result<(), String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("browser launcher exited with {status}")),
+            Ok(Some(status)) => return Err(format!("the launcher exited with {status}")),
             Err(error) => return Err(error.to_string()),
             Ok(None) if std::time::Instant::now() >= deadline => {
                 std::thread::spawn(move || {
@@ -152,6 +194,78 @@ fn open_system_authorization(address: &url::Url) -> Result<(), String> {
     }
     #[cfg(not(linux_desktop))]
     webbrowser::open(url).map_err(|e| e.to_string())
+}
+
+/// Hand a file to the desktop: its launcher picks the app for the file's type.
+#[cfg(linux_desktop)]
+fn open_system_file(path: &Path) -> Result<(), String> {
+    // xdg-open reaches the host's apps from Flatpak through the portal and
+    // from an AppImage directly. gio is the fallback where it is missing
+    // or fails.
+    let mut xdg = quiet_command("xdg-open");
+    xdg.arg(path);
+    let Err(error) = launch(xdg) else {
+        return Ok(());
+    };
+    let mut gio = quiet_command("gio");
+    gio.arg("open").arg(path);
+    launch(gio).map_err(|_| format!("No app opened it ({error})"))
+}
+
+#[cfg(target_os = "macos")]
+fn open_system_file(path: &Path) -> Result<(), String> {
+    // open(1) returns once Launch Services has the file, and fails when no
+    // app opens its type.
+    let status = std::process::Command::new("open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("No app opened it".into())
+    }
+}
+
+#[cfg(windows)]
+fn open_system_file(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    // Windows keeps the files of the Store build in its package's folder, and
+    // other apps find them only there. The way through an address drops the
+    // `\\?\` of the real path, which many apps don't take.
+    let real = std::fs::canonicalize(path)
+        .ok()
+        .and_then(|path| url::Url::from_file_path(path).ok()?.to_file_path().ok());
+    let file = real.as_deref().unwrap_or(path).as_os_str();
+    let file: Vec<u16> = file.encode_wide().chain([0]).collect();
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    // SAFETY: `file` and `verb` are live, NUL-terminated UTF-16 strings, and
+    // every other pointer argument may be null.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as usize;
+    // Values above 32 report success. SE_ERR_NOASSOC is 31.
+    match result {
+        33.. => Ok(()),
+        31 => Err("No app is set to open this type of file".into()),
+        _ => Err(std::io::Error::last_os_error().to_string()),
+    }
+}
+
+#[cfg(not(any(linux_desktop, target_os = "macos", windows)))]
+fn open_system_file(_path: &Path) -> Result<(), String> {
+    Err(NO_FILE_APPS.into())
 }
 
 #[cfg(test)]
@@ -284,6 +398,28 @@ mod dispatch_tests {
                 "https://example.com/sign-in?state=a%2Bb&code_challenge=c",
             ]
         );
+    }
+
+    #[test]
+    fn files_go_to_the_host_and_never_to_a_launcher_it_did_not_give() {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let seen = opened.clone();
+        let links = ExternalUrlOpener::new(|_| panic!("a file reached the URL callback"));
+        // A host with its own links but no file callback opens no files: a
+        // desktop launcher is never its fallback.
+        assert!(!links.opens_files());
+        let file = std::env::temp_dir().join("report.pdf");
+        assert!(links.open_file(&file).is_err());
+        let files = links.with_files(move |path| {
+            seen.lock().unwrap().push(path.to_owned());
+            Err("no app for this type".into())
+        });
+        assert!(files.opens_files());
+        assert_eq!(files.open_file(&file), Err("no app for this type".into()));
+        // A relative path could read as a launcher option.
+        assert!(files.open_file(Path::new("-report.pdf")).is_err());
+        assert_eq!(*opened.lock().unwrap(), [file]);
+        assert_eq!(ExternalUrlOpener::default().opens_files(), cfg!(desktop));
     }
 
     #[test]

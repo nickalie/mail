@@ -1,0 +1,23 @@
+import { ConfirmationDialog } from "confirmation-dialog.slint";
+import { AppTheme } from "../design-system.slint";
+
+// Asks before a file that can run code opens in another app, and names the
+// file's type. Other files open at once.
+export component AttachmentOpenConfirmation inherits ConfirmationDialog {
+    // The file's extension, such as ".exe", or "" for a name
+    // without one.
+    in property <string> file-type;
+    title: @tr("Open this file?");
+    description: root.file-type == ""
+        ? @tr("The name of this file doesn't show its type. Opening it can run code on this device.")
+        : @tr("{} files are programs or scripts. Opening one can run code on this device.", root.file-type);
+    detail: @tr("Open it only if you trust where it came from.");
+    confirm-label: @tr("Open");
+    destructive: false;
+    icon: @image-url("../icons/lucide/outline/alert.svg");
+    surface: AppTheme.surface;
+    dialog-border-color: AppTheme.border;
+    title-color: AppTheme.title;
+    body-color: AppTheme.body;
+    muted-color: AppTheme.secondary;
+}

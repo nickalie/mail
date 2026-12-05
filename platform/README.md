@@ -55,7 +55,7 @@ host-provided service:
 | `documents` | Native file dialogs | Implements `documents::DocumentProvider` with the system picker |
 | `credentials` | System keychain (`SystemCredentialStore`) | Implements `CredentialStore` with the platform keystore |
 | `oauth_redirects` | Loopback redirect broker | Implements `OAuthRedirectBroker` (app links, custom schemes) |
-| `external_urls` | System URL launcher | `ExternalUrlOpener::new` with the host's native URL bridge |
+| `external_urls` | System URL launcher, and the desktop's launcher for files | `ExternalUrlOpener::new` with the host's native URL bridge, and `with_files` where the host opens files in other apps |
 | `notifications` | `None`; `run` creates the platform's own (toasts, User Notifications, the freedesktop server or the portal) | A `NotificationHost` that shows, withdraws and reports on notifications, or `None` where the host has none. The shared app decides what to show, sums up bursts and translates the text; the host lays each notification out, says per notification whether the system took it, and reports clicks and buttons through `respond`, or `respond_then` where the system suspends the app soon after. Where the system wakes the app to check for mail (`background_checks`), the host calls `check_in_background` when it does and `app_became_active` when the app comes to the front |
 | `spelling` | `None`; the app checks with the system's dictionaries or spell checker itself | A `SpellingHost` where the app has no checker of its own, or `None`. Android's host brings the spell checker chosen in the system's settings, which checks in its own process. The app opens a `SpellingSession` at a message's first check, calls it off the UI thread with the text in pieces, and drops it when the last message closes. iOS needs none, since the app checks with UITextChecker itself |
 
@@ -71,6 +71,12 @@ without desktop launchers configures its context before calling `run`:
 ```rust,ignore
 platform.external_urls = flectar_mail::ExternalUrlOpener::new(bridge::open_url);
 ```
+
+A host that can open a file in another app, such as an attachment, adds
+`.with_files(bridge::open_file)`. The callback gets the absolute path of a
+read-only copy on a worker thread. Without it, a click on a message's
+attachment shows the app's preview of the file, or downloads it, and a click on
+a draft's file does nothing.
 
 This replaces the process-global `set_external_url_opener` registration. The
 callback may capture host state; cloned contexts share it. Mail links invoke it

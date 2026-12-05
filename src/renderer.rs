@@ -2550,7 +2550,10 @@ mod tests {
             prepared.document.resolve(0.0);
             let node_id = prepared.document.query_selector("#x").unwrap().unwrap();
             let node = prepared.document.get_node(node_id).unwrap();
-            format!("{:?}", node.primary_styles().unwrap().get_font().font_family)
+            format!(
+                "{:?}",
+                node.primary_styles().unwrap().get_font().font_family
+            )
         };
         let fallback = family(r#"<p id="x">x</p>"#);
         assert!(fallback.contains("Arial"), "{fallback}");
@@ -2560,7 +2563,10 @@ mod tests {
             r#"<body><header>h</header><p id="x" style="font-family: Georgia">x</p></body>"#,
         ] {
             let family = family(html);
-            assert!(family.contains("Georgia") && !family.contains("Arial"), "{html}: {family}");
+            assert!(
+                family.contains("Georgia") && !family.contains("Arial"),
+                "{html}: {family}"
+            );
         }
     }
 

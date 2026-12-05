@@ -62,19 +62,15 @@ fn settle(app: &AppWindow, runtime: &tokio::runtime::Runtime, state: &Rc<RefCell
     panic!("the list never finished loading");
 }
 
-/// The window of conversation window `id`.
-fn window(id: u64) -> ReaderWindow {
-    match reader_window::host(id).and_then(|host| host.upgrade()) {
-        Some(ReaderRef::Window { window, .. }) => window,
-        _ => panic!("window {id} is not open"),
-    }
-}
-
-#[test]
-fn conversations_open_in_windows_of_their_own_and_close_once_they_leave() {
-    slint::platform::set_platform(Box::new(Headless)).unwrap();
-    let app = AppWindow::new().unwrap();
-    app.set_startup_ready(true);
+/// The inbox of [`seed_inbox`], shown in `app`.
+pub(super) fn open_inbox(
+    app: &AppWindow,
+) -> (
+    tokio::runtime::Runtime,
+    tempfile::TempDir,
+    CoreMailSource,
+    Rc<RefCell<InboxState>>,
+) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -105,9 +101,26 @@ fn conversations_open_in_windows_of_their_own_and_close_once_they_leave() {
     state.using_core = true;
     state.scope = Scope::UNIFIED_INBOX;
     let state = Rc::new(RefCell::new(state));
-    mail_work::register(&app, &state, runtime.handle());
-    mail_work::refresh(&app, &state, runtime.handle(), false, &[]).unwrap();
-    settle(&app, &runtime, &state);
+    mail_work::register(app, &state, runtime.handle());
+    mail_work::refresh(app, &state, runtime.handle(), false, &[]).unwrap();
+    settle(app, &runtime, &state);
+    (runtime, dir, core, state)
+}
+
+/// The window of conversation window `id`.
+fn window(id: u64) -> ReaderWindow {
+    match reader_window::host(id).and_then(|host| host.upgrade()) {
+        Some(ReaderRef::Window { window, .. }) => window,
+        _ => panic!("window {id} is not open"),
+    }
+}
+
+#[test]
+fn conversations_open_in_windows_of_their_own_and_close_once_they_leave() {
+    slint::platform::set_platform(Box::new(Headless)).unwrap();
+    let app = AppWindow::new().unwrap();
+    app.set_startup_ready(true);
+    let (runtime, dir, _, state) = open_inbox(&app);
     let rows = state.borrow().messages.clone();
     assert_eq!(rows.len(), 2);
 
@@ -117,6 +130,7 @@ fn conversations_open_in_windows_of_their_own_and_close_once_they_leave() {
         runtime.handle(),
         documents::default_provider(),
         ExternalUrlOpener::new(|_| Ok(())),
+        dir.path().join("tmp"),
     );
     let windows = app.global::<ReaderWindows>();
     assert!(windows.get_available());
@@ -156,4 +170,117 @@ fn conversations_open_in_windows_of_their_own_and_close_once_they_leave() {
     // The window's own close button closes it too.
     second.invoke_request_close();
     assert_eq!(reader_window::open_windows(), 0);
+}
+
+/// A click on a message's file gives the system a copy of it. A program asks
+/// first, whatever the preview does meanwhile, and the question goes with its
+/// message. A file that did not open says why.
+#[test]
+fn a_messages_files_open_in_the_system_app() {
+    let events = crate::test_loop::TestLoop::install();
+    let app = AppWindow::new().unwrap();
+    let (runtime, dir, core, state) = open_inbox(&app);
+    let message = state.borrow().messages[0].id;
+    let names = ["report.txt", "setup.exe", "broken.odt"];
+    let mut files = Vec::new();
+    for (id, name) in (1..).zip(names) {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"data").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        runtime
+            .block_on(core.file_core().db.write(move |conn| {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO attachments (id,message_id,filename,file_path)
+                         VALUES ({id},1,'{name}',?1)"
+                    ),
+                    [path],
+                )?;
+                Ok(())
+            }))
+            .unwrap();
+        files.push(flectar_mail_core::models::AttachmentMeta {
+            id,
+            filename: Some(name.into()),
+            mime_type: None,
+            size: Some(4),
+            is_inline: false,
+        });
+    }
+    state.borrow_mut().messages[0].attachments = files;
+    app.global::<EmailReader>().set_message_id(message);
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = opened.clone();
+    let links = ExternalUrlOpener::new(|_| panic!("a file reached the URL callback"));
+    let opener = links.clone().with_files(move |path| {
+        seen.lock().unwrap().push(path.to_owned());
+        if path.ends_with("broken.odt") {
+            Err("no app for this type".into())
+        } else {
+            Ok(())
+        }
+    });
+    let register = |opener| {
+        attachment_controller::register(
+            &ReaderRef::main(&app),
+            &state,
+            runtime.handle(),
+            documents::default_provider(),
+            opener,
+            dir.path().join("tmp"),
+        );
+    };
+    register(opener);
+    let ui = app.global::<MailAttachments>();
+    let command = |action: &str, value: &str| ui.invoke_command(action.into(), value.into());
+    let count = || opened.lock().unwrap().len();
+
+    command("open", "1");
+    assert_eq!(ui.get_opening(), "1");
+    events.turn_until(&runtime, || ui.get_opening().is_empty());
+    let copy = opened.lock().unwrap()[0].clone();
+    assert!(copy.ends_with("report.txt") && copy.starts_with(dir.path().join("tmp")));
+
+    // The question outlasts the preview of another file.
+    command("open", "2");
+    events.turn_until(&runtime, || ui.get_open_confirmation());
+    command("preview", "1");
+    command("close", "");
+    assert!(ui.get_open_confirmation());
+    assert_eq!((ui.get_open_name(), count()), ("setup.exe".into(), 1));
+    command("open-confirmed", "");
+    events.turn_until(&runtime, || ui.get_opening().is_empty());
+    assert!(opened.lock().unwrap()[1].ends_with("setup.exe"));
+
+    // A file that did not open says why, and leaves the preview alone.
+    command("open", "3");
+    command("preview", "1");
+    events.turn_until(&runtime, || !ui.get_open_error().is_empty());
+    assert_eq!(ui.get_open_error(), "no app for this type");
+    assert!(ui.get_open() && ui.get_opening().is_empty());
+    command("close", "");
+    command("open-cancelled", "");
+    assert!(ui.get_open_error().is_empty());
+
+    // Another message takes the question away, and the program stays closed.
+    command("open", "2");
+    events.turn_until(&runtime, || ui.get_open_confirmation());
+    app.global::<EmailReader>().set_message_id(message + 1);
+    events.turn_until(&runtime, || !ui.get_open_confirmation());
+    command("open-confirmed", "");
+    // A file cancelled on its way stays closed too: only the last one opens.
+    app.global::<EmailReader>().set_message_id(message);
+    command("open", "2");
+    command("open-cancelled", "");
+    command("open", "1");
+    command("open-cancelled", "");
+    command("open", "1");
+    events.turn_until(&runtime, || ui.get_opening().is_empty());
+    assert_eq!(count(), 4);
+    assert!(opened.lock().unwrap()[3].ends_with("report.txt"));
+
+    // Where no other app opens files, the click shows the preview.
+    register(links);
+    command("open", "1");
+    assert!(ui.get_open() && ui.get_opening().is_empty());
 }

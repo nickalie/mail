@@ -30,6 +30,9 @@ export global ComposerUi {
     in-out property <string> from-label: @tr("No connected account");
     in property <[ComposeContact]> contact-suggestions: [];
     in property <[ComposeAttachment]> attachments: [];
+    in-out property <bool> open-confirmation: false;
+    in property <string> open-name;
+    in property <string> open-type;
     in property <string> attachment-summary: "";
     // Files the message sends by link, and whether a storage service is there to send them.
     in property <[ComposeLink]> links: [];
@@ -151,6 +154,11 @@ export global ComposerUi {
     // Opens a picker for images to put in the text at the caret.
     callback insert-images();
     callback remove-attachment(int);
+    // Opens an attached file in the app the system opens its type with. A
+    // file that can run code asks first: `open-confirmation` with its name
+    // and its type, such as ".exe", or "" where its name has none.
+    callback open-attachment(int);
+    callback open-attachment-confirmed();
     callback remove-link(int);
     callback share-by-link();
     callback shrink-photos-toggled(bool);
@@ -229,6 +237,9 @@ export component BoundComposer inherits EmailComposer {
     selected-account-id <=> ComposerUi.account-id;
     contact-suggestions: ComposerUi.contact-suggestions;
     attachments: ComposerUi.attachments;
+    open-confirmation <=> ComposerUi.open-confirmation;
+    open-name: ComposerUi.open-name;
+    open-type: ComposerUi.open-type;
     links: ComposerUi.links;
     link-sharing: ComposerUi.link-sharing;
     templates: ComposerUi.templates;
@@ -339,6 +350,8 @@ export component BoundComposer inherits EmailComposer {
     pick-attachments => { ComposerUi.pick-attachments(); }
     insert-images => { ComposerUi.insert-images(); }
     remove-attachment(index) => { ComposerUi.remove-attachment(index); }
+    open-attachment(index) => { ComposerUi.open-attachment(index); }
+    open-attachment-confirmed => { ComposerUi.open-attachment-confirmed(); }
     remove-link(index) => { ComposerUi.remove-link(index); }
     share-by-link => { ComposerUi.share-by-link(); }
     shrink-photos-toggled(on) => { ComposerUi.shrink-photos-toggled(on); }

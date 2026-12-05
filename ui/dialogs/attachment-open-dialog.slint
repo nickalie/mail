@@ -1,0 +1,40 @@
+import { MailAttachments } from "../models.slint";
+import { AttachmentOpenConfirmation } from "../components/attachment-open-confirmation.slint";
+import { ConfirmationDialog } from "../components/confirmation-dialog.slint";
+import { AppTheme } from "../design-system.slint";
+
+// What opening a message's file in another app asks or says: a file that can
+// run code asks first, and a file that did not open says why.
+export component AttachmentOpenDialog inherits Rectangle {
+    if MailAttachments.open-confirmation : AttachmentOpenConfirmation {
+        width: parent.width;
+        height: parent.height;
+        z: 2100;
+        open: true;
+        subject: MailAttachments.open-name;
+        file-type: MailAttachments.open-type;
+        confirmed => { MailAttachments.command("open-confirmed", ""); }
+        cancelled => { MailAttachments.command("open-cancelled", ""); }
+    }
+
+    if MailAttachments.open-error != "" : ConfirmationDialog {
+        width: parent.width;
+        height: parent.height;
+        z: 2100;
+        open: true;
+        title: @tr("Could not open the file");
+        subject: MailAttachments.open-name;
+        description: MailAttachments.open-error;
+        detail: @tr("You can download it, then open it from where you save it.");
+        confirm-label: "";
+        cancel-label: @tr("Close");
+        destructive: false;
+        icon: @image-url("../icons/lucide/outline/alert-circle.svg");
+        surface: AppTheme.surface;
+        dialog-border-color: AppTheme.border;
+        title-color: AppTheme.title;
+        body-color: AppTheme.body;
+        muted-color: AppTheme.secondary;
+        cancelled => { MailAttachments.command("open-cancelled", ""); }
+    }
+}

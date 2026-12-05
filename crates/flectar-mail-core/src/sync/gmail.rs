@@ -2608,6 +2608,9 @@ async fn store_resources(
                             resource.headers.list_id,
                         ],
                     )?;
+                    // A draft changed in another app has a new Gmail message
+                    // id, thus this is still the draft as it was uploaded.
+                    repo::agent_drafts::redate(&tx, existing.id)?;
                     existing.id
                 } else {
                     let message = NewMessage {
@@ -4096,6 +4099,13 @@ async fn save_remote_draft(
     api: &GmailApi,
     draft_id: i64,
 ) -> Result<()> {
+    if agent_draft_replaced(ctx, api, GMAIL_API, draft_id).await? {
+        // Sync gets the version of the user. The agent loses the draft.
+        return ctx
+            .db
+            .write(move |conn| repo::agent_drafts::forget(conn, draft_id))
+            .await;
+    }
     let prepared = prepare_draft(ctx, config, api, draft_id).await?;
     let value = match api
         .upsert_draft(
@@ -4142,6 +4152,44 @@ async fn save_remote_draft(
         api.delete_draft(&cleanup_draft_id).await?;
     }
     Ok(())
+}
+
+/// Whether someone changed or threw away an agent's draft in another app, and
+/// sync did not get that yet. Each edit of a draft gives it a new message, so
+/// the message that this device knows is then gone, or in Trash or Spam.
+async fn agent_draft_replaced(
+    ctx: &SyncCtx,
+    api: &GmailApi,
+    base: &str,
+    draft_id: i64,
+) -> Result<bool> {
+    let known: Option<String> = ctx
+        .db
+        .read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT m.gm_msgid
+                     FROM agent_drafts d JOIN messages m ON m.id = d.draft_id
+                     WHERE d.draft_id = ?1 AND m.gm_msgid IS NOT NULL",
+                    params![draft_id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await?;
+    let Some(message_id) = known else {
+        return Ok(false);
+    };
+    let url = format!("{base}/messages/{}?format=minimal", urlencode(&message_id));
+    match api.get_json(&url, cost::MESSAGES_GET).await {
+        Ok(message) => Ok(message["labelIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|label| matches!(label.as_str(), Some("TRASH" | "SPAM")))),
+        Err(CoreError::NotFound(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 async fn persist_remote_draft_identity(
@@ -4914,9 +4962,7 @@ async fn apply_action(
                     remove.push("INBOX".into());
                 }
                 _ => {
-                    if let Some(provider_id) = target_provider {
-                        add.push(provider_id);
-                    }
+                    add.extend(label_to_add(target_provider, is_draft));
                     if let Some(provider_id) = source_provider {
                         remove.push(provider_id);
                     }
@@ -4937,6 +4983,12 @@ async fn apply_action(
         api.modify_message(&provider_message_id, &add, &remove)
             .await
     }
+}
+
+/// The label a move to another folder adds. Gmail refuses to add DRAFT, and a
+/// draft keeps it wherever it moves, as when Undo takes one out of Trash.
+fn label_to_add(target: Option<String>, is_draft: bool) -> Option<String> {
+    target.filter(|label| !(is_draft && label == "DRAFT"))
 }
 
 /// The Gmail conversation an action may change as a whole. An action on one
@@ -5864,6 +5916,114 @@ mod tests {
         (dir, ctx, config)
     }
 
+    /// Gmail dates a draft by its upload, some time after the local save.
+    #[tokio::test]
+    async fn an_agents_draft_stays_its_own_after_a_sync() {
+        let (_dir, ctx, config) = gmail_account().await;
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO folders (id, account_id, path, role)
+                       VALUES (6, 1, 'DRAFT', 'drafts');
+                     INSERT INTO gmail_labels (account_id, provider_id, name, folder_id)
+                       VALUES (1, 'DRAFT', 'DRAFT', 6);
+                     INSERT INTO threads (id, account_id, gm_thrid, subject_norm)
+                       VALUES (70, 1, 'thread-1', 'plans');
+                     INSERT INTO messages (id, thread_id, account_id, folder_id, gm_msgid,
+                         subject, date, is_draft, is_outgoing)
+                       VALUES (700, 70, 1, 6, 'uploaded', 'Plans', 1788265799532, 1, 1);",
+                )?;
+                repo::agent_drafts::record(conn, 700, "Test agent")
+            })
+            .await
+            .unwrap();
+        let uploaded = json!({
+            "id": "uploaded", "threadId": "thread-1",
+            "labelIds": ["DRAFT"], "internalDate": "1788265800000",
+            "sizeEstimate": 100, "snippet": "Hi",
+            "payload": {"headers": [
+                {"name": "From", "value": "me@test.dev"},
+                {"name": "Subject", "value": "Plans"},
+                {"name": "Date", "value": "Tue, 01 Sep 2026 12:30:00 +0000"},
+            ]}
+        });
+        store_resources(
+            &ctx,
+            &config,
+            &[uploaded],
+            None,
+            false,
+            false,
+            None,
+            Arrivals::None,
+        )
+        .await
+        .unwrap();
+        let (date, unchanged) = ctx
+            .db
+            .read(|conn| {
+                let date: i64 =
+                    conn.query_row("SELECT date FROM messages WHERE id = 700", [], |row| {
+                        row.get(0)
+                    })?;
+                Ok((date, repo::agent_drafts::unchanged(conn, 700)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(date, 1_788_265_800_000);
+        assert!(unchanged);
+    }
+
+    /// The save of an agent does not replace an edit that the user made in
+    /// another app, or bring back a draft that the user threw away there.
+    #[tokio::test]
+    async fn an_agents_save_keeps_a_change_made_in_another_app() {
+        let (_dir, ctx, config) = super::label_list_tests::signed_in().await;
+        let api = GmailApi::new(ctx.clone(), config).unwrap();
+        let (base, _) = super::search_tests::stand_in_answering(|(_, target, _)| {
+            let (status, label) = match target.as_str() {
+                "/messages/kept?format=minimal" => (200, "DRAFT"),
+                "/messages/trashed?format=minimal" => (200, "TRASH"),
+                "/messages/busy?format=minimal" => (500, ""),
+                _ => (404, ""),
+            };
+            let body = json!({ "labelIds": [label] }).to_string();
+            (status, "application/json".into(), body)
+        })
+        .await;
+        let replaced = async |message: &'static str| {
+            ctx.db
+                .write(move |conn| {
+                    conn.execute("UPDATE messages SET gm_msgid = ?1", [message])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            agent_draft_replaced(&ctx, &api, &base, 1).await
+        };
+        ctx.db
+            .write(|conn| {
+                let (_, draft) =
+                    crate::db::testutil::seed_message(conn, "me@test.dev", "Plans", false);
+                assert_eq!(draft, 1);
+                conn.execute("UPDATE messages SET is_draft = 1", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // The draft of the user is uploaded as it is.
+        assert!(!replaced("edited").await.unwrap());
+        ctx.db
+            .write(|conn| repo::agent_drafts::record(conn, 1, "Test agent"))
+            .await
+            .unwrap();
+        assert!(!replaced("kept").await.unwrap());
+        assert!(replaced("trashed").await.unwrap());
+        assert!(replaced("edited").await.unwrap());
+        // Without an answer from Gmail, the save tries again later.
+        assert!(replaced("busy").await.is_err());
+    }
+
     #[tokio::test]
     async fn a_blocked_senders_new_mail_goes_to_spam_unannounced() {
         let (_dir, ctx, config) = gmail_account().await;
@@ -5940,6 +6100,59 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_draft_in_trash_leaves_drafts_though_gmail_keeps_its_label() {
+        use crate::models::MailGrouping;
+        let (_dir, ctx, config) = gmail_account().await;
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO folders (id, account_id, path, role) VALUES
+                       (6, 1, '[Gmail]/Drafts', 'drafts'),
+                       (7, 1, '[Gmail]/Trash', 'trash');
+                     INSERT INTO gmail_labels (account_id, provider_id, name, folder_id) VALUES
+                       (1, 'DRAFT', 'DRAFT', 6),
+                       (1, 'TRASH', 'TRASH', 7);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // users.messages.trash adds TRASH to a draft, and DRAFT stays.
+        let resources = [
+            ("kept", json!(["DRAFT"])),
+            ("trashed", json!(["DRAFT", "TRASH"])),
+        ]
+        .map(|(id, labels)| {
+            json!({
+                "id": id, "threadId": id, "labelIds": labels,
+                "internalDate": "1000",
+                "payload": {"headers": [{"name": "Subject", "value": id}]}
+            })
+        });
+        store_resources(
+            &ctx,
+            &config,
+            &resources,
+            None,
+            false,
+            true,
+            None,
+            Arrivals::None,
+        )
+        .await
+        .unwrap();
+
+        for grouping in [MailGrouping::Conversations, MailGrouping::Messages] {
+            let badges = ctx
+                .db
+                .read(move |conn| repo::counts::mailbox_badge_counts(conn, grouping))
+                .await
+                .unwrap();
+            assert_eq!(badges[0].drafts, 1, "{grouping:?}");
+        }
     }
 
     #[tokio::test]
@@ -6204,6 +6417,14 @@ mod tests {
         );
         assert_eq!(retry_after_in_message("Retry after a while"), None);
         assert_eq!(retry_after_in_message("User-rate limit exceeded"), None);
+    }
+
+    #[test]
+    fn a_draft_moves_back_to_drafts_without_adding_its_label() {
+        let label = |id: &str, is_draft| label_to_add(Some(id.into()), is_draft);
+        assert_eq!(label("DRAFT", true), None);
+        assert_eq!(label("Label_1", true).as_deref(), Some("Label_1"));
+        assert_eq!(label("DRAFT", false).as_deref(), Some("DRAFT"));
     }
 
     #[test]
@@ -7093,7 +7314,7 @@ mod label_list_tests {
     use super::*;
 
     /// A Gmail account signed in, as the stand-in needs no more.
-    async fn signed_in() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
+    pub(super) async fn signed_in() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
         let (dir, ctx, config) = gmail_account().await;
         ctx.tokens
             .store_initial(

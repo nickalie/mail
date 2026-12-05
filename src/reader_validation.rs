@@ -822,6 +822,7 @@ fn mailto_links_open_without_losing_the_draft(
         state,
         runtime,
         crate::documents::default_provider(),
+        ExternalUrlOpener::new(|_| Err("test host unavailable".into())),
         std::env::temp_dir(),
         false,
     );
