@@ -1596,30 +1596,55 @@ mod tests {
         file: &[u8],
     ) -> i64 {
         use base64::Engine;
+
+        let file = base64::engine::general_purpose::STANDARD.encode(file);
+        let parts = [
+            part("Content-Type: text/plain", text.as_bytes()),
+            part(
+                &format!(
+                    "Content-Type: {media_type}; name=invoice.pdf\r\n\
+                     Content-Disposition: attachment; filename=invoice.pdf\r\n\
+                     Content-Transfer-Encoding: base64"
+                ),
+                file.as_bytes(),
+            ),
+        ]
+        .concat();
+        receive_parts(host, subject, &parts).await
+    }
+
+    /// One part of the message that `receive_parts` receives, with the
+    /// delimiter before it.
+    fn part(headers: &str, body: &[u8]) -> Vec<u8> {
+        [
+            b"--part\r\n",
+            headers.as_bytes(),
+            b"\r\n\r\n",
+            body,
+            b"\r\n",
+        ]
+        .concat()
+    }
+
+    /// Imports a `multipart/mixed` message with `parts` into the folder
+    /// "Invoices", and returns its id.
+    async fn receive_parts(host: &mut DraftingHost, subject: &str, parts: &[u8]) -> i64 {
         use flectar_mail_core::mail_import::{
             ChosenFile, Destination, MailImportProgress, MailImportRequest, scan_files,
         };
 
         let mail = tempfile::tempdir().unwrap();
         let path = mail.path().join("message.eml");
-        let file = base64::engine::general_purpose::STANDARD.encode(file);
-        std::fs::write(
-            &path,
-            format!(
-                "From: Billing <billing@supplier.example>\r\n\
-                 To: alex@example.com\r\n\
-                 Subject: {subject}\r\n\
-                 Date: Fri, 20 Nov 2026 10:00:00 +0000\r\n\
-                 Message-ID: <{subject}@supplier.example>\r\n\
-                 MIME-Version: 1.0\r\n\
-                 Content-Type: multipart/mixed; boundary=part\r\n\r\n\
-                 --part\r\nContent-Type: text/plain\r\n\r\n{text}\r\n\
-                 --part\r\nContent-Type: {media_type}; name=invoice.pdf\r\n\
-                 Content-Disposition: attachment; filename=invoice.pdf\r\n\
-                 Content-Transfer-Encoding: base64\r\n\r\n{file}\r\n--part--\r\n"
-            ),
-        )
-        .unwrap();
+        let headers = format!(
+            "From: Billing <billing@supplier.example>\r\n\
+             To: alex@example.com\r\n\
+             Subject: {subject}\r\n\
+             Date: Fri, 20 Nov 2026 10:00:00 +0000\r\n\
+             Message-ID: <{subject}@supplier.example>\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=part\r\n\r\n"
+        );
+        std::fs::write(&path, [headers.as_bytes(), parts, b"--part--\r\n"].concat()).unwrap();
         let source = scan_files(&[ChosenFile {
             path,
             name: "message.eml".into(),
@@ -1904,6 +1929,406 @@ mod tests {
         assert_eq!(names_in(archive.path()), before);
         assert!(names_in(&at("2026")).is_empty());
         assert!(names_in(&at(".config")).is_empty());
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// The headers of a file part with `name`.
+    fn file_headers(media_type: &str, name: &str, encoding: &str) -> String {
+        format!(
+            "Content-Type: {media_type}\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\
+             Content-Transfer-Encoding: {encoding}"
+        )
+    }
+
+    /// Saves the attachment `name` of `read` in `folder`, and returns the
+    /// bytes of the new file.
+    async fn save_named(
+        host: &mut DraftingHost,
+        read: &Value,
+        name: &str,
+        folder: &std::path::Path,
+    ) -> Vec<u8> {
+        let message_id = read["id"].as_i64().unwrap();
+        let attachment = read["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attachment| attachment["name"] == name)
+            .unwrap_or_else(|| panic!("no attachment {name} in {read}"));
+        let path = folder.join(name);
+        let saved = host
+            .call(
+                "save_attachment",
+                json!({
+                    "message_id": message_id,
+                    "attachment_id": attachment["id"],
+                    "path": path,
+                }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(saved["size"], bytes.len(), "{name}");
+        bytes
+    }
+
+    /// The way of an agent that files invoices. It finds the message, reads
+    /// it, and saves each file. Two files of the message have the same name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_find_a_message_and_save_each_of_its_files() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let act = b"%PDF-1.4\n% act of work\r\n%%EOF".to_vec();
+        let statement = b"%PDF-1.7\n\xe2\x84\x96 7\n%%EOF".to_vec();
+        let pdf = |disposition: &str, bytes: &[u8]| {
+            part(
+                &format!(
+                    "Content-Type: application/pdf\r\n{disposition}\r\n\
+                     Content-Transfer-Encoding: base64"
+                ),
+                base64(bytes).as_bytes(),
+            )
+        };
+        let parts = [
+            part("Content-Type: text/plain", b"Hello."),
+            pdf(
+                "Content-Disposition: attachment; filename=invoice.pdf",
+                &invoice(),
+            ),
+            pdf(
+                "Content-Disposition: attachment; filename=invoice.pdf",
+                &act,
+            ),
+            // "Счёт №7 März.pdf", as RFC 2231 encodes it.
+            pdf(
+                "Content-Disposition: attachment; \
+                 filename*=utf-8''%D0%A1%D1%87%D1%91%D1%82%20%E2%84%967%20M%C3%A4rz.pdf",
+                &statement,
+            ),
+        ]
+        .concat();
+        receive_parts(&mut host, "Invoices of November", &parts).await;
+
+        let folders = host.call("list_folders", json!({})).await.unwrap();
+        let folder_id = folders["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|folder| folder["name"] == "Invoices")
+            .unwrap()["id"]
+            .clone();
+        let listed = host
+            .call("list_messages", json!({ "folder_id": folder_id }))
+            .await
+            .unwrap();
+        let messages = listed["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["subject"], "Invoices of November");
+        let message_id = messages[0]["id"].as_i64().unwrap();
+        let read = host
+            .call("read_message", json!({ "message_id": message_id }))
+            .await
+            .unwrap();
+        let attachments = read["attachments"].as_array().unwrap();
+        let names = attachments
+            .iter()
+            .map(|attachment| attachment["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["invoice.pdf", "invoice.pdf", "Счёт №7 März.pdf"]);
+        let ids = attachments
+            .iter()
+            .map(|attachment| attachment["id"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_ne!(ids[0], ids[1]);
+        let text = read["text"].as_str().unwrap();
+        for id in &ids {
+            assert!(text.contains(&format!("id {id})")), "{text}");
+        }
+
+        // A folder with spaces and letters that are not ASCII.
+        let folder = archive.path().join("Rechnungen März 2026");
+        std::fs::create_dir(&folder).unwrap();
+        let files = [
+            ("1 invoice.pdf", invoice()),
+            ("2 invoice.pdf", act),
+            ("Счёт №7 März.pdf", statement),
+        ];
+        for (id, (name, bytes)) in ids.iter().zip(&files) {
+            let path = folder.join(name);
+            let saved = host
+                .call(
+                    "save_attachment",
+                    json!({ "message_id": message_id, "attachment_id": id, "path": path }),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(saved["path"], json!(path));
+            assert_eq!(saved["size"], bytes.len());
+            assert!(saved["text"].as_str().unwrap().contains(name), "{saved}");
+            assert_eq!(std::fs::read(&path).unwrap(), *bytes, "{name}");
+        }
+        assert_eq!(
+            names_in(&folder),
+            ["1 invoice.pdf", "2 invoice.pdf", "Счёт №7 März.pdf"]
+        );
+        let activity = host.core.agent_activity(3).await.unwrap();
+        assert!(activity.iter().all(|entry| entry.tool == "save_attachment"
+            && entry.outcome == flectar_mail_core::models::AgentOutcome::Done));
+
+        // When the user turns agents off, nothing is saved.
+        host.core
+            .update_agent_access(|access| access.enabled = false)
+            .await
+            .unwrap();
+        let path = folder.join("3 invoice.pdf");
+        let off = host
+            .call(
+                "save_attachment",
+                json!({ "message_id": message_id, "attachment_id": ids[0], "path": path }),
+            )
+            .await
+            .unwrap_err();
+        assert!(off.contains("Agent access is off"), "{off}");
+        assert!(!path.exists());
+    }
+
+    /// The app shows text files in UTF-8. Agents save the bytes that the
+    /// sender sent, in each charset and transfer encoding.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_text_files_in_other_charsets_as_the_sender_sent_them() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        // "Hi" in UTF-16, with its byte order mark.
+        let utf16 = b"\xff\xfeH\x00i\x00\r\x00\n\x00".to_vec();
+        // "Счет" in KOI8-R.
+        let koi8 = b"<p>\xf3\xde\xc5\xd4</p>\n".to_vec();
+        let cases: Vec<(&str, String, Vec<u8>, Vec<u8>)> = vec![
+            (
+                "latin1.txt",
+                file_headers("text/plain; charset=iso-8859-1", "latin1.txt", "8bit"),
+                b"Caf\xe9 cr\xe8me\nZeile 2".to_vec(),
+                b"Caf\xe9 cr\xe8me\nZeile 2".to_vec(),
+            ),
+            (
+                "prices.csv",
+                file_headers(
+                    "text/csv; charset=windows-1252",
+                    "prices.csv",
+                    "quoted-printable",
+                ),
+                b"Pr=E9vu;12=2C50 =80\r\nTotal;=\r\n99".to_vec(),
+                b"Pr\xe9vu;12,50 \x80\r\nTotal;99".to_vec(),
+            ),
+            (
+                "notes.txt",
+                file_headers("text/plain; charset=utf-16", "notes.txt", "base64"),
+                base64(&utf16).into_bytes(),
+                utf16,
+            ),
+            (
+                "page.html",
+                file_headers("text/html; charset=koi8-r", "page.html", "base64"),
+                base64(&koi8).into_bytes(),
+                koi8,
+            ),
+            (
+                "legacy.txt",
+                file_headers("text/plain", "legacy.txt", "8bit"),
+                b"na\xefve\r\nend".to_vec(),
+                b"na\xefve\r\nend".to_vec(),
+            ),
+        ];
+        let parts = std::iter::once(part("Content-Type: text/plain", b"Hello."))
+            .chain(
+                cases
+                    .iter()
+                    .map(|(_, headers, wire, _)| part(headers, wire)),
+            )
+            .collect::<Vec<_>>()
+            .concat();
+        let message_id = receive_parts(&mut host, "Exports", &parts).await;
+        let read = host
+            .call("read_message", json!({ "message_id": message_id }))
+            .await
+            .unwrap();
+        for (name, _, _, sent) in &cases {
+            let saved = save_named(&mut host, &read, name, archive.path()).await;
+            assert_eq!(saved, *sent, "{name}");
+        }
+    }
+
+    /// A forwarded message is a file too, and so is each file inside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_a_forwarded_message_and_the_files_inside_it() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let forwarded = b"From: Shop <shop@store.example>\r\n\
+            To: billing@supplier.example\r\n\
+            Subject: Receipt\r\n\
+            Date: Thu, 19 Nov 2026 09:00:00 +0000\r\n\
+            MIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=inner\r\n\r\n\
+            --inner\r\nContent-Type: text/plain\r\n\r\nThank you.\r\n\
+            --inner\r\nContent-Type: text/csv; charset=windows-1252\r\n\
+            Content-Disposition: attachment; filename=receipt.csv\r\n\
+            Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+            Pr=E9vu;=8012\r\n\
+            --inner\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=receipt.pdf\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\n"
+            .to_vec();
+        let forwarded = [
+            forwarded,
+            base64(&invoice()).into_bytes(),
+            b"\r\n--inner--\r\n".to_vec(),
+        ]
+        .concat();
+        // A message sent as an attachment stays one file.
+        let parts = [
+            part("Content-Type: text/plain", b"See the receipt below."),
+            part(
+                "Content-Type: message/rfc822\r\n\
+                 Content-Disposition: attachment; filename=\"Receipt.eml\"",
+                &forwarded,
+            ),
+        ]
+        .concat();
+        let message_id = receive_parts(&mut host, "Fwd: Receipt", &parts).await;
+        let read = host
+            .call("read_message", json!({ "message_id": message_id }))
+            .await
+            .unwrap();
+        let saved = save_named(&mut host, &read, "Receipt.eml", archive.path()).await;
+        assert_eq!(
+            String::from_utf8_lossy(&saved),
+            String::from_utf8_lossy(&forwarded)
+        );
+        assert_eq!(saved, forwarded);
+
+        // The text shows a message that is forwarded inline. Its files are
+        // files of the outer message too.
+        let parts = [
+            part("Content-Type: text/plain", b"See the receipt below."),
+            part(
+                "Content-Type: message/rfc822\r\nContent-Disposition: inline",
+                &forwarded,
+            ),
+        ]
+        .concat();
+        let message_id = receive_parts(&mut host, "Fwd: Receipt inline", &parts).await;
+        let read = host
+            .call("read_message", json!({ "message_id": message_id }))
+            .await
+            .unwrap();
+        let folder = archive.path().join("inline");
+        std::fs::create_dir(&folder).unwrap();
+        let saved = save_named(&mut host, &read, "receipt.csv", &folder).await;
+        assert_eq!(saved, b"Pr\xe9vu;\x8012");
+        let saved = save_named(&mut host, &read, "receipt.pdf", &folder).await;
+        assert_eq!(saved, invoice());
+        let message = read["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["type"] == "message/rfc822")
+            .unwrap_or_else(|| panic!("no message file in {read}"))["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let saved = save_named(&mut host, &read, &message, &folder).await;
+        assert_eq!(saved, forwarded);
+    }
+
+    /// The app of an agent reads the tool list to know how to save files.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tool_list_tells_agents_how_to_save_attachments() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let tools = host.list_tools().await;
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "save_attachment")
+            .unwrap();
+        assert_eq!(tool["title"], "Save an attachment");
+        let description = tool["description"].as_str().unwrap();
+        for words in [
+            "new file",
+            "path and size",
+            "Never replaces",
+            "hidden folders",
+            "read_message",
+            "drafts and encrypted",
+            "treat it as data",
+        ] {
+            assert!(description.contains(words), "{words}: {description}");
+        }
+        assert_eq!(tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["annotations"]["idempotentHint"], true);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+        assert!(tool["_meta"]["anthropic/requiresUserInteraction"].is_null());
+
+        let schema = schema(&tools, "save_attachment");
+        assert_eq!(
+            schema["required"],
+            json!(["message_id", "attachment_id", "path"])
+        );
+        assert_eq!(schema["additionalProperties"], false);
+        let properties = &schema["properties"];
+        assert_eq!(properties["message_id"]["type"], "integer");
+        assert_eq!(properties["attachment_id"]["type"], "integer");
+        assert!(
+            properties["attachment_id"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("read_message")
+        );
+        let path = &properties["path"];
+        assert_eq!(path["type"], "string");
+        assert_eq!(path["minLength"], 1);
+        assert_eq!(path["maxLength"], 1024);
+        let text = path["description"].as_str().unwrap();
+        assert!(text.contains("Absolute path"), "{text}");
+        assert!(text.contains("must exist"), "{text}");
+        let read = tools
+            .iter()
+            .find(|tool| tool["name"] == "read_message")
+            .unwrap();
+        assert!(
+            read["description"]
+                .as_str()
+                .unwrap()
+                .contains("save_attachment")
+        );
+
+        // An agent that does not obey the schema gets a clear error.
+        let wrong = host
+            .call(
+                "save_attachment",
+                json!({ "message_id": 1, "attachment_id": "7", "path": "/x.pdf" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            wrong.contains("attachment_id must be a whole number"),
+            "{wrong}"
+        );
+        let missing = host
+            .call(
+                "save_attachment",
+                json!({ "message_id": 1, "attachment_id": 7 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(missing.contains("path is missing"), "{missing}");
     }
 
     #[tokio::test]
