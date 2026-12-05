@@ -4,7 +4,6 @@
 use crate::ExternalUrlOpener;
 use crate::documents::{DocumentFuture, run_request};
 use std::cell::RefCell;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
@@ -14,8 +13,9 @@ use std::sync::{Arc, Weak};
 pub(crate) enum Opening {
     /// The system has the file.
     Opened,
-    /// The file can run code. It opens only once the user confirms.
-    Confirm(Program),
+    /// The file can run code, so it opens only once the user confirms. Holds
+    /// its type, such as ".exe", or "" where its name has none.
+    Confirm(String),
     /// Why the file did not open.
     Failed(String),
 }
@@ -99,14 +99,14 @@ impl FileOpener {
             asks: None,
         }));
         let (system, temp_dir) = (self.system.clone(), self.temp_dir.clone());
-        let request: DocumentFuture<Option<(String, PathBuf, Program)>> = Box::pin({
+        let request: DocumentFuture<Option<(String, PathBuf, String)>> = Box::pin({
             let still_wanted = still_wanted.clone();
             async move {
                 let path = source.await?;
                 let asks = tokio::task::spawn_blocking(move || {
                     let name = copy_name(&name, &path);
-                    if !confirmed && let Some(program) = program(&name, &path) {
-                        return Ok(Some((name, path, program)));
+                    if !confirmed && let Some(file_type) = program_type(&name) {
+                        return Ok(Some((name, path, file_type)));
                     }
                     hand_over(&system, &temp_dir, &name, &path, &still_wanted).map(|()| None)
                 })
@@ -129,7 +129,9 @@ impl FileOpener {
             };
             let (asks, opening) = match result {
                 Ok(None) => (None, Opening::Opened),
-                Ok(Some((name, path, program))) => (Some((name, path)), Opening::Confirm(program)),
+                Ok(Some((name, path, file_type))) => {
+                    (Some((name, path)), Opening::Confirm(file_type))
+                }
                 Err(error) => {
                     tracing::warn!(%error, "an attachment did not open");
                     (None, Opening::Failed(error))
@@ -247,92 +249,20 @@ const PROGRAM_EXTENSIONS: &[&str] = &[
     "sh bash zsh ksh csh tcsh fish nu shar py pyc pyd pyo pyw pyz pyzw pl rb php lua",
 ];
 
-/// Why a file asks before it opens.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Program {
-    /// Its extension, with the dot and in lower case, is one that runs code.
-    Type(String),
-    /// Its content or its permissions are a program's.
-    Untyped,
-}
-
-impl Program {
-    /// What the confirmation names: the extension, or "" without one.
-    pub(crate) fn label(&self) -> &str {
-        match self {
-            Self::Type(extension) => extension,
-            Self::Untyped => "",
-        }
-    }
-}
-
-/// Whether `path` can run code when it opens under `name`.
-fn program(name: &str, path: &Path) -> Option<Program> {
+/// The type of a file that can run code when it opens under `name`: its
+/// extension, with the dot and in lower case. The name alone decides, as it
+/// also picks the app. One without an extension can be anything, so it asks
+/// too, with "" for its type.
+fn program_type(name: &str) -> Option<String> {
     let Some(extension) = Path::new(name).extension() else {
-        return (program_content(path) || executable(path)).then_some(Program::Untyped);
+        return Some(String::new());
     };
     let extension = extension.to_string_lossy().to_ascii_lowercase();
-    if PROGRAM_EXTENSIONS
+    PROGRAM_EXTENSIONS
         .iter()
         .flat_map(|extensions| extensions.split(' '))
         .any(|program| program == extension)
-    {
-        return Some(Program::Type(format!(".{extension}")));
-    }
-    // The execute permission says nothing here: drives without permissions,
-    // such as most USB sticks, give it to every photo and document.
-    program_content(path).then_some(Program::Untyped)
-}
-
-/// Whether a file starts as programs, their packages and shortcuts do. Linux
-/// desktops pick the app by the content where the name doesn't tell, by the
-/// rules of shared-mime-info.
-fn program_content(path: &Path) -> bool {
-    const STARTS: &[&[u8]] = &[
-        b"MZ",
-        b"\x7fELF",
-        // Programs for macOS, and Java classes.
-        b"\xcf\xfa\xed\xfe",
-        b"\xca\xfe\xba\xbe",
-        b"#!",
-        b"[Desktop Action",
-        b"# Config File",
-        b"# KDE Config File",
-        b"!<arch>",
-        b"\xed\xab\xee\xdb",
-        b"flatpak\0",
-        b"xdg-app\0",
-    ];
-    // Anywhere in the first 256 bytes.
-    const EARLY: &[&[u8]] = &[b"Desktop Entry]", b"[Flatpak Re", b"<jnlp"];
-    // The class of an installer or its patch, in an OLE file.
-    const INSTALLERS: &[&[u8]] = &[
-        b"\x84\x10\x0c\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
-        b"\x86\x10\x0c\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
-    ];
-    let mut start = Vec::new();
-    // Where shared-mime-info looks for the class of an installer.
-    let read = std::fs::File::open(path).and_then(|file| file.take(8208).read_to_end(&mut start));
-    let holds = |bytes: &[u8], any: &[&[u8]]| {
-        any.iter()
-            .any(|part| bytes.windows(part.len()).any(|window| window == *part))
-    };
-    read.is_ok()
-        && (STARTS.iter().any(|program| start.starts_with(program))
-            || holds(&start[..start.len().min(256)], EARLY)
-            || start.starts_with(b"\xd0\xcf\x11\xe0") && holds(&start, INSTALLERS))
-}
-
-#[cfg(unix)]
-fn executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn executable(_path: &Path) -> bool {
-    false
+        .then(|| format!(".{extension}"))
 }
 
 #[cfg(test)]
@@ -347,8 +277,6 @@ mod tests {
 
     #[test]
     fn programs_and_scripts_ask_and_documents_do_not() {
-        let directory = tempfile::tempdir().unwrap();
-        let cached = file(&directory, "cached", b"data");
         for (name, expected) in [
             ("setup.exe", Some(".exe")),
             ("Installer.MSI", Some(".msi")),
@@ -366,16 +294,12 @@ mod tests {
             ("Invoice.kdelnk", Some(".kdelnk")),
             ("report.pdf", None),
             ("photo.jpeg", None),
-            ("README", None),
-            ("exe", None),
+            ("plan.dwg", None),
+            // Without an extension, the content can be a program's.
+            ("Invoice", Some("")),
         ] {
-            assert_eq!(
-                program(&copy_name(name, &cached), &cached)
-                    .as_ref()
-                    .map(Program::label),
-                expected,
-                "{name}"
-            );
+            let name = copy_name(name, Path::new("cached"));
+            assert_eq!(program_type(&name).as_deref(), expected, "{name}");
         }
     }
 
@@ -388,44 +312,6 @@ mod tests {
             ("../C:report.pdf", "report.pdf", "_C_report.pdf"),
         ] {
             assert_eq!(copy_name(shown, Path::new(stored)), expected);
-        }
-    }
-
-    #[test]
-    fn a_program_without_its_extension_asks() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut installer = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1".to_vec();
-        installer.resize(1104, 0);
-        let mut document = installer.clone();
-        installer.extend(b"\x84\x10\x0c\0\0\0\0\0\xc0\0\0\0\0\0\0\x46");
-        document.extend(b"\x06\x09\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46");
-        for (content, expected) in [
-            (&b"MZ\x90\0"[..], Some(Program::Untyped)),
-            (b"\x7fELF\x02", Some(Program::Untyped)),
-            (b"#!/bin/sh\n", Some(Program::Untyped)),
-            (b"\n[Desktop Entry]\n", Some(Program::Untyped)),
-            (b"[KDE Desktop Entry]\n", Some(Program::Untyped)),
-            (b"# Config File\n", Some(Program::Untyped)),
-            (&installer, Some(Program::Untyped)),
-            (&document, None),
-            (b"Dear Ada", None),
-        ] {
-            let path = file(&directory, "Invoice.2027", content);
-            assert_eq!(program("Invoice.2027", &path), expected);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_execute_permission_counts_where_the_name_does_not_tell() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().unwrap();
-        // Some drives give every file the permission.
-        for (name, expected) in [("tool", Some(Program::Untyped)), ("plan.dwg", None)] {
-            let path = file(&directory, name, b"data");
-            assert_eq!(program(name, &path), None);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(program(name, &path), expected);
         }
     }
 
@@ -454,7 +340,14 @@ mod tests {
         assert!(copy.ends_with("Plan.pdf"));
         assert_eq!(std::fs::read(&copy).unwrap(), b"data");
         assert!(std::fs::metadata(&copy).unwrap().permissions().readonly());
-        assert!(!executable(&copy));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&copy).unwrap().permissions().mode() & 0o111,
+                0
+            );
+        }
 
         hand_over(&system, &temp_dir, "Plan.pdf", &original, &still_wanted).unwrap();
 

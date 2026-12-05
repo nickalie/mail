@@ -3894,8 +3894,8 @@ impl ComposeSession {
             let ui = host.ui();
             match opening {
                 Opening::Opened => {}
-                Opening::Confirm(program) => {
-                    ui.set_open_type(program.label().into());
+                Opening::Confirm(file_type) => {
+                    ui.set_open_type(file_type.into());
                     ui.set_open_confirmation(true);
                 }
                 Opening::Failed(error) => ui.set_notice(

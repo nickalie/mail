@@ -4524,7 +4524,7 @@ msgid "Open this file?"
 msgstr ""
 
 #: ui/components/attachment-open-confirmation.slint:12
-msgid "This file looks like a program. Opening it can run code on this device."
+msgid "The name of this file doesn't show its type. Opening it can run code on this device."
 msgstr ""
 
 #: ui/components/attachment-open-confirmation.slint:13

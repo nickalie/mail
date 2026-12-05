@@ -407,8 +407,8 @@ fn show_opening(window: crate::reader_host::ReaderHost) -> impl FnOnce(Opening) 
             return;
         };
         let ui = reader.global::<MailAttachments>();
-        if let Opening::Confirm(program) = opening {
-            ui.set_open_type(program.label().into());
+        if let Opening::Confirm(file_type) = opening {
+            ui.set_open_type(file_type.into());
             ui.set_open_confirmation(true);
             return;
         }

@@ -156,7 +156,7 @@ export global ComposerUi {
     callback remove-attachment(int);
     // Opens an attached file in the app the system opens its type with. A
     // file that can run code asks first: `open-confirmation` with its name
-    // and its type, such as ".exe", or "" for a file that looks like a program.
+    // and its type, such as ".exe", or "" where its name has none.
     callback open-attachment(int);
     callback open-attachment-confirmed();
     callback remove-link(int);
