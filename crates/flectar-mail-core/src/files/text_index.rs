@@ -12,13 +12,14 @@ struct TextSource {
     part: Option<String>,
     section: Option<String>,
     path: Option<String>,
+    charset: Option<String>,
 }
 fn source(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<TextSource>> {
     c.query_row(
-        "SELECT message_id,COALESCE(mime_type,''),jmap_blob_id,part_id,imap_section,file_path FROM attachments WHERE id=?1",
+        "SELECT message_id,COALESCE(mime_type,''),jmap_blob_id,part_id,imap_section,file_path,charset FROM attachments WHERE id=?1",
         [id], |r| Ok(TextSource {
             message: r.get(0)?, mime: r.get(1)?, blob: r.get(2)?,
-            part: r.get(3)?, section: r.get(4)?, path: r.get(5)?,
+            part: r.get(3)?, section: r.get(4)?, path: r.get(5)?, charset: r.get(6)?,
         }),
     ).optional()
 }
@@ -63,9 +64,7 @@ impl Core {
             Ok(bytes) => bytes,
             Err(_) => return Ok(false),
         };
-        let (encoding, skip) =
-            encoding_rs::Encoding::for_bom(&bytes).unwrap_or((encoding_rs::UTF_8, 0));
-        let (text, _, errors) = encoding.decode(&bytes[skip..]);
+        let (text, errors) = crate::mime::file_text(&bytes, expected.charset.as_deref());
         if errors || text.contains('\0') {
             return Ok(false);
         }

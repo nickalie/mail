@@ -1411,10 +1411,13 @@ pub fn replace_attachments(
         // uses IMAP section ids. Match by the strongest immutable metadata so
         // an explicit-open fallback does not destroy planned row IDs or an
         // attachment file already cached on disk. The part ids of a JMAP server
-        // are not such indexes: an equal one can be a different file.
+        // are not such indexes: an equal one can be a different file. A JMAP
+        // server lists no file inside a forwarded message, so its blob never
+        // goes to one.
+        let nested = a.part_id.is_some_and(|part_id| part_id.contains('.'));
         let matched = existing
             .iter()
-            .filter(|item| !used.contains(&item.id))
+            .filter(|item| !used.contains(&item.id) && !(nested && item.has_jmap_blob))
             .filter_map(|item| {
                 let score = if a.part_id.is_some()
                     && !item.has_jmap_blob
@@ -1488,6 +1491,20 @@ pub fn replace_attachments(
             conn.execute("DELETE FROM attachments WHERE id = ?1", params![item.id])?;
         }
     }
+    Ok(())
+}
+
+/// Keep the charset of the text that an attachment holds, as its part
+/// declared it.
+pub fn set_attachment_charset(
+    conn: &Connection,
+    attachment_id: i64,
+    charset: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE attachments SET charset = ?2 WHERE id = ?1",
+        params![attachment_id, charset],
+    )?;
     Ok(())
 }
 
@@ -3378,6 +3395,53 @@ mod tests {
             replace_attachments(&c, message_id, &parts).unwrap();
             assert_eq!(files(), listed);
         }
+    }
+
+    #[test]
+    fn jmap_files_stay_out_of_forwarded_messages() {
+        let c = testutil::conn();
+        testutil::seed_account(&c);
+        let (_, message_id) = testutil::seed_message(&c, "a@test.dev", "Invoices", false);
+        // The server lists the forwarded message and the outer file. It does
+        // not list the files inside the forwarded message.
+        c.execute(
+            "INSERT INTO attachments (message_id, part_id, filename, mime_type, jmap_blob_id)
+             VALUES (?1, '2', 'Invoice.eml', 'message/rfc822', 'blob-forwarded'),
+                    (?1, '3', 'invoice.pdf', 'application/pdf', 'blob-outer')",
+            params![message_id],
+        )
+        .unwrap();
+        let part = |part_id, filename, mime_type| NewAttachment {
+            message_id,
+            part_id: Some(part_id),
+            filename: Some(filename),
+            mime_type: Some(mime_type),
+            size: Some(10),
+            content_id: None,
+            is_inline: false,
+        };
+        // The full message gives the file inside the forwarded message first.
+        let parts = [
+            part("0", "Invoice.eml", "message/rfc822"),
+            part("0.0", "invoice.pdf", "application/pdf"),
+            part("1", "invoice.pdf", "application/pdf"),
+        ];
+        replace_attachments(&c, message_id, &parts).unwrap();
+        let blobs = c
+            .prepare("SELECT part_id, jmap_blob_id FROM attachments ORDER BY part_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()
+            .unwrap();
+        assert_eq!(
+            blobs,
+            [
+                ("0".into(), Some("blob-forwarded".into())),
+                ("0.0".into(), None),
+                ("1".into(), Some("blob-outer".into())),
+            ]
+        );
     }
 
     #[test]

@@ -8041,7 +8041,7 @@ impl Core {
                     .await
                 {
                     Ok(raw) => match crate::mime::extract_attachment(&raw, part_id) {
-                        Ok(value) => Some(value),
+                        Ok(file) => Some(file),
                         Err(error) if imap_section.is_none() => return Err(error),
                         Err(_) => None,
                     },
@@ -8054,8 +8054,10 @@ impl Core {
             }
             _ => None,
         };
-        let (bytes, parsed_name) = if let Some(value) = legacy {
-            value
+        // The charset of a text file comes with the file. When the account
+        // reads the file, it also keeps the charset that it knows.
+        let (bytes, parsed_name, charset) = if let Some(file) = legacy {
+            (file.bytes, file.name, Some(file.charset))
         } else {
             let handle = self
                 .handles
@@ -8064,7 +8066,7 @@ impl Core {
                 .get(&row.account_id)
                 .cloned()
                 .ok_or_else(|| CoreError::NotFound(format!("account {}", row.account_id)))?;
-            (handle.fetch_attachment(attachment_id).await?, None)
+            (handle.fetch_attachment(attachment_id).await?, None, None)
         };
 
         let mut safe_name = safe_filename(
@@ -8107,6 +8109,13 @@ impl Core {
                     "UPDATE attachments SET file_path = ?2 WHERE id = ?1",
                     rusqlite::params![attachment_id, p],
                 )?;
+                if let Some(charset) = charset {
+                    repo::messages::set_attachment_charset(
+                        conn,
+                        attachment_id,
+                        charset.as_deref(),
+                    )?;
+                }
                 Ok(())
             })
             .await?;
@@ -8114,6 +8123,23 @@ impl Core {
             tracing::debug!(%error,"attachment text indexing deferred");
         }
         Ok(path_str)
+    }
+
+    /// The charset of the text in the file of an attachment, when its part
+    /// declared one. The file keeps the bytes of its sender.
+    pub async fn attachment_charset(&self, attachment_id: i64) -> Result<Option<String>> {
+        self.db
+            .read(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT charset FROM attachments WHERE id = ?1",
+                        rusqlite::params![attachment_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten())
+            })
+            .await
     }
 
     /// Compose "To" autocomplete. `account_id` Some scopes suggestions to the

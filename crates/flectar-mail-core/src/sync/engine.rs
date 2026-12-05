@@ -911,7 +911,14 @@ async fn fetch_attachment_bytes(
     let fetched = imap::fetch_attachment_section(session, uid as u32, &section)
         .await?
         .ok_or_else(|| CoreError::NotFound(format!("attachment section {section}")))?;
-    crate::mime::decode_attachment_section(&fetched.mime_header, &fetched.body)
+    let file = crate::mime::decode_attachment_section(&fetched.mime_header, &fetched.body)?;
+    let charset = file.charset;
+    ctx.db
+        .write(move |conn| {
+            repo::messages::set_attachment_charset(conn, attachment_id, charset.as_deref())
+        })
+        .await?;
+    Ok(file.bytes)
 }
 
 /// Fetch bodies for a set of messages, grouping by folder so each folder's UIDs

@@ -402,7 +402,8 @@ fn push_escaped(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        MimePlan, TextSectionKind, extract_attachment, parse_message, plan_bodystructure,
+        AttachmentFile, MimePlan, TextSectionKind, extract_attachment, parse_message,
+        plan_bodystructure,
     };
     use super::*;
 
@@ -528,10 +529,10 @@ mod tests {
         assert_eq!(file.mime_type.as_deref(), Some("message/rfc822"));
         assert_eq!(file.filename.as_deref(), Some("Original message.eml"));
         assert!(file.is_inline);
-        let (bytes, declared) = extract_attachment(INLINE_FORWARD.as_bytes(), "0").unwrap();
-        assert!(declared.is_none());
+        let file = extract_attachment(INLINE_FORWARD.as_bytes(), "0").unwrap();
+        assert!(file.name.is_none());
         assert!(
-            String::from_utf8(bytes)
+            String::from_utf8(file.bytes)
                 .unwrap()
                 .contains("Subject: Original message")
         );
@@ -635,7 +636,11 @@ mod tests {
         assert!(parsed.calendar_parts.is_empty());
         assert_eq!(
             extract_attachment(raw.as_bytes(), "0.1").unwrap(),
-            (b"%PDF-1.4\n".to_vec(), Some("plan.pdf".to_owned()))
+            AttachmentFile {
+                bytes: b"%PDF-1.4\n".to_vec(),
+                name: Some("plan.pdf".to_owned()),
+                charset: None,
+            }
         );
         assert!(extract_attachment(raw.as_bytes(), "0.9").is_err());
         assert!(extract_attachment(raw.as_bytes(), "0.").is_err());

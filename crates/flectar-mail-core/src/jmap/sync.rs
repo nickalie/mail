@@ -4602,7 +4602,14 @@ async fn fetch_attachment(
             crate::file_io::read(path, MAX_JMAP_MESSAGE_BYTES, "cached JMAP message").await?
         }
     };
-    crate::mime::extract_attachment(&raw, &part_id).map(|(bytes, _)| bytes)
+    let file = crate::mime::extract_attachment(&raw, &part_id)?;
+    let charset = file.charset;
+    ctx.db
+        .write(move |conn| {
+            repo::messages::set_attachment_charset(conn, attachment_id, charset.as_deref())
+        })
+        .await?;
+    Ok(file.bytes)
 }
 
 #[cfg(test)]

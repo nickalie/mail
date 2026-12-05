@@ -18,6 +18,8 @@ pub enum Preview {
         data: Vec<u8>,
         media: String,
         name: String,
+        /// The charset of a text file, as its part declared it.
+        charset: Option<String>,
     },
 }
 #[derive(Clone)]
@@ -1153,11 +1155,25 @@ async fn perform(
                     read_bounded(&path, 16 * 1024 * 1024).await?
                 }
             };
-            let (media, name) = match entry {
-                Entry::Attachment(a) => (a.media_type, a.filename),
-                Entry::Remote(n) => (n.media_type.unwrap_or_default(), n.name),
+            let (media, name, charset) = match entry {
+                Entry::Attachment(a) => {
+                    let charset = match a.remote {
+                        Some(_) => None,
+                        None => core
+                            .attachment_charset(a.id)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    };
+                    (a.media_type, a.filename, charset)
+                }
+                Entry::Remote(n) => (n.media_type.unwrap_or_default(), n.name, None),
             };
-            return Ok(Output::Preview(Preview::Data { data, media, name }));
+            return Ok(Output::Preview(Preview::Data {
+                data,
+                media,
+                name,
+                charset,
+            }));
         }
         "folder" => {
             if !dir.can_create {

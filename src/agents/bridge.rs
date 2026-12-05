@@ -1063,7 +1063,7 @@ mod tests {
             part.filename.as_deref() == Some(name)
                 && part.mime_type.as_deref() == Some(mime_type)
                 && extract_attachment(raw, &part.part_id)
-                    .is_ok_and(|(bytes, _)| bytes == contents.as_bytes())
+                    .is_ok_and(|file| file.bytes == contents.as_bytes())
         })
     }
 

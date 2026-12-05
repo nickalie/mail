@@ -1,15 +1,16 @@
 ---
 worth: yes
-where: crates/flectar-mail-core/src/files/text_index.rs:65
+where: crates/flectar-mail-core/src/jmap/sync.rs:2394
 added: 2026-12-05
 ---
-# Search does not find the text in attachments that are not Unicode
+# JMAP and Gmail text attachments do not keep their charset
 
-`index_attachment_text` reads an attachment as UTF-8, or as the charset of its byte order mark. If the bytes are not
-valid, it does not index the file. Thus a search does not find the text in a `text/csv; charset=windows-1251` file.
+The app keeps the charset of a text attachment in `attachments.charset`. It writes the charset when it takes the
+file out of a full message or out of an IMAP section. The preview and the text search read the file in that
+charset.
 
-JMAP accounts always had this limit. The other accounts have it since attachments keep the bytes that the sender gave
-them. Before that, the app changed these files to UTF-8, and a saved file was not correct.
+A JMAP blob or a Gmail attachment comes from the server as the bytes of the sender, but its row has no charset.
+Thus the preview shows U+FFFD for a `text/csv; charset=windows-1251` file, and a search does not find its text.
 
-The store does not keep the charset of an attachment. Keep it when the message is read, and use it in
-`index_attachment_text`.
+Request `BodyProperty::Charset` in the JMAP attachment list, and keep it in `persist_attachment_parts`. Keep the
+charset of the part in the Gmail attachment rows too.
