@@ -1063,7 +1063,7 @@ mod tests {
             part.filename.as_deref() == Some(name)
                 && part.mime_type.as_deref() == Some(mime_type)
                 && extract_attachment(raw, &part.part_id)
-                    .is_ok_and(|(bytes, _)| bytes == contents.as_bytes())
+                    .is_ok_and(|(file, _)| file.bytes == contents.as_bytes())
         })
     }
 
@@ -1585,6 +1585,16 @@ mod tests {
 
     /// Receives a message with `text` and the PDF, and returns its id.
     async fn receive_invoice(host: &mut DraftingHost, subject: &str, text: &str) -> i64 {
+        receive_file(host, subject, text, "application/pdf", &invoice()).await
+    }
+
+    async fn receive_file(
+        host: &mut DraftingHost,
+        subject: &str,
+        text: &str,
+        media_type: &str,
+        file: &[u8],
+    ) -> i64 {
         use base64::Engine;
         use flectar_mail_core::mail_import::{
             ChosenFile, Destination, MailImportProgress, MailImportRequest, scan_files,
@@ -1592,7 +1602,7 @@ mod tests {
 
         let mail = tempfile::tempdir().unwrap();
         let path = mail.path().join("message.eml");
-        let pdf = base64::engine::general_purpose::STANDARD.encode(invoice());
+        let file = base64::engine::general_purpose::STANDARD.encode(file);
         std::fs::write(
             &path,
             format!(
@@ -1604,9 +1614,9 @@ mod tests {
                  MIME-Version: 1.0\r\n\
                  Content-Type: multipart/mixed; boundary=part\r\n\r\n\
                  --part\r\nContent-Type: text/plain\r\n\r\n{text}\r\n\
-                 --part\r\nContent-Type: application/pdf; name=invoice.pdf\r\n\
+                 --part\r\nContent-Type: {media_type}; name=invoice.pdf\r\n\
                  Content-Disposition: attachment; filename=invoice.pdf\r\n\
-                 Content-Transfer-Encoding: base64\r\n\r\n{pdf}\r\n--part--\r\n"
+                 Content-Transfer-Encoding: base64\r\n\r\n{file}\r\n--part--\r\n"
             ),
         )
         .unwrap();
@@ -1705,6 +1715,41 @@ mod tests {
         assert!(exists.contains("already a file"), "{exists}");
         assert_eq!(std::fs::read(&path).unwrap(), b"the user's notes");
         assert_eq!(names_in(archive.path()), ["2026-11 invoice.pdf"]);
+    }
+
+    /// The app shows text in UTF-8, but saves what the sender sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_text_attachments_with_the_bytes_of_their_sender() {
+        use crate::document_preview::{Preview, preview};
+
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        // "Счёт" in windows-1251, below a declaration that names it.
+        let xml =
+            b"<?xml version=\"1.0\" encoding=\"windows-1251\"?>\r\n<a>\xd1\xf7\xb8\xf2</a>\r\n";
+        let media_type = "text/xml; charset=windows-1251";
+        let message_id = receive_file(&mut host, "Invoice", "Hello.", media_type, xml).await;
+        let id = attachment_id(&mut host, message_id).await;
+        for name in ["new.xml", "cached.xml"] {
+            let path = archive.path().join(name);
+            let saved = host
+                .call(
+                    "save_attachment",
+                    json!({ "message_id": message_id, "attachment_id": id, "path": path }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved["size"], xml.len());
+            assert_eq!(std::fs::read(&path).unwrap(), xml, "{name}");
+
+            let cached = host.core.get_attachment(id).await.unwrap();
+            let shown = preview(std::fs::read(&cached).unwrap(), "text/xml", "invoice.xml").await;
+            assert!(matches!(shown, Ok(Preview::Text(text)) if text.contains("<a>Счёт</a>")));
+            // An older version cached only the text in UTF-8.
+            std::fs::remove_file(std::path::Path::new(&cached).with_file_name(".original"))
+                .unwrap();
+        }
     }
 
     /// An agent can save an attachment only where `read_message` shows it.

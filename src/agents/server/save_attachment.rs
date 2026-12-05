@@ -33,9 +33,12 @@ pub(super) async fn save_attachment(
     let (message, folder_ids) = readable_message(core, scope, message_id).await?;
     check_attachment(&message, attachment_id)?;
     let destination = new_file(core, path).await?;
-    let cached = core.get_attachment(attachment_id).await.map_err(|error| {
-        Failure::Failed(format!("Flectar Mail can't get the attachment: {error}"))
-    })?;
+    let cached = core
+        .original_attachment(attachment_id)
+        .await
+        .map_err(|error| {
+            Failure::Failed(format!("Flectar Mail can't get the attachment: {error}"))
+        })?;
     // The bridge soon stops its wait for the answer, or already did. Then the
     // agent does not know of a file that appears. The next call is fast,
     // because the cache has the download.

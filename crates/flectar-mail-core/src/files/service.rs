@@ -1103,6 +1103,14 @@ async fn perform(
                             .attachment_file_content(a)
                             .await
                             .map_err(|e| e.to_string())?;
+                        // A file that only the server has is never converted.
+                        let source = match a.remote {
+                            None => core
+                                .original_attachment(a.id)
+                                .await
+                                .map_or(source, PathBuf::from),
+                            Some(_) => source,
+                        };
                         files::save_cached_file(Path::new(&source), &path)
                             .await
                             .map_err(|e| e.to_string())?;

@@ -721,11 +721,14 @@ pub(crate) fn register(
                                 .into(),
                         );
                     }
-                    let path = core
+                    let mut path = core
                         .get_attachment(selected.id)
                         .await
                         .map_err(|e| e.to_string())?;
                     if download {
+                        // The server can be out of reach for a file cached by
+                        // an older version.
+                        path = core.original_attachment(selected.id).await.unwrap_or(path);
                         let dialog = crate::documents::download_dialog_for(&core).await;
                         documents
                             .export_with(

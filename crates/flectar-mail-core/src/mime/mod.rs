@@ -925,12 +925,65 @@ fn decode_text_section_inner(
 
 /// Decode one on-demand attachment MIME entity without parsing or retaining a
 /// complete RFC 5322 message.
-pub fn decode_attachment_section(mime_header: &[u8], encoded_body: &[u8]) -> Result<Vec<u8>> {
+pub fn decode_attachment_section(
+    mime_header: &[u8],
+    encoded_body: &[u8],
+) -> Result<AttachmentBytes> {
     let raw = section_entity(mime_header, encoded_body);
     let msg = mail_parser::MessageParser::default()
         .parse(&raw)
         .ok_or_else(|| CoreError::Mime("unparseable attachment MIME section".into()))?;
-    Ok(msg.root_part().contents().to_vec())
+    Ok(AttachmentBytes::new(&msg, msg.root_part()))
+}
+
+/// The contents of an attachment.
+#[derive(Debug, PartialEq)]
+pub struct AttachmentBytes {
+    /// What the app shows and searches. Text is in UTF-8.
+    pub bytes: Vec<u8>,
+    /// The bytes of the sender, for text.
+    pub original: Option<Vec<u8>>,
+}
+
+impl From<Vec<u8>> for AttachmentBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            original: None,
+        }
+    }
+}
+
+impl AttachmentBytes {
+    fn new(message: &mail_parser::Message, part: &mail_parser::MessagePart) -> Self {
+        use mail_parser::{Encoding, MimeHeaders, PartType, parsers::MessageStream};
+
+        // The parser also gives a part of a different type as text, when it
+        // cannot read the part.
+        let is_text = matches!(part.body, PartType::Text(_) | PartType::Html(_))
+            && part
+                .content_type()
+                .is_none_or(|value| value.ctype().eq_ignore_ascii_case("text"));
+        // The parser changes text to UTF-8. Undo only the transfer encoding.
+        let original = is_text.then(|| {
+            let body = message
+                .raw_message
+                .get(part.offset_body as usize..part.offset_end as usize)
+                .unwrap_or_default();
+            let mut stream = MessageStream::new(body);
+            match part.encoding {
+                Encoding::None => body.to_vec(),
+                Encoding::Base64 => stream.decode_base64_mime(b"").1.into_owned(),
+                Encoding::QuotedPrintable => {
+                    stream.decode_quoted_printable_mime(b"").1.into_owned()
+                }
+            }
+        });
+        Self {
+            bytes: part.contents().to_vec(),
+            original,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1347,12 +1400,45 @@ mod selective_section_tests {
 
     #[test]
     fn decodes_one_attachment_entity() {
-        let bytes = decode_attachment_section(
+        let file = decode_attachment_section(
             b"Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n",
             b"AAEC/w==",
         )
         .unwrap();
-        assert_eq!(bytes, vec![0, 1, 2, 255]);
+        assert_eq!(file, vec![0, 1, 2, 255].into());
+    }
+
+    #[test]
+    fn text_attachments_have_the_bytes_of_their_sender() {
+        // "Счёт" in windows-1251.
+        let original = b"<a>\xd1\xf7\xb8\xf2</a>\r\n".to_vec();
+        let base64 = base64_lines(&original).into_bytes();
+        for (encoding, body) in [
+            ("8bit", original.as_slice()),
+            ("base64", base64.as_slice()),
+            ("quoted-printable", b"<a>=D1=F7=\r\n=B8=F2</a>\r\n"),
+        ] {
+            let header = format!(
+                "Content-Type: text/xml; charset=windows-1251\r\n\
+                 Content-Disposition: attachment; filename=invoice.xml\r\n\
+                 Content-Transfer-Encoding: {encoding}\r\n\r\n"
+            );
+            let file = decode_attachment_section(header.as_bytes(), body).unwrap();
+            assert_eq!(file.bytes, "<a>Счёт</a>\r\n".as_bytes(), "{encoding}");
+            assert_eq!(file.original.as_ref(), Some(&original), "{encoding}");
+
+            // The file of a message inside another one.
+            let mut raw = b"Subject: Fwd\r\nMIME-Version: 1.0\r\n\
+                Content-Type: multipart/mixed; boundary=outer\r\n\r\n\
+                --outer\r\nContent-Type: message/rfc822\r\n\r\n\
+                Subject: Invoice\r\nMIME-Version: 1.0\r\n\
+                Content-Type: multipart/mixed; boundary=inner\r\n\r\n\
+                --inner\r\nContent-Type: text/plain\r\n\r\nHello.\r\n--inner\r\n"
+                .to_vec();
+            raw.extend([header.as_bytes(), body, b"\r\n--inner--\r\n--outer--\r\n"].concat());
+            let (inner, _) = extract_attachment(&raw, "0.0").unwrap();
+            assert_eq!(inner.original.as_ref(), Some(&original), "{encoding}");
+        }
     }
 }
 
@@ -3705,7 +3791,7 @@ pub fn parse_header_block(raw: &[u8]) -> Result<ParsedHeaders> {
 /// Extract one attachment's bytes from a raw message by its part id: its
 /// index among the message's attachments, after those of the messages it is
 /// inside of, as [`parse_message`] numbers them.
-pub fn extract_attachment(raw: &[u8], part_id: &str) -> Result<(Vec<u8>, Option<String>)> {
+pub fn extract_attachment(raw: &[u8], part_id: &str) -> Result<(AttachmentBytes, Option<String>)> {
     let msg = mail_parser::MessageParser::default()
         .parse(raw)
         .ok_or_else(|| CoreError::Mime("unparseable message".into()))?;
@@ -3721,7 +3807,7 @@ pub fn extract_attachment(raw: &[u8], part_id: &str) -> Result<(Vec<u8>, Option<
             .ok_or_else(|| CoreError::NotFound("attachment".into()))?;
         if indexes.peek().is_none() {
             return Ok((
-                part.contents().to_vec(),
+                AttachmentBytes::new(message, part),
                 part.attachment_name().map(|s| s.to_string()),
             ));
         }

@@ -528,10 +528,10 @@ mod tests {
         assert_eq!(file.mime_type.as_deref(), Some("message/rfc822"));
         assert_eq!(file.filename.as_deref(), Some("Original message.eml"));
         assert!(file.is_inline);
-        let (bytes, declared) = extract_attachment(INLINE_FORWARD.as_bytes(), "0").unwrap();
+        let (file, declared) = extract_attachment(INLINE_FORWARD.as_bytes(), "0").unwrap();
         assert!(declared.is_none());
         assert!(
-            String::from_utf8(bytes)
+            String::from_utf8(file.bytes)
                 .unwrap()
                 .contains("Subject: Original message")
         );
@@ -635,7 +635,7 @@ mod tests {
         assert!(parsed.calendar_parts.is_empty());
         assert_eq!(
             extract_attachment(raw.as_bytes(), "0.1").unwrap(),
-            (b"%PDF-1.4\n".to_vec(), Some("plan.pdf".to_owned()))
+            (b"%PDF-1.4\n".to_vec().into(), Some("plan.pdf".to_owned()))
         );
         assert!(extract_attachment(raw.as_bytes(), "0.9").is_err());
         assert!(extract_attachment(raw.as_bytes(), "0.").is_err());

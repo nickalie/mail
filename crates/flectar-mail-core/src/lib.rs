@@ -7962,6 +7962,16 @@ impl Core {
     /// their raw MIME; selectively-cached messages download only the requested
     /// IMAP section through the priority reader.
     pub async fn get_attachment(&self, attachment_id: i64) -> Result<String> {
+        self.cached_attachment(attachment_id, false).await
+    }
+
+    /// As [`Self::get_attachment`], but the file has the bytes of its sender.
+    /// The other file has text in UTF-8.
+    pub async fn original_attachment(&self, attachment_id: i64) -> Result<String> {
+        self.cached_attachment(attachment_id, true).await
+    }
+
+    async fn cached_attachment(&self, attachment_id: i64, original: bool) -> Result<String> {
         let fetch_lock = {
             let mut locks = self.attachment_locks.lock().await;
             match locks.get(&attachment_id).and_then(std::sync::Weak::upgrade) {
@@ -7980,11 +7990,25 @@ impl Core {
 
         // This check deliberately happens after acquiring the single-flight
         // lock: a concurrent caller may just have populated `file_path`.
-        let (message_id, part_id, imap_section, filename, mime_type, file_path, jmap_blob_id) = self
+        let (
+            message_id,
+            part_id,
+            imap_section,
+            filename,
+            mime_type,
+            file_path,
+            jmap_blob_id,
+            converted,
+        ) = self
             .db
             .read(move |conn| {
                 conn.query_row(
-                    "SELECT message_id, part_id, imap_section, filename, mime_type, file_path, jmap_blob_id
+                    "SELECT message_id, part_id, imap_section, filename, mime_type, file_path, jmap_blob_id,
+                            -- Text that the MIME parser changed to UTF-8.
+                            jmap_blob_id IS NULL AND (mime_type IS NULL OR mime_type LIKE 'text%')
+                              AND (imap_section IS NOT NULL OR EXISTS (
+                                SELECT 1 FROM messages m
+                                WHERE m.id = attachments.message_id AND m.raw_path IS NOT NULL))
                      FROM attachments WHERE id = ?1",
                     rusqlite::params![attachment_id],
                     |r| {
@@ -7996,6 +8020,7 @@ impl Core {
                             r.get::<_, Option<String>>(4)?,
                             r.get::<_, Option<String>>(5)?,
                             r.get::<_, Option<String>>(6)?,
+                            r.get::<_, bool>(7)?,
                         ))
                     },
                 )
@@ -8003,7 +8028,16 @@ impl Core {
             })
             .await?;
 
+        // A file that an older version cached has no original. Read it again.
+        let read_original = original && converted;
+        if read_original && let Some(path) = &file_path {
+            let path = std::path::Path::new(path).with_file_name(ORIGINAL_ATTACHMENT);
+            if tokio::fs::metadata(&path).await.is_ok() {
+                return Ok(path.to_string_lossy().into_owned());
+            }
+        }
         if let Some(path) = file_path
+            && !read_original
             && tokio::fs::metadata(&path).await.is_ok()
         {
             if let Err(error) = self
@@ -8054,7 +8088,7 @@ impl Core {
             }
             _ => None,
         };
-        let (bytes, parsed_name) = if let Some(value) = legacy {
+        let (file, parsed_name) = if let Some(value) = legacy {
             value
         } else {
             let handle = self
@@ -8097,7 +8131,11 @@ impl Core {
                 "attachment name did not reduce to a safe file name".into(),
             ));
         }
-        crate::file_io::write_atomic(&path, &bytes, "attachment cache").await?;
+        let original_path = path.with_file_name(ORIGINAL_ATTACHMENT);
+        if let Some(bytes) = &file.original {
+            crate::file_io::write_atomic(&original_path, bytes, "attachment cache").await?;
+        }
+        crate::file_io::write_atomic(&path, &file.bytes, "attachment cache").await?;
 
         let path_str = path.to_string_lossy().to_string();
         let p = path_str.clone();
@@ -8112,6 +8150,9 @@ impl Core {
             .await?;
         if let Err(error) = self.index_attachment_text(attachment_id, &path).await {
             tracing::debug!(%error,"attachment text indexing deferred");
+        }
+        if original && file.original.is_some() {
+            return Ok(original_path.to_string_lossy().into_owned());
         }
         Ok(path_str)
     }
@@ -12570,6 +12611,10 @@ fn safe_filename(name: &str) -> String {
         base
     }
 }
+
+/// The bytes that the sender gave a text attachment, beside its cached file.
+/// `safe_filename` gives no name that starts with a dot.
+const ORIGINAL_ATTACHMENT: &str = ".original";
 
 /// Longest cached attachment name, in bytes. File systems allow 255 bytes per
 /// name (ext4, APFS) or 255 UTF-16 code units (NTFS), and a UTF-8 byte count is
