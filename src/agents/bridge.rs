@@ -1595,9 +1595,7 @@ mod tests {
         media_type: &str,
         file: &[u8],
     ) -> i64 {
-        use base64::Engine;
-
-        let file = base64::engine::general_purpose::STANDARD.encode(file);
+        let file = base64(file);
         let parts = [
             part("Content-Type: text/plain", text.as_bytes()),
             part(
@@ -2206,6 +2204,13 @@ mod tests {
             .call("read_message", json!({ "message_id": message_id }))
             .await
             .unwrap();
+        let names = read["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [json!("Receipt.eml")]);
         let saved = save_named(&mut host, &read, "Receipt.eml", archive.path()).await;
         assert_eq!(
             String::from_utf8_lossy(&saved),
