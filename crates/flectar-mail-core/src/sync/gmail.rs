@@ -4027,16 +4027,7 @@ async fn save_remote_draft(
     api: &GmailApi,
     draft_id: i64,
 ) -> Result<()> {
-    // An agent changes its draft only until the user edits it. Gmail can
-    // hold an edit from another app that sync did not get yet, so the save
-    // compares the draft in Gmail with the version it replaces.
-    let uploaded = ctx
-        .db
-        .read(move |conn| uploaded_agent_draft(conn, draft_id))
-        .await?;
-    if let Some((provider_draft_id, uploaded)) = uploaded
-        && replaced(api.get_draft(&provider_draft_id).await, &uploaded)?
-    {
+    if agent_draft_replaced(ctx, api, GMAIL_API, draft_id).await? {
         // Sync gets the version of the user. The agent loses the draft.
         return ctx
             .db
@@ -4044,6 +4035,9 @@ async fn save_remote_draft(
             .await;
     }
     let prepared = prepare_draft(ctx, config, api, draft_id).await?;
+    ctx.db
+        .write(move |conn| note_draft_upload(conn, draft_id))
+        .await?;
     let value = match api
         .upsert_draft(
             prepared.provider_draft_id.as_deref(),
@@ -4091,38 +4085,60 @@ async fn save_remote_draft(
     Ok(())
 }
 
-/// For a draft of an agent that is in Gmail: the Gmail draft id, and the
-/// Gmail message id of the version of the last upload or sync.
-fn uploaded_agent_draft(
-    conn: &rusqlite::Connection,
+/// Whether someone changed or threw away an agent's draft in another app, and
+/// sync did not get that yet. Each edit of a draft gives it a new message, so
+/// the message that this device knows is then gone, or in Trash or Spam.
+async fn agent_draft_replaced(
+    ctx: &SyncCtx,
+    api: &GmailApi,
+    base: &str,
     draft_id: i64,
-) -> Result<Option<(String, String)>> {
-    if !repo::agent_drafts::unchanged(conn, draft_id)? {
-        return Ok(None);
-    }
-    Ok(conn
-        .query_row(
-            "SELECT gmail_draft_id, gm_msgid FROM messages
-             WHERE id = ?1 AND gmail_draft_id IS NOT NULL AND gm_msgid IS NOT NULL",
-            params![draft_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?)
-}
-
-/// Whether `draft`, as Gmail gives it, is no longer the version `uploaded`:
-/// someone edited it or deleted it in another app.
-fn replaced(draft: Result<Value>, uploaded: &str) -> Result<bool> {
-    match draft {
-        Ok(draft) => Ok(draft_message(&draft) != Some(uploaded)),
-        Err(CoreError::NotFound(_)) => Ok(true),
+) -> Result<bool> {
+    let known = ctx
+        .db
+        .read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT m.gm_msgid, EXISTS (
+                         SELECT 1 FROM pending_actions a
+                         WHERE a.message_id = m.id AND a.kind = 'save_draft'
+                           AND json_extract(a.payload, '$.replaces') = m.gm_msgid)
+                     FROM agent_drafts d JOIN messages m ON m.id = d.draft_id
+                     WHERE d.draft_id = ?1 AND m.gm_msgid IS NOT NULL",
+                    params![draft_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()?)
+        })
+        .await?;
+    let Some((message_id, upload_unanswered)) = known else {
+        return Ok(false);
+    };
+    let url = format!("{base}/messages/{}?format=minimal", urlencode(&message_id));
+    match api.get_json(&url, cost::MESSAGES_GET).await {
+        Ok(message) => Ok(message["labelIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|label| matches!(label.as_str(), Some("TRASH" | "SPAM")))),
+        // An upload that Gmail took, but whose answer did not arrive, also
+        // replaced the message.
+        Err(CoreError::NotFound(_)) => Ok(!upload_unanswered),
         Err(error) => Err(error),
     }
 }
 
-/// The id of the message of Gmail's `draft`, which changes with every edit.
-fn draft_message(draft: &Value) -> Option<&str> {
-    draft.pointer("/message/id").and_then(Value::as_str)
+/// Keeps, with the save that runs, the message that its upload replaces. The
+/// answer gives the draft its new message. Until then the upload is unanswered.
+fn note_draft_upload(conn: &rusqlite::Connection, draft_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE pending_actions
+         SET payload = json_set(payload, '$.replaces',
+                                (SELECT gm_msgid FROM messages WHERE id = ?1))
+         WHERE message_id = ?1 AND kind = 'save_draft' AND state = 'inflight'",
+        params![draft_id],
+    )?;
+    Ok(())
 }
 
 async fn persist_remote_draft_identity(
@@ -4345,8 +4361,12 @@ async fn send_draft_as_is(
 /// since waits for its new version to be shared, and one no longer shared
 /// stays with the device that scheduled it.
 fn shared_version(draft: &Value, shared: Option<&str>) -> Result<()> {
+    let current = draft
+        .get("message")
+        .and_then(|message| message.get("id"))
+        .and_then(Value::as_str);
     match shared {
-        Some(shared) if draft_message(draft) == Some(shared) => Ok(()),
+        Some(shared) if current == Some(shared) => Ok(()),
         Some(_) => Err(CoreError::Other(
             "the draft changed after it was scheduled; it waits for its new version".into(),
         )),
@@ -5899,33 +5919,71 @@ mod tests {
     }
 
     /// The save of an agent does not replace an edit that the user made in
-    /// another app and that sync did not get yet, or bring back a draft
-    /// that the user deleted there.
-    #[test]
-    fn an_agents_save_keeps_an_edit_made_in_another_app() {
-        let conn = crate::db::testutil::conn();
-        crate::db::testutil::seed_account(&conn);
-        let (_, draft) = crate::db::testutil::seed_message(&conn, "me@test.dev", "Plans", false);
-        conn.execute(
-            "UPDATE messages SET is_draft = 1, gmail_draft_id = 'r-1', gm_msgid = 'uploaded'
-             WHERE id = ?1",
-            [draft],
-        )
-        .unwrap();
+    /// another app, or bring back a draft that the user threw away there.
+    #[tokio::test]
+    async fn an_agents_save_keeps_a_change_made_in_another_app() {
+        let (_dir, ctx, config) = super::label_list_tests::signed_in().await;
+        let api = GmailApi::new(ctx.clone(), config).unwrap();
+        let (base, _) = super::search_tests::stand_in_answering(|(_, target, _)| {
+            let (status, label) = match target.as_str() {
+                "/messages/kept?format=minimal" => (200, "DRAFT"),
+                "/messages/trashed?format=minimal" => (200, "TRASH"),
+                "/messages/busy?format=minimal" => (500, ""),
+                _ => (404, ""),
+            };
+            let body = json!({ "labelIds": [label] }).to_string();
+            (status, "application/json".into(), body)
+        })
+        .await;
+        let replaced = async |message: &'static str| {
+            ctx.db
+                .write(move |conn| {
+                    conn.execute("UPDATE messages SET gm_msgid = ?1", [message])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            agent_draft_replaced(&ctx, &api, &base, 1).await
+        };
+        ctx.db
+            .write(|conn| {
+                let (_, draft) =
+                    crate::db::testutil::seed_message(conn, "me@test.dev", "Plans", false);
+                assert_eq!(draft, 1);
+                conn.execute("UPDATE messages SET is_draft = 1", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         // The draft of the user is uploaded as it is.
-        assert_eq!(uploaded_agent_draft(&conn, draft).unwrap(), None);
-        repo::agent_drafts::record(&conn, draft, "Test agent").unwrap();
-        assert_eq!(
-            uploaded_agent_draft(&conn, draft).unwrap(),
-            Some(("r-1".to_owned(), "uploaded".to_owned()))
-        );
-
-        let gmail = |message: &str| Ok(json!({"id": "r-1", "message": {"id": message}}));
-        assert!(!replaced(gmail("uploaded"), "uploaded").unwrap());
-        assert!(replaced(gmail("edited"), "uploaded").unwrap());
-        assert!(replaced(Err(CoreError::NotFound("draft".into())), "uploaded").unwrap());
+        assert!(!replaced("edited").await.unwrap());
+        ctx.db
+            .write(|conn| repo::agent_drafts::record(conn, 1, "Test agent"))
+            .await
+            .unwrap();
+        assert!(!replaced("kept").await.unwrap());
+        assert!(replaced("trashed").await.unwrap());
+        assert!(replaced("edited").await.unwrap());
         // Without an answer from Gmail, the save tries again later.
-        assert!(replaced(Err(CoreError::Offline), "uploaded").is_err());
+        assert!(replaced("busy").await.is_err());
+
+        // The agent's own upload replaced the message, but its answer was
+        // lost. The next save of the agent still goes to Gmail.
+        replaced("uploaded over").await.unwrap();
+        ctx.db
+            .write(|conn| {
+                let save = json!({ "draftId": 1 });
+                let save =
+                    repo::actions::enqueue(conn, 1, "save_draft", Some(1), None, &save, None)?;
+                assert!(repo::actions::try_claim(conn, save)?);
+                note_draft_upload(conn, 1)?;
+                repo::actions::set_state(conn, save, "cancelled", None)
+            })
+            .await
+            .unwrap();
+        assert!(!replaced("uploaded over").await.unwrap());
+        // After an answer, the draft has another message.
+        assert!(replaced("edited").await.unwrap());
     }
 
     #[tokio::test]
@@ -7218,7 +7276,7 @@ mod label_list_tests {
     use super::*;
 
     /// A Gmail account signed in, as the stand-in needs no more.
-    async fn signed_in() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
+    pub(super) async fn signed_in() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
         let (dir, ctx, config) = gmail_account().await;
         ctx.tokens
             .store_initial(
