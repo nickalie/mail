@@ -30,7 +30,6 @@ use crate::db::repo::{self, folders::Folder};
 use crate::error::{CoreError, Result};
 use crate::events::{CoreEvent, EventBus, SyncProgress};
 use crate::imap::{self, FetchedHeader, ImapCredentials, Session};
-use crate::mime::PartFile;
 use crate::models::*;
 use crate::oauth::tokens::TokenProvider;
 use crate::queue;
@@ -209,7 +208,7 @@ pub(crate) enum PriorityFetchCmd {
     Body(i64),
     Attachment {
         attachment_id: i64,
-        complete: oneshot::Sender<std::result::Result<PartFile, String>>,
+        complete: oneshot::Sender<std::result::Result<Vec<u8>, String>>,
     },
     /// Search the account's server past the mail kept here.
     Search {
@@ -364,7 +363,7 @@ impl AccountHandle {
             .map_err(CoreError::Other)
     }
 
-    pub async fn fetch_attachment(&self, attachment_id: i64) -> Result<PartFile> {
+    pub async fn fetch_attachment(&self, attachment_id: i64) -> Result<Vec<u8>> {
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -876,7 +875,7 @@ async fn fetch_attachment_bytes(
     ctx: &SyncCtx,
     session: &mut Session,
     attachment_id: i64,
-) -> Result<PartFile> {
+) -> Result<Vec<u8>> {
     let (message_id, section) = ctx
         .db
         .read(move |conn| {

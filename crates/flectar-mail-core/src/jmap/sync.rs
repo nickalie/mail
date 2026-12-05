@@ -6,7 +6,6 @@ use crate::db::repo::messages::NewMessage;
 use crate::error::{CoreError, Result};
 use crate::events::CoreEvent;
 use crate::jmap::client::{self, ConnectedClient};
-use crate::mime::PartFile;
 use crate::models::{
     AccountConfig, Address, DownloadPolicy, MailProtocol, SenderDeliveryStatus, ServerRulesState,
     ServerSearchCursor, now_ms, roles,
@@ -4557,7 +4556,7 @@ async fn fetch_attachment(
     config: &AccountConfig,
     session: &mut Option<ConnectedClient>,
     attachment_id: i64,
-) -> Result<PartFile> {
+) -> Result<Vec<u8>> {
     let (message_id, part_id, raw_path, blob_id) = ctx
         .db
         .read(move |conn| {
@@ -4579,10 +4578,7 @@ async fn fetch_attachment(
         .await?;
     if let Some(blob) = blob_id {
         let connected = body_session(ctx, config, session).await?;
-        return Ok(PartFile {
-            bytes: download_message_bounded(connected, &blob).await?,
-            ..Default::default()
-        });
+        return download_message_bounded(connected, &blob).await;
     }
     let part_id = part_id.ok_or_else(|| CoreError::NotFound("attachment MIME part".into()))?;
     let cached = match raw_path {
@@ -4606,7 +4602,7 @@ async fn fetch_attachment(
             crate::file_io::read(path, MAX_JMAP_MESSAGE_BYTES, "cached JMAP message").await?
         }
     };
-    crate::mime::extract_attachment(&raw, &part_id)
+    crate::mime::extract_attachment(&raw, &part_id).map(|(bytes, _)| bytes)
 }
 
 #[cfg(test)]

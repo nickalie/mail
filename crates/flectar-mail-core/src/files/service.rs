@@ -1131,10 +1131,7 @@ async fn perform(
                         .attachment_file_content(a)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let data = read_bounded(Path::new(&path), 16 * 1024 * 1024).await?;
-                    core.utf8_attachment(a.id, data)
-                        .await
-                        .map_err(|e| e.to_string())?
+                    read_bounded(Path::new(&path), 16 * 1024 * 1024).await?
                 }
                 Entry::Remote(n) => {
                     if n.size.is_some_and(|n| n > 16 * 1024 * 1024) {

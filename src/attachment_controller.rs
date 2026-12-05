@@ -748,10 +748,6 @@ pub(crate) fn register(
                                 .into(),
                         );
                     }
-                    let bytes = core
-                        .utf8_attachment(selected.id, bytes)
-                        .await
-                        .map_err(|e| e.to_string())?;
                     preview(
                         bytes,
                         selected

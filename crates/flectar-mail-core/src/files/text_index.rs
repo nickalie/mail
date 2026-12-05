@@ -63,7 +63,6 @@ impl Core {
             Ok(bytes) => bytes,
             Err(_) => return Ok(false),
         };
-        let bytes = self.utf8_attachment(id, bytes).await?;
         let (encoding, skip) =
             encoding_rs::Encoding::for_bom(&bytes).unwrap_or((encoding_rs::UTF_8, 0));
         let (text, _, errors) = encoding.decode(&bytes[skip..]);
@@ -110,16 +109,13 @@ mod tests {
             Ok(())
         }).await.unwrap();
         let path = root.path().join("text");
-        tokio::fs::write(&path, b"Caf\xe9 project azimuth")
+        tokio::fs::write(&path, "Café project azimuth")
             .await
             .unwrap();
         let cached = path.to_string_lossy().into_owned();
         core.db
             .write(move |c| {
-                c.execute(
-                    "UPDATE attachments SET file_path=?1,charset='iso-8859-1'",
-                    [cached],
-                )?;
+                c.execute("UPDATE attachments SET file_path=?1", [cached])?;
                 Ok(())
             })
             .await
