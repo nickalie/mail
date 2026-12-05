@@ -4050,14 +4050,7 @@ async fn save_remote_draft(
             api.upsert_draft(None, &prepared.raw, prepared.provider_thread_id.as_deref())
                 .await?
         }
-        Err(error) => {
-            if unanswered(&error) {
-                ctx.db
-                    .write(move |conn| note_unanswered_upload(conn, draft_id))
-                    .await?;
-            }
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
     let provider_draft_id = required_string(&value, "id")?.to_owned();
     let provider_message_id = value
@@ -4098,24 +4091,21 @@ async fn agent_draft_replaced(
     base: &str,
     draft_id: i64,
 ) -> Result<bool> {
-    let known = ctx
+    let known: Option<String> = ctx
         .db
         .read(move |conn| {
             Ok(conn
                 .query_row(
-                    "SELECT m.gm_msgid, EXISTS (
-                         SELECT 1 FROM pending_actions a
-                         WHERE a.message_id = m.id AND a.kind = 'save_draft'
-                           AND json_extract(a.payload, '$.replaces') = m.gm_msgid)
+                    "SELECT m.gm_msgid
                      FROM agent_drafts d JOIN messages m ON m.id = d.draft_id
                      WHERE d.draft_id = ?1 AND m.gm_msgid IS NOT NULL",
                     params![draft_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                    |row| row.get(0),
                 )
                 .optional()?)
         })
         .await?;
-    let Some((message_id, upload_unanswered)) = known else {
+    let Some(message_id) = known else {
         return Ok(false);
     };
     let url = format!("{base}/messages/{}?format=minimal", urlencode(&message_id));
@@ -4125,32 +4115,9 @@ async fn agent_draft_replaced(
             .into_iter()
             .flatten()
             .any(|label| matches!(label.as_str(), Some("TRASH" | "SPAM")))),
-        // An upload that Gmail took, but whose answer did not arrive, also
-        // replaced the message.
-        Err(CoreError::NotFound(_)) => Ok(!upload_unanswered),
+        Err(CoreError::NotFound(_)) => Ok(true),
         Err(error) => Err(error),
     }
-}
-
-/// Whether Gmail possibly did what was asked, but its answer did not arrive.
-fn unanswered(error: &CoreError) -> bool {
-    matches!(
-        error,
-        CoreError::Offline | CoreError::Network(_) | CoreError::ResponseTooLarge { .. }
-    )
-}
-
-/// Keeps, with the save that runs, the message that its unanswered upload
-/// possibly replaced.
-fn note_unanswered_upload(conn: &rusqlite::Connection, draft_id: i64) -> Result<()> {
-    conn.execute(
-        "UPDATE pending_actions
-         SET payload = json_set(payload, '$.replaces',
-                                (SELECT gm_msgid FROM messages WHERE id = ?1))
-         WHERE message_id = ?1 AND kind = 'save_draft' AND state = 'inflight'",
-        params![draft_id],
-    )?;
-    Ok(())
 }
 
 async fn persist_remote_draft_identity(
@@ -4962,18 +4929,6 @@ fn conversation_scope(
     provider_thread_id.filter(|_| payload["messageOnly"].as_bool() != Some(true))
 }
 
-/// When `action` runs again after `error`.
-fn retry_at(action: &repo::actions::PendingAction, error: &CoreError) -> i64 {
-    // The next pass tries an unanswered draft upload again before its sync,
-    // which deletes the draft if the upload replaced its message. The time 0
-    // does not make the scheduler cut the wait of the account short.
-    if action.kind == "save_draft" && action.attempts == 0 && unanswered(error) {
-        return 0;
-    }
-    let attempts = action.attempts + 1;
-    now_ms() + (1_i64 << attempts.min(8)) * 1_000 + action.id.rem_euclid(997)
-}
-
 async fn execute_actions(ctx: &SyncCtx, config: &AccountConfig, api: &GmailApi) -> Result<bool> {
     const LIMIT: i64 = 20;
     const MAX_ATTEMPTS: i64 = 8;
@@ -5069,14 +5024,20 @@ async fn execute_actions(ctx: &SyncCtx, config: &AccountConfig, api: &GmailApi) 
                         error: Some(message),
                     });
                 } else {
-                    let retry_at = retry_at(&action, &error);
+                    let retry_at =
+                        now_ms() + (1_i64 << attempts.min(8)) * 1_000 + action_id.rem_euclid(997);
                     let saved = message.clone();
                     ctx.db
                         .write(move |conn| {
                             repo::actions::bump_attempt(conn, action_id, retry_at, &saved)
                         })
                         .await?;
-                    if unanswered(&error) {
+                    if matches!(
+                        error,
+                        CoreError::Offline
+                            | CoreError::Network(_)
+                            | CoreError::ResponseTooLarge { .. }
+                    ) {
                         return Err(error);
                     }
                 }
@@ -5947,7 +5908,6 @@ mod tests {
                 "/messages/kept?format=minimal" => (200, "DRAFT"),
                 "/messages/trashed?format=minimal" => (200, "TRASH"),
                 "/messages/busy?format=minimal" => (500, ""),
-                "/messages/refused?format=minimal" => (429, ""),
                 _ => (404, ""),
             };
             let body = json!({ "labelIds": [label] }).to_string();
@@ -5984,34 +5944,7 @@ mod tests {
         assert!(replaced("trashed").await.unwrap());
         assert!(replaced("edited").await.unwrap());
         // Without an answer from Gmail, the save tries again later.
-        let busy = replaced("busy").await.unwrap_err();
-        // Only an upload without an answer possibly replaced the message.
-        let refused = replaced("refused").await.unwrap_err();
-        assert!(unanswered(&busy) && !unanswered(&refused));
-
-        // The agent's own upload replaced the message, but its answer was
-        // lost. The next save of the agent still goes to Gmail.
-        replaced("uploaded over").await.unwrap();
-        ctx.db
-            .write(move |conn| {
-                let save = json!({ "draftId": 1 });
-                let save =
-                    repo::actions::enqueue(conn, 1, "save_draft", Some(1), None, &save, None)?;
-                // It runs again before the next sync, but only the first time.
-                let mut action = repo::actions::due(conn, 1, now_ms(), 1)?.remove(0);
-                assert_eq!(retry_at(&action, &busy), 0);
-                assert!(retry_at(&action, &refused) > now_ms());
-                action.attempts = 1;
-                assert!(retry_at(&action, &busy) > now_ms());
-                assert!(repo::actions::try_claim(conn, save)?);
-                note_unanswered_upload(conn, 1)?;
-                repo::actions::set_state(conn, save, "cancelled", None)
-            })
-            .await
-            .unwrap();
-        assert!(!replaced("uploaded over").await.unwrap());
-        // After an answer, the draft has another message.
-        assert!(replaced("edited").await.unwrap());
+        assert!(replaced("busy").await.is_err());
     }
 
     #[tokio::test]
