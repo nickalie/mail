@@ -5224,7 +5224,7 @@ mod tests {
     /// a file that did not open says why.
     #[test]
     fn a_drafts_files_open_in_the_system_app_and_programs_ask_first() {
-        let events = crate::attachment_open::test_loop::TestLoop::install();
+        let events = crate::test_loop::TestLoop::install();
         let opened = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
         let seen = opened.clone();
         let opener = ExternalUrlOpener::new(|_| panic!("a file reached the URL callback"))
@@ -5294,6 +5294,9 @@ mod tests {
 
         // A document opens at once, and once for a double click.
         ui.invoke_open_attachment(0);
+        turn_until(&|| names().len() == 1);
+        let first = std::time::Instant::now();
+        turn_until(&|| first.elapsed() > std::time::Duration::from_millis(100));
         ui.invoke_open_attachment(0);
         turn_until(&|| session.opener.ready());
         assert_eq!(names(), ["Budget 2027.xlsx"]);

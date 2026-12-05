@@ -12540,7 +12540,7 @@ fn ext_for_mime(mime: &str) -> Option<&'static str> {
 /// name escape the cache. The reserved device names (`CON`, `NUL`, `COM1`, ...)
 /// cannot be opened as files on Windows either, so they are defused too.
 /// Stripping all of this unconditionally keeps one portable cache layout.
-fn safe_filename(name: &str) -> String {
+pub fn safe_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {

@@ -172,24 +172,12 @@ fn conversations_open_in_windows_of_their_own_and_close_once_they_leave() {
     assert_eq!(reader_window::open_windows(), 0);
 }
 
-/// Records what is saved.
-struct Saves(std::sync::Mutex<Vec<String>>);
-impl documents::DocumentProvider for Saves {
-    fn import(&self) -> documents::DocumentFuture<Option<documents::ImportedDocument>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn export(&self, _path: std::path::PathBuf, name: String) -> documents::DocumentFuture<bool> {
-        self.0.lock().unwrap().push(name);
-        Box::pin(async { Ok(true) })
-    }
-}
-
 /// A click on a message's file gives the system a copy of it. A program asks
 /// first, whatever the preview does meanwhile, and the question goes with its
-/// message. A file that did not open can be saved.
+/// message. A file that did not open says why.
 #[test]
 fn a_messages_files_open_in_the_system_app() {
-    let events = crate::attachment_open::test_loop::TestLoop::install();
+    let events = crate::test_loop::TestLoop::install();
     let app = AppWindow::new().unwrap();
     let (runtime, dir, core, state) = open_inbox(&app);
     let message = state.borrow().messages[0].id;
@@ -232,13 +220,12 @@ fn a_messages_files_open_in_the_system_app() {
             Ok(())
         }
     });
-    let saves = Arc::new(Saves(Default::default()));
     let register = |opener| {
         attachment_controller::register(
             &ReaderRef::main(&app),
             &state,
             runtime.handle(),
-            saves.clone(),
+            documents::default_provider(),
             opener,
             dir.path().join("tmp"),
         );
@@ -265,17 +252,15 @@ fn a_messages_files_open_in_the_system_app() {
     events.turn_until(&runtime, || ui.get_opening().is_empty());
     assert!(opened.lock().unwrap()[1].ends_with("setup.exe"));
 
-    // Download saves the file that did not open, not the one in the preview.
+    // A file that did not open says why, and leaves the preview alone.
     command("open", "3");
     command("preview", "1");
     events.turn_until(&runtime, || !ui.get_open_error().is_empty());
     assert_eq!(ui.get_open_error(), "no app for this type");
-    command("open-download", "");
-    events.turn_until(&runtime, || {
-        ui.invoke_deliver();
-        !ui.get_open()
-    });
-    assert_eq!(*saves.0.lock().unwrap(), ["broken.odt"]);
+    assert!(ui.get_open() && ui.get_opening().is_empty());
+    command("close", "");
+    command("open-cancelled", "");
+    assert!(ui.get_open_error().is_empty());
 
     // Another message takes the question away, and the program stays closed.
     command("open", "2");
@@ -283,11 +268,18 @@ fn a_messages_files_open_in_the_system_app() {
     app.global::<EmailReader>().set_message_id(message + 1);
     events.turn_until(&runtime, || !ui.get_open_confirmation());
     command("open-confirmed", "");
-    assert!(ui.get_opening().is_empty());
-    assert_eq!(count(), 3);
+    // A file cancelled on its way stays closed too: only the last one opens.
+    app.global::<EmailReader>().set_message_id(message);
+    command("open", "2");
+    command("open-cancelled", "");
+    command("open", "1");
+    command("open-cancelled", "");
+    command("open", "1");
+    events.turn_until(&runtime, || ui.get_opening().is_empty());
+    assert_eq!(count(), 4);
+    assert!(opened.lock().unwrap()[3].ends_with("report.txt"));
 
     // Where no other app opens files, the click shows the preview.
-    app.global::<EmailReader>().set_message_id(message);
     register(links);
     command("open", "1");
     assert!(ui.get_open() && ui.get_opening().is_empty());

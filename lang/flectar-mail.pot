@@ -5385,7 +5385,8 @@ msgstr ""
 msgid "What is this email about?"
 msgstr ""
 
-#: ui/components/confirmation-dialog.slint:14
+#. "" for a dialog that only says something: it has one button, to close.
+#: ui/components/confirmation-dialog.slint:15
 msgid "Confirm"
 msgstr ""
 
@@ -7807,11 +7808,10 @@ msgstr ""
 msgid "You can download it, then open it from where you save it."
 msgstr ""
 
-#: ui/dialogs/attachment-open-dialog.slint:29
-#: ui/dialogs/attachment-open-dialog.slint:29
-#: ui/dialogs/attachment-open-dialog.slint:29 ui/dialogs/settings-dialog.slint:4473
-#: ui/dialogs/attachment-open-dialog.slint:29 ui/dialogs/settings-dialog.slint:4473 ui/views/files-view.slint:601
-#: ui/dialogs/attachment-open-dialog.slint:29 ui/dialogs/settings-dialog.slint:4473 ui/views/files-view.slint:601
+#: ui/dialogs/attachment-preview-dialog.slint:39
+#: ui/dialogs/attachment-preview-dialog.slint:39 ui/dialogs/settings-dialog.slint:4473
+#: ui/dialogs/attachment-preview-dialog.slint:39 ui/dialogs/settings-dialog.slint:4473 ui/views/files-view.slint:601
+#: ui/dialogs/attachment-preview-dialog.slint:39 ui/dialogs/settings-dialog.slint:4473 ui/views/files-view.slint:601
 msgid "Download"
 msgstr ""
 

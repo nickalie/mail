@@ -26,7 +26,7 @@ export component AttachmentOpenDialog inherits Rectangle {
         subject: MailAttachments.open-name;
         description: MailAttachments.open-error;
         detail: @tr("You can download it, then open it from where you save it.");
-        confirm-label: @tr("Download");
+        confirm-label: "";
         cancel-label: @tr("Close");
         destructive: false;
         icon: @image-url("../icons/lucide/outline/alert-circle.svg");
@@ -35,7 +35,6 @@ export component AttachmentOpenDialog inherits Rectangle {
         title-color: AppTheme.title;
         body-color: AppTheme.body;
         muted-color: AppTheme.secondary;
-        confirmed => { MailAttachments.command("open-download", ""); }
         cancelled => { MailAttachments.command("open-cancelled", ""); }
     }
 }

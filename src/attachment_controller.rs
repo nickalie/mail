@@ -234,7 +234,7 @@ fn split_extension(name: &str) -> (&str, &str) {
 /// What a file is, by its type and otherwise its name: pdf, document,
 /// spreadsheet, presentation, image, video, audio, archive, code, calendar,
 /// message or file. It picks the file's icon.
-pub(crate) fn file_kind(name: &str, media: &str) -> &'static str {
+fn file_kind(name: &str, media: &str) -> &'static str {
     let extension = split_extension(name)
         .1
         .trim_start_matches('.')
@@ -407,16 +407,18 @@ fn show_opening(window: crate::reader_host::ReaderHost) -> impl FnOnce(Opening) 
             return;
         };
         let ui = reader.global::<MailAttachments>();
+        if let Opening::Confirm(program) = opening {
+            ui.set_open_type(program.label().into());
+            ui.set_open_confirmation(true);
+            return;
+        }
+        ui.set_opening("".into());
         match opening {
-            Opening::Opened => ui.set_opening("".into()),
-            Opening::Confirm(program) => {
-                ui.set_open_type(program.label().into());
-                ui.set_open_confirmation(true);
-            }
             Opening::Failed(error) if error.trim().is_empty() => {
                 ui.set_open_error("The file did not open.".into());
             }
             Opening::Failed(error) => ui.set_open_error(error.into()),
+            _ => {}
         }
     }
 }
@@ -652,27 +654,15 @@ pub(crate) fn register(
             let message = reader.global::<EmailReader>().get_message_id();
             // A profile switch may happen before the lifecycle timer's next
             // tick. Never use a retained attachment ID with a different Core.
-            if matches!(
-                action.as_str(),
-                "page" | "download-current" | "open-download"
-            ) && !context
-                .borrow()
-                .as_ref()
-                .is_some_and(|(owner, id)| Arc::ptr_eq(owner, &core) && *id == message)
+            if (action == "page" || action == "download-current")
+                && !context
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(owner, id)| Arc::ptr_eq(owner, &core) && *id == message)
             {
                 close(&ui, &generation, &session);
                 return;
             }
-            // A file that did not open can still be saved, also while a preview
-            // of another one loads.
-            let failed = action == "open-download";
-            let (action, value) = if failed {
-                let id = ui.get_opening();
-                end_opening(&ui, &opener);
-                ("download".into(), id)
-            } else {
-                (action, value)
-            };
             // A message-list chip offers the first file of a conversation
             // that may not be open, so its file comes from the list rows.
             let listed = matches!(action.as_str(), "preview-listed" | "download-listed");
@@ -764,7 +754,7 @@ pub(crate) fn register(
                 }
                 return;
             }
-            if ui.get_busy() && !failed {
+            if ui.get_busy() {
                 return;
             }
             let page = value.parse::<u32>().unwrap_or(0);

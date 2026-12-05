@@ -11,6 +11,7 @@ export component ConfirmationDialog inherits Rectangle {
     in property <string> subject;
     in property <string> description;
     in property <string> detail: @tr("This action cannot be undone.");
+    // "" for a dialog that only says something: it has one button, to close.
     in property <string> confirm-label: @tr("Confirm");
     in property <string> cancel-label: @tr("Cancel");
     in property <image> icon;
@@ -88,7 +89,7 @@ export component ConfirmationDialog inherits Rectangle {
                     return accept;
                 }
                 if event.text == Key.Tab {
-                    root.confirm-selected = !root.confirm-selected;
+                    root.confirm-selected = !root.confirm-selected && root.confirm-label != "";
                     return accept;
                 }
                 if event.text == Key.Return || event.text == Key.Space {
@@ -133,7 +134,7 @@ export component ConfirmationDialog inherits Rectangle {
                     height: panel.width < 360px ? 76px : 34px;
                     spacing: 8px;
                     Button { row: 0; col: 0; height: 34px; text: root.cancel-label; selected: !root.confirm-selected; clicked => { root.cancel(); } }
-                    Button { row: panel.width < 360px ? 1 : 0; col: panel.width < 360px ? 0 : 1; height: 34px; text: root.confirm-label; destructive: root.destructive; primary: !root.destructive; clicked => { root.confirm(); } }
+                    if root.confirm-label != "" : Button { row: panel.width < 360px ? 1 : 0; col: panel.width < 360px ? 0 : 1; height: 34px; text: root.confirm-label; destructive: root.destructive; primary: !root.destructive; clicked => { root.confirm(); } }
                 }
             }
         }

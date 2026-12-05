@@ -145,6 +145,8 @@ mod sync_controller;
 mod tabs;
 #[cfg(test)]
 mod tall_surface_tests;
+#[cfg(test)]
+mod test_loop;
 mod text_size;
 mod theme;
 mod translation;

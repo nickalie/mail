@@ -31,8 +31,9 @@ pub(crate) struct FileOpener {
 /// The file that opens now. Once it is dropped, the file no longer opens.
 struct Current {
     _wanted: Arc<()>,
-    /// Where the file is, while it waits for the user to confirm it opens.
-    asks: Option<PathBuf>,
+    /// The file's name and place, while it waits for the user to confirm it
+    /// opens.
+    asks: Option<(String, PathBuf)>,
 }
 
 impl FileOpener {
@@ -69,13 +70,13 @@ impl FileOpener {
         source: DocumentFuture<PathBuf>,
         show: impl FnOnce(Opening) + 'static,
     ) {
-        self.start(Some(name), source, show);
+        self.start(name, false, source, show);
     }
 
     /// Open the program that asked, now that the user confirmed it.
     pub(crate) fn open_confirmed(self: &Rc<Self>, show: impl FnOnce(Opening) + 'static) {
-        if let Some(path) = self.current.take().and_then(|current| current.asks) {
-            self.start(None, Box::pin(std::future::ready(Ok(path))), show);
+        if let Some((name, path)) = self.current.take().and_then(|current| current.asks) {
+            self.start(name, true, Box::pin(std::future::ready(Ok(path))), show);
         }
     }
 
@@ -84,10 +85,10 @@ impl FileOpener {
         self.current.take();
     }
 
-    /// `name` is what to check for a program, or `None` once confirmed.
     fn start(
         self: &Rc<Self>,
-        name: Option<String>,
+        name: String,
+        confirmed: bool,
         source: DocumentFuture<PathBuf>,
         show: impl FnOnce(Opening) + 'static,
     ) {
@@ -98,15 +99,16 @@ impl FileOpener {
             asks: None,
         }));
         let (system, temp_dir) = (self.system.clone(), self.temp_dir.clone());
-        let request: DocumentFuture<Option<(PathBuf, Program)>> = Box::pin({
+        let request: DocumentFuture<Option<(String, PathBuf, Program)>> = Box::pin({
             let still_wanted = still_wanted.clone();
             async move {
                 let path = source.await?;
                 let asks = tokio::task::spawn_blocking(move || {
-                    if let Some(program) = name.and_then(|name| program(&name, &path)) {
-                        return Ok(Some((path, program)));
+                    let name = copy_name(&name, &path);
+                    if !confirmed && let Some(program) = program(&name, &path) {
+                        return Ok(Some((name, path, program)));
                     }
-                    hand_over(&system, &temp_dir, &path, &still_wanted).map(|()| None)
+                    hand_over(&system, &temp_dir, &name, &path, &still_wanted).map(|()| None)
                 })
                 .await
                 .map_err(|error| error.to_string())??;
@@ -127,15 +129,15 @@ impl FileOpener {
             };
             let (asks, opening) = match result {
                 Ok(None) => (None, Opening::Opened),
-                Ok(Some((path, program))) => (Some(path), Opening::Confirm(program)),
+                Ok(Some((name, path, program))) => (Some((name, path)), Opening::Confirm(program)),
                 Err(error) => {
                     tracing::warn!(%error, "an attachment did not open");
                     (None, Opening::Failed(error))
                 }
             };
-            opener.current.replace(asks.map(|path| Current {
+            opener.current.replace(asks.map(|file| Current {
                 _wanted: wanted,
-                asks: Some(path),
+                asks: Some(file),
             }));
             show(opening);
         });
@@ -144,14 +146,27 @@ impl FileOpener {
 
 const COPY_PREFIX: &str = "opened-";
 
-/// Give the system a copy of `path`, unless the user moved on meanwhile.
+/// The name the other app gets a file under: the one the user sees. The system
+/// picks the app by the extension, so without one the stored name counts.
+fn copy_name(shown: &str, path: &Path) -> String {
+    let name = flectar_mail_core::safe_filename(shown);
+    match path.file_name() {
+        Some(stored) if Path::new(&name).extension().is_none() => {
+            stored.to_string_lossy().into_owned()
+        }
+        _ => name,
+    }
+}
+
+/// Give the system a copy of `path` named `name`, unless the user moved on meanwhile.
 fn hand_over(
     system: &ExternalUrlOpener,
     temp_dir: &Path,
+    name: &str,
     path: &Path,
     wanted: &Weak<()>,
 ) -> Result<(), String> {
-    let (directory, copy) = copy(path, temp_dir).map_err(|error| error.to_string())?;
+    let (directory, copy) = copy(name, path, temp_dir).map_err(|error| error.to_string())?;
     if wanted.strong_count() == 0 {
         return Ok(());
     }
@@ -161,13 +176,13 @@ fn hand_over(
     Ok(())
 }
 
-/// A read-only copy of `path`, under the same name, in a directory of its own.
-fn copy(path: &Path, temp_dir: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+/// A read-only copy of `path`, named `name`, in a directory of its own.
+fn copy(name: &str, path: &Path, temp_dir: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
     std::fs::create_dir_all(temp_dir)?;
     let directory = tempfile::Builder::new()
         .prefix(COPY_PREFIX)
         .tempdir_in(temp_dir)?;
-    let copy = directory.path().join(path.file_name().unwrap_or_default());
+    let copy = directory.path().join(name);
     // Only the bytes: `fs::copy` would also give the copy the execute bit.
     let mut file = std::fs::File::create_new(&copy)?;
     std::io::copy(&mut std::fs::File::open(path)?, &mut file)?;
@@ -180,30 +195,56 @@ fn copy(path: &Path, temp_dir: &Path) -> std::io::Result<(tempfile::TempDir, Pat
     Ok((directory, copy))
 }
 
-/// Remove the copies that other apps got before this start.
+/// Remove the copies that other apps got before this start. Apps offer to save
+/// beside the file they opened, so a directory that holds anything but the
+/// read-only copy is the user's, and stays.
 pub(crate) fn remove_copies(temp_dir: &Path) {
     for entry in std::fs::read_dir(temp_dir).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with(COPY_PREFIX) {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if !entry.file_name().to_string_lossy().starts_with(COPY_PREFIX) {
+            continue;
         }
+        let directory = entry.path();
+        let files: Vec<_> = std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .collect();
+        if let [Ok(copy)] = &files[..]
+            && copy
+                .metadata()
+                .is_ok_and(|file| file.is_file() && file.permissions().readonly())
+        {
+            let _ = std::fs::remove_file(copy.path());
+        }
+        // Only an empty directory goes.
+        let _ = std::fs::remove_dir(directory);
     }
 }
 
 /// Extensions of files that run code, or install or mount something that
-/// can, when the system opens them.
+/// can, when the system opens them. Checked against the types that Chromium
+/// and shared-mime-info treat as programs.
 const PROGRAM_EXTENSIONS: &[&str] = &[
     // Windows programs, installers, scripts and shortcuts.
     "exe com scr pif cpl msi msix msixbundle msp mst msu appx appxbundle appinstaller application",
-    "appref-ms bat cmd ps1 ps1xml ps2 ps2xml psc1 psc2 psd1 psm1 msh msh1 msh2 vb vbs vbe vbp js jse",
-    "ws wsf wsh wsc sct hta htc msc lnk url website scf shb shs reg inf ins isp chm hlp gadget xll",
-    "xbap diagcab settingcontent-ms library-ms search-ms theme themepack ppkg wsb ade adp mde accde",
+    "appref-ms bat cmd ps1 ps1xml ps2 ps2xml psc1 psc2 psd1 psm1 msh msh1 msh2 msh1xml msh2xml mshxml",
+    "vb vbs vbe vbp vbscript js jse ws wsf wsh wsc sct hta htc htt msc lnk url website scf shb shs reg",
+    "inf ins isp inx isu job mof rgs paf u3p chm hlp gadget xll xbap diagcab diagcfg diagpkg rdp iqy",
+    "settingcontent-ms appcontent-ms library-ms search-ms searchconnector-ms xrm-ms theme themepack",
+    "deskthemepack ppkg wsb vsto vsix vsmacros printerexport webpnp",
+    // Access databases and shortcuts to their macros.
+    "ade adp mda mdb mde mdt mdw mdz accda accdb accde accdr mad maf mag mam maq mar mas mau mav maw",
     // Disk images, which open as drives that can hold programs.
-    "iso img vhd vhdx dmg",
-    // Programs, installers and shortcuts elsewhere.
-    "app pkg mpkg command tool terminal workflow action scpt scptd applescript prefpane saver",
-    "inetloc fileloc webloc desktop appimage flatpak flatpakref flatpakrepo snap deb rpm run jar jnlp",
+    "iso img vhd vhdx dmg dmgpart imgpart sparseimage sparsebundle toast dc42 diskcopy42",
+    "dvdr ndif udif",
+    // Programs, installers, settings and shortcuts elsewhere.
+    "app pkg mpkg xip command tool terminal workflow wflow action caction definition service scpt scptd",
+    "applescript osas osax prefpane saver seplugin mobileconfig configprofile internetconnect",
+    "networkconnect inetloc fileloc webloc atloc ftploc desktop kdelnk appimage flatpak flatpakref",
+    "flatpakrepo xdgapp snap deb udeb rpm pet pup slp apk run jar jnlp class swf spl",
+    // Add-ons for browsers and LibreOffice.
+    "crx xpi oxt",
     // Scripts.
-    "sh bash zsh ksh csh tcsh fish py pyc pyo pyw pyz pyzw pl rb php lua",
+    "sh bash zsh ksh csh tcsh fish nu shar py pyc pyd pyo pyw pyz pyzw pl rb php lua",
 ];
 
 /// Why a file asks before it opens.
@@ -225,49 +266,61 @@ impl Program {
     }
 }
 
-/// Whether `path` can run code when it opens. `name` is the name the user
-/// sees, which can differ from the stored file's name: both count.
+/// Whether `path` can run code when it opens under `name`.
 fn program(name: &str, path: &Path) -> Option<Program> {
-    let names = [Some(name), path.file_name().and_then(|name| name.to_str())];
-    for name in names.into_iter().flatten() {
-        if let Some(extension) = program_extension(name) {
-            return Some(Program::Type(extension));
-        }
-    }
-    // Drives without permissions, such as most USB sticks, mark every file as
-    // a program, so the mark says nothing about a photo or a document.
-    let marked = || crate::attachment_controller::file_kind(name, "") == "file" && executable(path);
-    (program_content(path) || marked()).then_some(Program::Untyped)
-}
-
-fn program_extension(name: &str) -> Option<String> {
-    // Windows drops trailing dots and spaces, so "setup.exe ." runs too.
-    let name = name.trim_end_matches(['.', ' ']);
-    let (_, extension) = name.rsplit_once('.')?;
-    let extension = extension.to_ascii_lowercase();
-    PROGRAM_EXTENSIONS
+    let Some(extension) = Path::new(name).extension() else {
+        return (program_content(path) || executable(path)).then_some(Program::Untyped);
+    };
+    let extension = extension.to_string_lossy().to_ascii_lowercase();
+    if PROGRAM_EXTENSIONS
         .iter()
         .flat_map(|extensions| extensions.split(' '))
         .any(|program| program == extension)
-        .then(|| format!(".{extension}"))
+    {
+        return Some(Program::Type(format!(".{extension}")));
+    }
+    // The execute permission says nothing here: drives without permissions,
+    // such as most USB sticks, give it to every photo and document.
+    program_content(path).then_some(Program::Untyped)
 }
 
-/// Whether a file starts as programs do. Linux desktops pick the app by the
-/// content where the name doesn't tell.
+/// Whether a file starts as programs, their packages and shortcuts do. Linux
+/// desktops pick the app by the content where the name doesn't tell, by the
+/// rules of shared-mime-info.
 fn program_content(path: &Path) -> bool {
+    const STARTS: &[&[u8]] = &[
+        b"MZ",
+        b"\x7fELF",
+        // Programs for macOS, and Java classes.
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"#!",
+        b"[Desktop Action",
+        b"# Config File",
+        b"# KDE Config File",
+        b"!<arch>",
+        b"\xed\xab\xee\xdb",
+        b"flatpak\0",
+        b"xdg-app\0",
+    ];
+    // Anywhere in the first 256 bytes.
+    const EARLY: &[&[u8]] = &[b"Desktop Entry]", b"[Flatpak Re", b"<jnlp"];
+    // The class of an installer or its patch, in an OLE file.
+    const INSTALLERS: &[&[u8]] = &[
+        b"\x84\x10\x0c\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
+        b"\x86\x10\x0c\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
+    ];
     let mut start = Vec::new();
     // Where shared-mime-info looks for the class of an installer.
     let read = std::fs::File::open(path).and_then(|file| file.take(8208).read_to_end(&mut start));
-    let installer = |class: u8| {
-        let class = [
-            class, 0x10, 0x0c, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46,
-        ];
-        start.windows(class.len()).any(|bytes| bytes == class)
+    let holds = |bytes: &[u8], any: &[&[u8]]| {
+        any.iter()
+            .any(|part| bytes.windows(part.len()).any(|window| window == *part))
     };
-    let programs: [&[u8]; 4] = [b"MZ", b"\x7fELF", b"#!", b"[Desktop Entry]"];
     read.is_ok()
-        && (programs.iter().any(|program| start.starts_with(program))
-            || start.starts_with(b"\xd0\xcf\x11\xe0") && (installer(0x84) || installer(0x86)))
+        && (STARTS.iter().any(|program| start.starts_with(program))
+            || holds(&start[..start.len().min(256)], EARLY)
+            || start.starts_with(b"\xd0\xcf\x11\xe0") && holds(&start, INSTALLERS))
 }
 
 #[cfg(unix)]
@@ -280,66 +333,6 @@ fn executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn executable(_path: &Path) -> bool {
     false
-}
-
-/// An event loop that a test turns, with a window for every component.
-#[cfg(test)]
-pub(crate) mod test_loop {
-    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-    use slint::platform::{EventLoopProxy, Platform, WindowAdapter};
-    use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
-
-    type Event = Box<dyn FnOnce() + Send>;
-    struct Proxy(mpsc::Sender<Event>);
-    impl EventLoopProxy for Proxy {
-        fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
-            Ok(())
-        }
-        fn invoke_from_event_loop(&self, event: Event) -> Result<(), slint::EventLoopError> {
-            self.0
-                .send(event)
-                .map_err(|_| slint::EventLoopError::EventLoopTerminated)
-        }
-    }
-    /// Slint first asks for a proxy for the whole process, which only one test
-    /// could give. The ones after that are this thread's own.
-    struct Looping(mpsc::Sender<Event>, Cell<bool>);
-    impl Platform for Looping {
-        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
-        }
-        fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
-            self.1
-                .replace(true)
-                .then(|| Box::new(Proxy(self.0.clone())) as _)
-        }
-    }
-
-    pub(crate) struct TestLoop(mpsc::Receiver<Event>);
-    impl TestLoop {
-        pub(crate) fn install() -> Self {
-            let (events, receiver) = mpsc::channel();
-            slint::platform::set_platform(Box::new(Looping(events, Cell::default()))).unwrap();
-            Self(receiver)
-        }
-
-        /// Turns the event loop and `runtime` until `done`.
-        pub(crate) fn turn_until(
-            &self,
-            runtime: &tokio::runtime::Runtime,
-            done: impl Fn() -> bool,
-        ) {
-            for _ in 0..1000 {
-                if done() {
-                    return;
-                }
-                runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
-                slint::platform::update_timers_and_animations();
-                self.0.try_iter().for_each(|event| event());
-            }
-            panic!("it never happened");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -368,23 +361,34 @@ mod tests {
             ("game.flatpak", Some(".flatpak")),
             ("invoice.pdf.exe", Some(".exe")),
             ("setup.exe. ", Some(".exe")),
+            ("Invoice.vsto", Some(".vsto")),
+            ("Photos.sparseimage", Some(".sparseimage")),
+            ("Invoice.kdelnk", Some(".kdelnk")),
             ("report.pdf", None),
             ("photo.jpeg", None),
             ("README", None),
             ("exe", None),
         ] {
             assert_eq!(
-                program(name, &cached).as_ref().map(Program::label),
+                program(&copy_name(name, &cached), &cached)
+                    .as_ref()
+                    .map(Program::label),
                 expected,
                 "{name}"
             );
         }
-        // The stored file's own name counts as well as the shown one.
-        let stored = file(&directory, "setup.exe", b"data");
-        assert_eq!(
-            program("setup", &stored),
-            Some(Program::Type(".exe".into()))
-        );
+    }
+
+    #[test]
+    fn other_apps_see_the_shown_name_and_a_name_without_a_type_gets_the_stored_one() {
+        for (shown, stored, expected) in [
+            ("Beach.jpg", "shrunk-photo-x1.jpg", "Beach.jpg"),
+            ("report.pdf", "target", "report.pdf"),
+            ("attachment", "attachment-5.ics", "attachment-5.ics"),
+            ("../C:report.pdf", "report.pdf", "_C_report.pdf"),
+        ] {
+            assert_eq!(copy_name(shown, Path::new(stored)), expected);
+        }
     }
 
     #[test]
@@ -399,6 +403,9 @@ mod tests {
             (&b"MZ\x90\0"[..], Some(Program::Untyped)),
             (b"\x7fELF\x02", Some(Program::Untyped)),
             (b"#!/bin/sh\n", Some(Program::Untyped)),
+            (b"\n[Desktop Entry]\n", Some(Program::Untyped)),
+            (b"[KDE Desktop Entry]\n", Some(Program::Untyped)),
+            (b"# Config File\n", Some(Program::Untyped)),
             (&installer, Some(Program::Untyped)),
             (&document, None),
             (b"Dear Ada", None),
@@ -414,7 +421,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         // Some drives give every file the permission.
-        for (name, expected) in [("tool", Some(Program::Untyped)), ("photo.jpg", None)] {
+        for (name, expected) in [("tool", Some(Program::Untyped)), ("plan.dwg", None)] {
             let path = file(&directory, name, b"data");
             assert_eq!(program(name, &path), None);
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -441,20 +448,35 @@ mod tests {
         let temp_dir = directory.path().join("tmp");
         let wanted = Arc::new(());
         let still_wanted = Arc::downgrade(&wanted);
-        hand_over(&system, &temp_dir, &original, &still_wanted).unwrap();
+        hand_over(&system, &temp_dir, "Plan.pdf", &original, &still_wanted).unwrap();
         let copy = opened.lock().unwrap()[0].clone();
         assert_ne!(copy, original);
-        assert_eq!(copy.file_name(), original.file_name());
+        assert!(copy.ends_with("Plan.pdf"));
         assert_eq!(std::fs::read(&copy).unwrap(), b"data");
         assert!(std::fs::metadata(&copy).unwrap().permissions().readonly());
         assert!(!executable(&copy));
 
+        hand_over(&system, &temp_dir, "Plan.pdf", &original, &still_wanted).unwrap();
+
         // A file that is no longer wanted does not open.
         drop(wanted);
-        hand_over(&system, &temp_dir, &original, &still_wanted).unwrap();
-        assert_eq!(opened.lock().unwrap().len(), 1);
+        hand_over(&system, &temp_dir, "Plan.pdf", &original, &still_wanted).unwrap();
+        assert_eq!(opened.lock().unwrap().len(), 2);
 
+        // The next start removes the copy, but not what the user saved beside
+        // another one, nor the app's other files.
+        let signed = opened.lock().unwrap()[1].with_file_name("Plan signed.pdf");
+        let transfer = temp_dir.join("transfer");
+        std::fs::create_dir(&transfer).unwrap();
+        let export = file(&directory, "tmp/export.pdf", b"data");
+        std::fs::write(&signed, b"data").unwrap();
         remove_copies(&temp_dir);
-        assert_eq!(std::fs::read_dir(&temp_dir).unwrap().count(), 0);
+        assert!(!copy.parent().unwrap().exists());
+        assert!(signed.exists() && transfer.exists() && export.exists());
+
+        // A writable file alone is the user's as well.
+        std::fs::remove_file(signed.with_file_name("Plan.pdf")).unwrap();
+        remove_copies(&temp_dir);
+        assert!(signed.exists());
     }
 }

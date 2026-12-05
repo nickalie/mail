@@ -410,9 +410,10 @@ fn a_message_program_asks_first_and_a_file_that_did_not_open_says_why() {
     assert!(find(ui.window(), "Could not open the file").is_some());
     assert!(shows(ui.window(), "Site plans.zip"));
     assert!(shows(ui.window(), "No app opened it"));
-    screen.click(ui.window(), &find_last(ui.window(), "Download").unwrap());
-    assert_eq!(said(&commands), [command("open-download", "")]);
-    // The app clears the error as it downloads. Close answers the next one.
+    // Close is its only button, so Tab and Enter close it too.
+    screen.press(ui.window(), Key::Tab);
+    screen.press(ui.window(), Key::Return);
+    assert_eq!(said(&commands), [command("open-cancelled", "")]);
     files.set_open_error("".into());
     screen.settle(ui.window());
     files.set_open_error("No app opened it".into());
