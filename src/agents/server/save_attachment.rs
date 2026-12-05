@@ -170,6 +170,23 @@ async fn new_file(core: &Core, path: &str) -> Result<PathBuf, Failure> {
 /// Tells if `file`, in a resolved folder, is hidden or in a folder where apps
 /// keep their settings.
 fn holds_settings(file: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        // Windows also marks the root of a drive as hidden.
+        let mut folders = file
+            .ancestors()
+            .skip(1)
+            .filter(|folder| folder.file_name().is_some());
+        if folders.any(|folder| {
+            folder.metadata().map_or(true, |folder| {
+                folder.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+            })
+        }) {
+            return true;
+        }
+    }
     let mut names = file
         .components()
         .filter_map(|component| match component {
@@ -178,7 +195,12 @@ fn holds_settings(file: &Path) -> bool {
         })
         .peekable();
     while let Some(name) = names.next() {
-        if name.starts_with('.') || (cfg!(windows) && name.eq_ignore_ascii_case("AppData")) {
+        // The user can make these folders of Windows visible.
+        if name.starts_with('.')
+            || (cfg!(windows)
+                && (name.eq_ignore_ascii_case("AppData")
+                    || name.eq_ignore_ascii_case("ProgramData")))
+        {
             return true;
         }
         // The folders of OneDrive, iCloud Drive and other file services are

@@ -1831,6 +1831,20 @@ mod tests {
             cases.push((at("link.pdf"), "already a file"));
             cases
         };
+        #[cfg(windows)]
+        let cases = {
+            let hidden = at("hidden");
+            std::fs::create_dir_all(hidden.join("app")).unwrap();
+            let marked = std::process::Command::new("attrib")
+                .arg("+h")
+                .arg(&hidden)
+                .status();
+            assert!(marked.unwrap().success());
+            let mut cases = cases;
+            cases.push((hidden.join("app").join("invoice.pdf"), "Hidden files"));
+            cases.push((r"C:\ProgramData\invoice.pdf".into(), "Hidden files"));
+            cases
+        };
         let before = names_in(archive.path());
         for (path, reason) in cases {
             let error = host
