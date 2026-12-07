@@ -3869,6 +3869,9 @@ pub struct AgentAccess {
     pub shown_folders: Vec<i64>,
     /// Write drafts for the user to review and send. Agents never send them.
     pub can_write_drafts: bool,
+    /// Attach files from the user's computer to the drafts that agents
+    /// write. Settings saved before this switch existed read it as off.
+    pub can_attach_files: bool,
     /// Mark messages read or unread, flagged or not.
     pub can_mark: bool,
     /// Move messages between folders, to the archive or to the trash.

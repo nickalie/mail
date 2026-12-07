@@ -1186,15 +1186,23 @@ replies, in Drafts for you to check and send yourself. An agent can change its
 own draft until you edit it or move it to Trash or Spam, and never anyone
 else's.
 
-An agent can attach files from your computer to its own draft, and remove them.
-A draft can hold 32 files, and 25 MB in all. The agent gives the path of a file,
-and Flectar Mail copies the file into the draft. When you open the draft, you see
-its attachments. Examine them before you send the draft. Gmail and JMAP
-accounts keep drafts on the mail server too. Thus an agent's draft goes to the
-server with its attachments when the agent saves it, unless the account signs
-or encrypts its mail with OpenPGP. Agents cannot attach files from the folders where Flectar
-Mail keeps its own data. The Flatpak can attach only files in folders that you
-share with it.
+With Attach files on too, an agent can attach files from your computer to its
+own draft. It's off until you turn it on, and an agent can remove its files
+from its draft without it. A draft can hold 32 files, and 25 MB in all. The
+agent gives the absolute path of a file, on Windows a path on a drive such as
+C:\, and Flectar Mail copies the file into the draft at once. Later changes
+to the file don't change the draft. When you open the draft, you see its
+attachments. Examine them before you send the draft. Gmail and JMAP accounts
+keep drafts on the mail server too. Thus an agent's draft goes to the server
+with its attachments when the agent saves it, unless the account signs or
+encrypts its mail with OpenPGP.
+
+Agents can't attach a link, a folder or a device, hidden files and the files
+in hidden folders, files in the folders where apps keep their settings, the
+files of /proc, /sys and /dev, or the files of Flectar Mail itself. A link to a
+folder doesn't open these places to them. The Flatpak sees only the folders
+that you share with it, and when an agent names a file it can't see, the error
+tells how to share the folder.
 
 Three more switches let agents mark messages read or flagged, move them to the
 archive, to Trash or to another folder, and add or take off your labels. They

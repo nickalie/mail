@@ -2,15 +2,17 @@
 //! names a file, and the app reads it. Thus each file must pass all the checks
 //! here before the draft changes.
 
-use super::Failure;
+use super::{Failure, save_attachment::holds_settings};
 use flectar_mail_core::{
-    Core, MAX_DRAFT_ATTACHMENT_BYTES, MAX_DRAFT_ATTACHMENTS, mime::shown_attachment_name,
-    models::DraftAttachmentIn,
+    Core, MAX_DRAFT_ATTACHMENT_BYTES, MAX_DRAFT_ATTACHMENTS,
+    mime::shown_attachment_name,
+    models::{AgentAccess, DraftAttachmentIn},
 };
 use std::{
     io::ErrorKind,
-    path::{Component, Path, Prefix},
+    path::{Component, Path, PathBuf, Prefix},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The text that the Flatpak adds when it does not find a file.
 pub(super) const SANDBOXED: &str = if cfg!(feature = "flatpak") {
@@ -19,63 +21,123 @@ pub(super) const SANDBOXED: &str = if cfg!(feature = "flatpak") {
     ""
 };
 
-/// Adds the files at `paths` to the `attachments` of a draft and returns their
-/// names. A file replaces an attachment of the same name. Thus an agent can
-/// repeat its call, and a name always identifies one attachment. All names
-/// here are names as agents read them in the message: see `shown`.
+const ATTACHING_OFF: &str = "Attaching files is off. The user can turn on Attach files in \
+Flectar Mail, in Settings, AI agents.";
+const APP_DATA: &str = "Agents can't attach the files Flectar Mail keeps its own data in.";
+
+/// The files that one call attaches.
+pub(super) struct Attached {
+    /// Their names, as agents read them.
+    pub(super) names: Vec<String>,
+    /// The copies of the files, read at the call. The draft keeps copies of
+    /// its own when it saves, and the folder goes with this value.
+    _copies: Option<tempfile::TempDir>,
+}
+
+/// Adds the files at `paths` to the `attachments` of a draft. A file replaces
+/// an attachment of the same name. Thus an agent can repeat its call, and a
+/// name always identifies one attachment. All names here are names as agents
+/// read them in the message: see `shown`. Keep the result until the draft is
+/// saved: the new attachments are copies that go with it.
 pub(super) async fn attach(
     core: &Core,
+    access: &AgentAccess,
     attachments: &mut Vec<DraftAttachmentIn>,
     paths: &[&str],
-) -> Result<Vec<String>, Failure> {
-    let mut attached = Vec::with_capacity(paths.len());
-    let mut files = Vec::with_capacity(paths.len());
+) -> Result<Attached, Failure> {
+    let mut attached = Attached {
+        names: Vec::with_capacity(paths.len()),
+        _copies: None,
+    };
+    if paths.is_empty() {
+        return Ok(attached);
+    }
+    if !access.can_attach_files {
+        return Err(Failure::Refused(ATTACHING_OFF.to_owned()));
+    }
+    let mut files: Vec<File> = Vec::with_capacity(paths.len());
     for path in paths {
-        let file = local_file(core, path).await?;
+        let file = open(core, path).await?;
         // The same file, with another spelling of its path.
-        if files.contains(&file.file_path) {
+        if files.iter().any(|other| other.resolved == file.resolved) {
             continue;
         }
-        files.push(file.file_path.clone());
-        let name = shown(&file.filename);
-        if attached.contains(&name) {
+        let name = shown(&file.name);
+        if attached.names.contains(&name) {
             return Err(Failure::Failed(format!(
                 "Two of the files are named {name}. Give one of them another name."
             )));
         }
         attachments.retain(|attachment| !is_named(attachment, &name));
-        attached.push(name);
-        attachments.push(file);
+        attached.names.push(name);
+        files.push(file);
     }
-    if attached.is_empty() {
-        return Ok(attached);
-    }
-    if attachments.len() > MAX_DRAFT_ATTACHMENTS {
+    if attachments.len() + files.len() > MAX_DRAFT_ATTACHMENTS {
         return Err(Failure::Failed(format!(
             "A draft can hold {MAX_DRAFT_ATTACHMENTS} attachments at most."
         )));
     }
     let mut total = 0_u64;
     for attachment in attachments.iter() {
+        let name = shown(&attachment.filename);
         let size = tokio::fs::metadata(&attachment.file_path)
             .await
             .map_err(|error| {
                 Failure::Failed(format!(
-                    "Flectar Mail can't read the attachment {}: {error}",
-                    shown(&attachment.filename)
+                    "Flectar Mail can't read the attachment {name}: {error}"
                 ))
             })?
             .len();
-        total = total.saturating_add(size);
-        if total > MAX_DRAFT_ATTACHMENT_BYTES as u64 {
-            return Err(Failure::Failed(format!(
-                "{} doesn't fit. A draft's attachments can take {} MB in all.",
-                shown(&attachment.filename),
-                MAX_DRAFT_ATTACHMENT_BYTES / (1024 * 1024)
-            )));
-        }
+        total = add_size(total, size, &name)?;
     }
+    let mut free = MAX_DRAFT_ATTACHMENT_BYTES as u64 - total;
+    for file in &files {
+        total = add_size(total, file.size, &shown(&file.name))?;
+    }
+    let copies = copies_folder(core).await?;
+    for (index, mut file) in files.into_iter().enumerate() {
+        let copy = copies.path().join(index.to_string());
+        free -= file.copy_to(&copy, free).await?;
+        attachments.push(DraftAttachmentIn {
+            file_path: copy.to_string_lossy().into_owned(),
+            filename: file.name,
+            // The core finds the type from the name, as for the files of the user.
+            mime_type: None,
+        });
+    }
+    attached._copies = Some(copies);
     Ok(attached)
+}
+
+/// `total` with `size` added, while it fits in a draft.
+fn add_size(total: u64, size: u64, name: &str) -> Result<u64, Failure> {
+    let total = total.saturating_add(size);
+    if total > MAX_DRAFT_ATTACHMENT_BYTES as u64 {
+        return Err(too_large(name));
+    }
+    Ok(total)
+}
+
+fn too_large(name: &str) -> Failure {
+    Failure::Failed(format!(
+        "{name} doesn't fit. A draft's attachments can take {} MB in all.",
+        MAX_DRAFT_ATTACHMENT_BYTES / (1024 * 1024)
+    ))
+}
+
+/// A new folder of the app for the copies of the files of one call.
+async fn copies_folder(core: &Core) -> Result<tempfile::TempDir, Failure> {
+    let cant_copy = |error: std::io::Error| {
+        Failure::Failed(format!("Flectar Mail can't copy the files: {error}"))
+    };
+    let folder = core.agent_file_copies_dir();
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(cant_copy)?;
+    tempfile::Builder::new()
+        .prefix("agent-files-")
+        .tempdir_in(&folder)
+        .map_err(cant_copy)
 }
 
 /// Removes the attachments with these `names` from a draft. The names are
@@ -142,50 +204,384 @@ pub(super) fn path_on_this_computer(path: &str) -> Result<&Path, Failure> {
     Ok(given)
 }
 
-/// The file at `path`, checked.
-async fn local_file(core: &Core, path: &str) -> Result<DraftAttachmentIn, Failure> {
-    let given = path_on_this_computer(path)?;
+/// A file that an agent attaches, open and checked.
+struct File {
+    /// The file, opened after the checks.
+    handle: tokio::fs::File,
+    /// The path that the agent gave.
+    path: String,
+    /// The path with its links resolved.
+    resolved: PathBuf,
+    /// The name of the file, as the draft keeps it.
+    name: String,
+    size: u64,
+}
+
+impl File {
+    /// Copies the file to `copy`, which must not exist, while it has `free`
+    /// bytes at most. Returns its size.
+    async fn copy_to(&mut self, copy: &Path, free: u64) -> Result<u64, Failure> {
+        let path = &self.path;
+        let cant_copy = |error: std::io::Error| {
+            Failure::Failed(format!("Flectar Mail can't copy {path}: {error}"))
+        };
+        let mut to = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(copy)
+            .await
+            .map_err(cant_copy)?;
+        // The file can grow after the size check.
+        let mut from = (&mut self.handle).take(free.saturating_add(1));
+        let size = tokio::io::copy(&mut from, &mut to)
+            .await
+            .map_err(cant_copy)?;
+        to.flush().await.map_err(cant_copy)?;
+        if size > free {
+            return Err(too_large(&shown(&self.name)));
+        }
+        Ok(size)
+    }
+}
+
+/// Opens the file at `path` after the checks of the place, of the path as
+/// the agent gave it and again with its links resolved. A link at the end of
+/// the path is refused: the draft shows the name of the file that it sends.
+async fn open(core: &Core, path: &str) -> Result<File, Failure> {
+    let given = absolute_path(path)?;
+    closed_place(core, path, given).await?;
     let unreadable =
         |error: std::io::Error| Failure::Failed(format!("Flectar Mail can't read {path}: {error}"));
-    // The draft shows the name of the file itself, not the name of a link to it.
-    let file = match tokio::fs::canonicalize(given).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(Failure::Failed(format!(
-                "There's no file at {path}.{SANDBOXED}"
-            )));
-        }
+    let missing = || Failure::Failed(no_file(path, flatpak_id().as_deref()));
+    let not_regular = || Failure::Failed(format!("{path} isn't a regular file."));
+    let link = || {
+        Failure::Failed(format!(
+            "{path} is a link. Give the path of the file that it links to."
+        ))
+    };
+    match tokio::fs::symlink_metadata(given).await {
+        Ok(found) if found.file_type().is_symlink() => return Err(link()),
+        // Do this check before the app opens the file. A pipe blocks until a
+        // process writes to it.
+        Ok(found) if !found.is_file() => return Err(not_regular()),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(missing()),
+        Err(error) => return Err(unreadable(error)),
+    }
+    let resolved = match tokio::fs::canonicalize(given).await {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(missing()),
         Err(error) => return Err(unreadable(error)),
     };
-    if core.keeps_file(&file).await {
-        return Err(Failure::Refused(
-            "Agents can't attach the files Flectar Mail keeps its own data in.".to_owned(),
-        ));
+    closed_place(core, path, &resolved).await?;
+    if holds_settings(&resolved) {
+        return Err(hidden(path));
     }
-    // Do this check before the app opens the file. A pipe blocks until a
-    // process writes to it.
-    if !tokio::fs::metadata(&file)
-        .await
-        .map_err(unreadable)?
-        .is_file()
+    // The file can change after the checks. Thus the checks of the kind of
+    // the file are done again on the open file.
+    let handle = open_no_follow(given).await.map_err(|error| {
+        if is_link_error(&error) {
+            link()
+        } else if error.kind() == ErrorKind::NotFound {
+            missing()
+        } else {
+            unreadable(error)
+        }
+    })?;
+    let found = handle.metadata().await.map_err(unreadable)?;
+    if found.file_type().is_symlink() {
+        return Err(link());
+    }
+    if !found.is_file() {
+        return Err(not_regular());
+    }
+    #[cfg(windows)]
     {
-        return Err(Failure::Failed(format!("{path} isn't a regular file.")));
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        if found.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
+            return Err(hidden(path));
+        }
     }
-    tokio::fs::File::open(&file).await.map_err(unreadable)?;
-    let (Some(file_path), Some(filename)) = (
-        file.to_str(),
-        file.file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.chars().any(char::is_control)),
-    ) else {
+    // The open file is the file at the resolved path, which passed the
+    // checks.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let checked = tokio::fs::metadata(&resolved).await.map_err(unreadable)?;
+        if (checked.dev(), checked.ino()) != (found.dev(), found.ino()) {
+            return Err(Failure::Failed(format!(
+                "{path} changed while Flectar Mail opened it. Try again."
+            )));
+        }
+    }
+    let Some(name) = resolved
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.chars().any(char::is_control))
+    else {
         return Err(Failure::Failed(format!(
             "{path} has characters in its name that an attachment can't have."
         )));
     };
-    Ok(DraftAttachmentIn {
-        file_path: file_path.to_owned(),
-        filename: filename.to_owned(),
-        // The core finds the type from the name, as for the files of the user.
-        mime_type: None,
+    Ok(File {
+        name: name.to_owned(),
+        size: found.len(),
+        handle,
+        path: path.to_owned(),
+        resolved,
     })
+}
+
+/// Opens `path` to read it. A link at the end of the path is not followed,
+/// and a pipe or a device does not make the app wait.
+async fn open_no_follow(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    // Windows then opens a link itself, which is not a regular file.
+    #[cfg(windows)]
+    options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    options.open(path).await
+}
+
+/// Tells if the open failed because the path ends in a link.
+fn is_link_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// `path`, when it is the absolute path of a file on this computer. On
+/// Windows, only a drive path: see `is_drive_path`.
+fn absolute_path(path: &str) -> Result<&Path, Failure> {
+    let given = Path::new(path);
+    if !given.is_absolute() || (cfg!(windows) && !is_drive_path(path)) {
+        let example = if cfg!(windows) {
+            " Give a path that starts with a drive, such as C:\\."
+        } else {
+            ""
+        };
+        return Err(Failure::Failed(format!(
+            "{path} isn't the absolute path of a file on this computer.{example}"
+        )));
+    }
+    Ok(given)
+}
+
+/// Tells if `path` is a drive path of Windows, such as C:\Users\alex\plan.pdf.
+/// The check reads only the text, thus nothing touches the disk before it.
+/// Windows opens a path that starts with two slashes on a server, where it
+/// can sign in as the user, or opens a device. C:plan.pdf is in the current
+/// folder of drive C, a colon after the drive names a stream of a file, and
+/// names such as NUL or COM1 are devices in each folder.
+fn is_drive_path(path: &str) -> bool {
+    let [letter, b':', separator, rest @ ..] = path.as_bytes() else {
+        return false;
+    };
+    letter.is_ascii_alphabetic()
+        && matches!(separator, b'\\' | b'/')
+        && !rest.contains(&b':')
+        && !path[3..].split(['\\', '/']).any(is_device_name)
+}
+
+/// Tells if Windows opens a device for a file or folder named `name`, in any
+/// folder and with any extension.
+fn is_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port).is_some_and(|number| {
+            matches!(number, "¹" | "²" | "³")
+                || (number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
+        })
+    })
+}
+
+/// Refuses the places that are closed to agents: the folders of Flectar
+/// Mail, the folders of the system for processes and devices, and hidden
+/// files and folders.
+async fn closed_place(core: &Core, path: &str, place: &Path) -> Result<(), Failure> {
+    if core.keeps_file(place).await {
+        return Err(Failure::Refused(APP_DATA.to_owned()));
+    }
+    if ["/proc", "/sys", "/dev"]
+        .iter()
+        .any(|folder| place.starts_with(folder))
+    {
+        return Err(Failure::Refused(format!(
+            "Agents can't attach {path}. The files in /proc, /sys and /dev are closed to them."
+        )));
+    }
+    let is_hidden = place.components().any(|component| {
+        matches!(component, Component::Normal(name) if name.to_string_lossy().starts_with('.'))
+    });
+    if is_hidden {
+        return Err(hidden(path));
+    }
+    Ok(())
+}
+
+fn hidden(path: &str) -> Failure {
+    Failure::Refused(format!(
+        "Agents can't attach {path}. Hidden files and folders, and folders where apps keep their \
+         settings, are closed to them."
+    ))
+}
+
+/// The error for a path where the app finds no file. The Flatpak, with the
+/// app id `flatpak_id`, sees only the folders that the user shares with it.
+fn no_file(path: &str, flatpak_id: Option<&str>) -> String {
+    let Some(app_id) = flatpak_id else {
+        return format!("There's no file at {path}.");
+    };
+    let folder = Path::new(path).parent().unwrap_or(Path::new(path));
+    format!(
+        "There's no file at {path} that Flectar Mail can see. It runs in a Flatpak, and sees \
+         only the folders that the user shares with it. If the file is there, the user can \
+         share its folder in Flatseal, or with the command flatpak override --user \
+         --filesystem={} {app_id}, and then restart Flectar Mail.",
+        shell_word(&folder.to_string_lossy())
+    )
+}
+
+/// `text` as one word of a shell command.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-+,:@%=".contains(c));
+    if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// The id of the app in the Flatpak, or `None` outside it.
+fn flatpak_id() -> Option<String> {
+    #[cfg(linux_desktop)]
+    {
+        if let Some(id) = std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty()) {
+            return Some(id);
+        }
+        if cfg!(feature = "flatpak") || Path::new("/.flatpak-info").exists() {
+            return Some("com.flectar.mail".to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The rules of Windows read only the text, thus they work on each
+    /// system.
+    #[test]
+    fn windows_takes_only_drive_paths() {
+        for path in [
+            r"C:\Users\alex\plan.pdf",
+            r"d:\Reports\Q3 plan.pdf",
+            "C:/Users/alex/plan.pdf",
+            r"C:\Users\alex\..\sam\notes.txt",
+            r"C:\Users\alex\console.txt",
+            r"C:\Users\alex\COM10.txt",
+            r"C:\Users\alex\nul-report.txt",
+        ] {
+            assert!(is_drive_path(path), "{path}");
+        }
+        for path in [
+            // Servers and devices.
+            r"\\server.example\share\plan.pdf",
+            "//server.example/share/plan.pdf",
+            r"\/server.example\share\plan.pdf",
+            r"\\?\C:\Users\alex\plan.pdf",
+            r"\\?\UNC\server.example\share\plan.pdf",
+            r"\\.\C:\Users\alex\plan.pdf",
+            r"\\.\pipe\agent",
+            r"\??\C:\Users\alex\plan.pdf",
+            // Relative to the current folder of a drive, or of the app.
+            "C:plan.pdf",
+            r"C:..\plan.pdf",
+            r"\Users\alex\plan.pdf",
+            "plan.pdf",
+            "",
+            "C:",
+            r"1:\plan.pdf",
+            // A stream of a file.
+            r"C:\Users\alex\plan.pdf:hidden",
+            r"C:\Users\alex\plan.pdf::$DATA",
+            // Devices in each folder.
+            r"C:\Users\alex\NUL",
+            r"C:\Users\alex\nul.txt",
+            r"C:\Users\alex\CON .txt",
+            r"C:\Users\alex\com1",
+            r"C:\Users\alex\LPT9.pdf",
+            r"C:\Users\alex\COM¹.txt",
+            r"C:\Users\alex\CONIN$",
+            r"C:\AUX\plan.pdf",
+        ] {
+            assert!(!is_drive_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_flatpak_says_how_to_share_a_folder() {
+        assert_eq!(
+            no_file("/home/alex/Reports/plan.pdf", None),
+            "There's no file at /home/alex/Reports/plan.pdf."
+        );
+        let error = no_file("/home/alex/Reports/plan.pdf", Some("com.flectar.mail"));
+        assert!(error.contains("Flatpak"), "{error}");
+        assert!(error.contains("Flatseal"), "{error}");
+        assert!(
+            error.contains(
+                "flatpak override --user --filesystem=/home/alex/Reports com.flectar.mail"
+            ),
+            "{error}"
+        );
+        // The folder is one word of the command.
+        let error = no_file("/home/alex/Q3 report's/plan.pdf", Some("com.flectar.mail"));
+        assert!(
+            error.contains(r"--filesystem='/home/alex/Q3 report'\''s' com.flectar.mail"),
+            "{error}"
+        );
+    }
+
+    /// Settings saved before the switch existed do not let agents attach
+    /// files.
+    #[test]
+    fn saved_settings_without_the_switch_keep_it_off() {
+        let saved: AgentAccess = serde_json::from_value(json!({
+            "enabled": true,
+            "canWriteDrafts": true,
+            "canSend": true,
+        }))
+        .unwrap();
+        assert!(saved.can_write_drafts);
+        assert!(!saved.can_attach_files);
+        assert!(!AgentAccess::default().can_attach_files);
+        let turned_on = AgentAccess {
+            can_attach_files: true,
+            ..saved
+        };
+        let stored = serde_json::to_value(&turned_on).unwrap();
+        assert_eq!(stored["canAttachFiles"], true);
+    }
 }

@@ -54,6 +54,9 @@ export global AgentAccess {
     // and send, mark messages read or flagged, move them and label them.
     in-out property <bool> can-write-drafts;
     callback set-can-write-drafts(bool);
+    // Agents may attach files from the user's computer to their drafts.
+    in-out property <bool> can-attach-files;
+    callback set-can-attach-files(bool);
     in-out property <bool> can-mark;
     callback set-can-mark(bool);
     in-out property <bool> can-move;

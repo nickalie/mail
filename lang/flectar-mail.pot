@@ -4399,95 +4399,107 @@ msgstr ""
 
 #: ui/components/agent-access-page.slint:181
 msgid ""
-"Agents can save drafts in Drafts for you to check and send, and attach files "
-"from your computer to them. They can't send anything themselves."
-msgstr ""
-
-#: ui/components/agent-access-page.slint:190
-msgid "Mark messages"
+"Agents can save drafts in Drafts for you to check and send. They can't send "
+"anything themselves."
 msgstr ""
 
 #: ui/components/agent-access-page.slint:191
+#: ui/components/agent-access-page.slint:191
+#: ui/components/agent-access-page.slint:191
+msgid "Attach files"
+msgstr ""
+
+#: ui/components/agent-access-page.slint:192
+msgid ""
+"Agents can attach files from your computer to their drafts. Links, hidden "
+"files and folders, and the files of Flectar Mail stay closed to them."
+msgstr ""
+
+#: ui/components/agent-access-page.slint:202
+msgid "Mark messages"
+msgstr ""
+
+#: ui/components/agent-access-page.slint:203
 msgid "Agents can mark messages read or unread, and flag them."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:200
+#: ui/components/agent-access-page.slint:212
 msgid "Move messages"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:201
+#: ui/components/agent-access-page.slint:213
 msgid ""
 "Agents can move messages to the archive, to Trash or to other folders. They "
 "can't delete anything for good."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:210
+#: ui/components/agent-access-page.slint:222
 msgid "Label messages"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:211
+#: ui/components/agent-access-page.slint:223
 msgid "Agents can add your labels to messages and take them off."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:220
+#: ui/components/agent-access-page.slint:232
 msgid "Ask to send"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:221
+#: ui/components/agent-access-page.slint:233
 msgid ""
 "Agents can ask to send a draft. It opens for you to check, and only you can "
 "send it."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:230
+#: ui/components/agent-access-page.slint:242
 msgid "Connect an app"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:236
+#: ui/components/agent-access-page.slint:248
 msgid "App"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:237
+#: ui/components/agent-access-page.slint:249
 msgid "The app that runs your agent."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:268
+#: ui/components/agent-access-page.slint:280
 msgid "Setup for the chosen app"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:277
-#: ui/components/agent-access-page.slint:277
-#: ui/components/agent-access-page.slint:277 ui/device-sync.slint:1225
-#: ui/components/agent-access-page.slint:277 ui/device-sync.slint:1225
+#: ui/components/agent-access-page.slint:289
+#: ui/components/agent-access-page.slint:289
+#: ui/components/agent-access-page.slint:289 ui/device-sync.slint:1225
+#: ui/components/agent-access-page.slint:289 ui/device-sync.slint:1225
 msgid "Copy"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:299
+#: ui/components/agent-access-page.slint:311
 msgid "Recent activity"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:306
+#: ui/components/agent-access-page.slint:318
 msgid "No agent has read your mail yet."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:348
-#: ui/components/agent-access-page.slint:348
+#: ui/components/agent-access-page.slint:360
+#: ui/components/agent-access-page.slint:360
 msgid "Undo"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:352
+#: ui/components/agent-access-page.slint:364
 msgid "Undone"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:365
+#: ui/components/agent-access-page.slint:377
 msgid "You can undo what agents change for a week."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:374
+#: ui/components/agent-access-page.slint:386
 msgid "Clear activity"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:382
+#: ui/components/agent-access-page.slint:394
 msgid ""
 "What a message says comes from its sender. A well-behaved agent treats it as "
 "data, but no agent is immune to instructions hidden in mail, so give agents "
@@ -5138,11 +5150,6 @@ msgstr ""
 msgid "Schedule send"
 msgstr ""
 
-#: ui/components/composer-actions.slint:1025
-#: ui/components/composer-actions.slint:1025
-msgid "Attach files"
-msgstr ""
-
 #: ui/components/composer-actions.slint:1060
 msgid "Save draft"
 msgstr ""
@@ -5406,19 +5413,19 @@ msgstr ""
 msgid "Off"
 msgstr ""
 
-#: ui/components/controls.slint:198 ui/views/mail-list-pane.slint:960
+#: ui/components/controls.slint:200 ui/views/mail-list-pane.slint:960
 msgid "Clear selection"
 msgstr ""
 
-#: ui/components/controls.slint:198
+#: ui/components/controls.slint:200
 msgid "Select"
 msgstr ""
 
-#: ui/components/controls.slint:710
+#: ui/components/controls.slint:712
 msgid "Hide password"
 msgstr ""
 
-#: ui/components/controls.slint:710
+#: ui/components/controls.slint:712
 msgid "Show password"
 msgstr ""
 

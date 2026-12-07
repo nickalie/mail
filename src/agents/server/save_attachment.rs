@@ -172,7 +172,7 @@ async fn new_file(core: &Core, path: &str) -> Result<PathBuf, Failure> {
 
 /// Tells if `file`, in a resolved folder, is hidden or in a folder where apps
 /// keep their settings.
-fn holds_settings(file: &Path) -> bool {
+pub(super) fn holds_settings(file: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
