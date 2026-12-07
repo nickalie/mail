@@ -29,6 +29,9 @@ struct Lifecycle {
     runtime: Handle,
     data_dir: PathBuf,
     core: Arc<Core>,
+    /// The app removed the copies that an earlier run left. Until then, the
+    /// endpoint stays closed: the removal can delete the folder of a call.
+    swept: bool,
     server: Option<server::AgentServer>,
 }
 
@@ -42,13 +45,19 @@ pub(crate) fn core_ready(runtime: &Handle, data_dir: &Path, core: Arc<Core>) {
             runtime: runtime.clone(),
             data_dir: data_dir.to_owned(),
             core,
+            swept: false,
             server: None,
         });
     }
     runtime.spawn(async move {
-        // Before the endpoint opens: no call attaches files yet.
         let copies = settings_core.agent_file_copies_dir();
         let _ = tokio::task::spawn_blocking(move || server::remove_left_copies(&copies)).await;
+        if let Ok(mut lifecycle) = LIFECYCLE.lock()
+            && let Some(lifecycle) = lifecycle.as_mut()
+        {
+            lifecycle.swept = true;
+        }
+        // A change in Settings during the removal is saved, thus this reads it.
         if let Ok(settings) = settings_core.get_settings().await {
             set_enabled(settings.agent_access.enabled);
         }
@@ -56,12 +65,13 @@ pub(crate) fn core_ready(runtime: &Handle, data_dir: &Path, core: Arc<Core>) {
 }
 
 /// Opens or closes the endpoint to match the access setting. The endpoint
-/// exists only while access is on.
+/// exists only while access is on. Before the removal of the left copies,
+/// this does nothing: `core_ready` calls it after the removal.
 pub(crate) fn set_enabled(enabled: bool) {
     let Ok(mut lifecycle) = LIFECYCLE.lock() else {
         return;
     };
-    let Some(lifecycle) = lifecycle.as_mut() else {
+    let Some(lifecycle) = lifecycle.as_mut().filter(|lifecycle| lifecycle.swept) else {
         return;
     };
     match (enabled, lifecycle.server.is_some()) {

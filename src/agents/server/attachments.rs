@@ -2,7 +2,10 @@
 //! names a file, and the app reads it. Thus each file must pass all the checks
 //! here before the draft changes.
 
-use super::{Failure, save_attachment::holds_settings};
+use super::{
+    Failure,
+    save_attachment::{has_settings_name, in_hidden_folder},
+};
 use flectar_mail_core::{
     Core, MAX_DRAFT_ATTACHMENT_BYTES, MAX_DRAFT_ATTACHMENTS,
     mime::shown_attachment_name,
@@ -10,7 +13,7 @@ use flectar_mail_core::{
 };
 use std::{
     io::ErrorKind,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -265,8 +268,10 @@ impl File {
 /// Opens the file at `path`. The checks of the place examine the path as the
 /// agent gave it, and then the path of the open file, which the system finds
 /// from the handle. Thus a folder that changes to a link during the call
-/// cannot open a closed file. A link at the end of the path is refused: the
-/// draft shows the name of the file that it sends.
+/// cannot open a closed file. On Windows, the check of the hidden attribute
+/// of the folders does not get this guarantee: see `in_hidden_folder`. A link
+/// at the end of the path is refused: the draft shows the name of the file
+/// that it sends.
 async fn open(core: &Core, path: &str) -> Result<File, Failure> {
     let given = path_on_this_computer(path)?;
     closed_place(core, path, given).await?;
@@ -306,6 +311,8 @@ async fn open(core: &Core, path: &str) -> Result<File, Failure> {
     if !found.is_file() {
         return Err(not_regular());
     }
+    let resolved = path_of(&handle).map_err(unreadable)?;
+    closed_place(core, path, &resolved).await?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -314,9 +321,7 @@ async fn open(core: &Core, path: &str) -> Result<File, Failure> {
             return Err(hidden(path));
         }
     }
-    let resolved = path_of(&handle).map_err(unreadable)?;
-    closed_place(core, path, &resolved).await?;
-    if holds_settings(&resolved) {
+    if in_hidden_folder(&resolved) {
         return Err(hidden(path));
     }
     let Some(name) = resolved
@@ -458,8 +463,9 @@ fn is_device_name(name: &str) -> bool {
 }
 
 /// Refuses the places that are closed to agents: the folders of Flectar
-/// Mail, the folders of the system for processes and devices, and hidden
-/// files and folders.
+/// Mail, the folders of the system for processes and devices, hidden files
+/// and folders, and folders where apps keep their settings. The check of the
+/// names reads only the text of `place`.
 async fn closed_place(core: &Core, path: &str, place: &Path) -> Result<(), Failure> {
     if core.keeps_file(place).await {
         return Err(Failure::Refused(APP_DATA.to_owned()));
@@ -472,10 +478,7 @@ async fn closed_place(core: &Core, path: &str, place: &Path) -> Result<(), Failu
             "Agents can't attach {path}. The files in /proc, /sys and /dev are closed to them."
         )));
     }
-    let is_hidden = place.components().any(|component| {
-        matches!(component, Component::Normal(name) if name.to_string_lossy().starts_with('.'))
-    });
-    if is_hidden {
+    if has_settings_name(place) {
         return Err(hidden(path));
     }
     Ok(())
