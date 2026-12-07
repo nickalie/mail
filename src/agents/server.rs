@@ -36,6 +36,8 @@ use std::{
 };
 use tokio::{runtime::Handle, task::JoinHandle};
 
+pub(crate) use attachments::remove_left_copies;
+
 /// How long a connected bridge gets to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Calls all agents together may make in a minute.

@@ -10,7 +10,7 @@ use flectar_mail_core::{
 };
 use std::{
     io::ErrorKind,
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Component, Path, PathBuf},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -24,6 +24,8 @@ pub(super) const SANDBOXED: &str = if cfg!(feature = "flatpak") {
 const ATTACHING_OFF: &str = "Attaching files is off. The user can turn on Attach files in \
 Flectar Mail, in Settings, AI agents.";
 const APP_DATA: &str = "Agents can't attach the files Flectar Mail keeps its own data in.";
+/// The start of the name of each folder of copies.
+const COPIES_PREFIX: &str = "agent-files-";
 
 /// The files that one call attaches.
 pub(super) struct Attached {
@@ -135,9 +137,25 @@ async fn copies_folder(core: &Core) -> Result<tempfile::TempDir, Failure> {
         .await
         .map_err(cant_copy)?;
     tempfile::Builder::new()
-        .prefix("agent-files-")
+        .prefix(COPIES_PREFIX)
         .tempdir_in(&folder)
         .map_err(cant_copy)
+}
+
+/// Removes the folders of copies in `folder` that the app did not remove,
+/// because it stopped before their drafts saved. Call it before agents can
+/// attach files.
+pub(crate) fn remove_left_copies(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(COPIES_PREFIX)
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Removes the attachments with these `names` from a draft. The names are
@@ -187,18 +205,18 @@ pub(super) fn summary(what: &str, names: &[impl AsRef<str>]) -> String {
     format!(" {what} {}.", names.join(", "))
 }
 
-/// `path`, when it is the absolute path of a place on this computer.
+/// `path`, when it is the absolute path of a place on this computer. On
+/// Windows, only a drive path: see `is_drive_path`.
 pub(super) fn path_on_this_computer(path: &str) -> Result<&Path, Failure> {
     let given = Path::new(path);
-    // On Windows, the user signs in to a server when the app opens its path.
-    let on_a_server = matches!(
-        given.components().next(),
-        Some(Component::Prefix(prefix))
-            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-    );
-    if !given.is_absolute() || on_a_server {
+    if !given.is_absolute() || (cfg!(windows) && !is_drive_path(path)) {
+        let example = if cfg!(windows) {
+            " Give a path that starts with a drive, such as C:\\."
+        } else {
+            ""
+        };
         return Err(Failure::Failed(format!(
-            "{path} isn't the absolute path of a file on this computer."
+            "{path} isn't the absolute path of a file on this computer.{example}"
         )));
     }
     Ok(given)
@@ -210,7 +228,7 @@ struct File {
     handle: tokio::fs::File,
     /// The path that the agent gave.
     path: String,
-    /// The path with its links resolved.
+    /// The path of the open file, with its links resolved.
     resolved: PathBuf,
     /// The name of the file, as the draft keeps it.
     name: String,
@@ -244,11 +262,13 @@ impl File {
     }
 }
 
-/// Opens the file at `path` after the checks of the place, of the path as
-/// the agent gave it and again with its links resolved. A link at the end of
-/// the path is refused: the draft shows the name of the file that it sends.
+/// Opens the file at `path`. The checks of the place examine the path as the
+/// agent gave it, and then the path of the open file, which the system finds
+/// from the handle. Thus a folder that changes to a link during the call
+/// cannot open a closed file. A link at the end of the path is refused: the
+/// draft shows the name of the file that it sends.
 async fn open(core: &Core, path: &str) -> Result<File, Failure> {
-    let given = absolute_path(path)?;
+    let given = path_on_this_computer(path)?;
     closed_place(core, path, given).await?;
     let unreadable =
         |error: std::io::Error| Failure::Failed(format!("Flectar Mail can't read {path}: {error}"));
@@ -267,15 +287,6 @@ async fn open(core: &Core, path: &str) -> Result<File, Failure> {
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Err(missing()),
         Err(error) => return Err(unreadable(error)),
-    }
-    let resolved = match tokio::fs::canonicalize(given).await {
-        Ok(resolved) => resolved,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Err(missing()),
-        Err(error) => return Err(unreadable(error)),
-    };
-    closed_place(core, path, &resolved).await?;
-    if holds_settings(&resolved) {
-        return Err(hidden(path));
     }
     // The file can change after the checks. Thus the checks of the kind of
     // the file are done again on the open file.
@@ -303,17 +314,10 @@ async fn open(core: &Core, path: &str) -> Result<File, Failure> {
             return Err(hidden(path));
         }
     }
-    // The open file is the file at the resolved path, which passed the
-    // checks.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let checked = tokio::fs::metadata(&resolved).await.map_err(unreadable)?;
-        if (checked.dev(), checked.ino()) != (found.dev(), found.ino()) {
-            return Err(Failure::Failed(format!(
-                "{path} changed while Flectar Mail opened it. Try again."
-            )));
-        }
+    let resolved = path_of(&handle).map_err(unreadable)?;
+    closed_place(core, path, &resolved).await?;
+    if holds_settings(&resolved) {
+        return Err(hidden(path));
     }
     let Some(name) = resolved
         .file_name()
@@ -359,21 +363,62 @@ fn is_link_error(error: &std::io::Error) -> bool {
     }
 }
 
-/// `path`, when it is the absolute path of a file on this computer. On
-/// Windows, only a drive path: see `is_drive_path`.
-fn absolute_path(path: &str) -> Result<&Path, Failure> {
-    let given = Path::new(path);
-    if !given.is_absolute() || (cfg!(windows) && !is_drive_path(path)) {
-        let example = if cfg!(windows) {
-            " Give a path that starts with a drive, such as C:\\."
-        } else {
-            ""
-        };
-        return Err(Failure::Failed(format!(
-            "{path} isn't the absolute path of a file on this computer.{example}"
-        )));
+/// The path of the open file, as the system finds it from `handle`. Links
+/// are resolved in it.
+fn path_of(handle: &tokio::fs::File) -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        std::fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))
     }
-    Ok(given)
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
+        let mut path = vec![0_u8; libc::PATH_MAX as usize];
+        // SAFETY: F_GETPATH writes PATH_MAX bytes at most, with the end NUL.
+        if unsafe { libc::fcntl(handle.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        path.truncate(
+            path.iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(path.len()),
+        );
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(path)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        };
+        let mut path = vec![0_u16; 512];
+        loop {
+            // SAFETY: the call writes `path.len()` characters at most.
+            let length = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle.as_raw_handle(),
+                    path.as_mut_ptr(),
+                    path.len() as u32,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            } as usize;
+            if length == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A length that does not fit is the length that the path needs.
+            if length < path.len() {
+                path.truncate(length);
+                return Ok(PathBuf::from(std::ffi::OsString::from_wide(&path)));
+            }
+            path.resize(length, 0);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = handle;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Tells if `path` is a drive path of Windows, such as C:\Users\alex\plan.pdf.
@@ -539,6 +584,49 @@ mod tests {
         ] {
             assert!(!is_drive_path(path), "{path}");
         }
+    }
+
+    /// The limit applies to the bytes that the copy reads, also when the file
+    /// grew after the size check.
+    #[tokio::test]
+    async fn a_file_that_grew_after_the_size_check_does_not_fit() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("plan.txt");
+        std::fs::write(&path, "0123456789").unwrap();
+        let open = || async {
+            File {
+                handle: tokio::fs::File::open(&path).await.unwrap(),
+                path: path.to_string_lossy().into_owned(),
+                resolved: path.clone(),
+                name: "plan.txt".to_owned(),
+                // The size at the check.
+                size: 1,
+            }
+        };
+        let Err(Failure::Failed(error)) = open().await.copy_to(&folder.path().join("0"), 5).await
+        else {
+            panic!("a file larger than the free space was copied");
+        };
+        assert!(error.contains("plan.txt doesn't fit"), "{error}");
+        let size = open().await.copy_to(&folder.path().join("1"), 10).await;
+        assert!(matches!(size, Ok(10)));
+    }
+
+    /// Only the folders of copies go. A copy that a draft keeps stays.
+    #[test]
+    fn the_copies_that_a_stopped_app_left_go_at_the_next_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let left = folder.path().join(format!("{COPIES_PREFIX}x1"));
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("0"), "plan").unwrap();
+        let opened = folder.path().join("opened-x2");
+        std::fs::create_dir(&opened).unwrap();
+        let file = folder.path().join(format!("{COPIES_PREFIX}file"));
+        std::fs::write(&file, "plan").unwrap();
+        remove_left_copies(folder.path());
+        assert!(!left.exists());
+        assert!(opened.exists());
+        assert!(file.exists());
     }
 
     #[test]

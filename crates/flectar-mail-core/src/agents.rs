@@ -223,7 +223,8 @@ impl Core {
     }
 
     /// The folder for the copies of the files that agents attach. A copy
-    /// stays there only until its draft keeps a copy of its own.
+    /// stays there until its draft keeps a copy of its own. If the app stops
+    /// before that, the app removes the copy when it starts again.
     pub fn agent_file_copies_dir(&self) -> std::path::PathBuf {
         self.paths.temp_dir()
     }

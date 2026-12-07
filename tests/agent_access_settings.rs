@@ -86,8 +86,8 @@ fn attach_files_is_a_switch_that_follows_write_drafts() {
     app.set_settings_tab("Agents".into());
     draw();
 
-    // Off for settings that never had the switch, and closed while agents
-    // cannot write drafts.
+    // The switch starts off in the page, and is closed while agents cannot
+    // write drafts.
     let attach = switch(&app, "Attach files");
     draw();
     assert!(attach.is_visible(), "the switch is not on the page");

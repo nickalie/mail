@@ -46,6 +46,9 @@ pub(crate) fn core_ready(runtime: &Handle, data_dir: &Path, core: Arc<Core>) {
         });
     }
     runtime.spawn(async move {
+        // Before the endpoint opens: no call attaches files yet.
+        let copies = settings_core.agent_file_copies_dir();
+        let _ = tokio::task::spawn_blocking(move || server::remove_left_copies(&copies)).await;
         if let Ok(settings) = settings_core.get_settings().await {
             set_enabled(settings.agent_access.enabled);
         }
