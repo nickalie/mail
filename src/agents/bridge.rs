@@ -2055,17 +2055,19 @@ mod tests {
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
         let id = attachment_id(&mut host, message_id).await;
         let name = "flectar-invoice-7f3a.pdf";
-        let mut cases = vec![(folder_on_path(), "bills", "folders on PATH")];
+        let cases = vec![(folder_on_path(), "bills", "folders on PATH")];
         #[cfg(linux_desktop)]
-        {
+        let cases = {
             // The system folder of the programs that start when a user signs in.
             let autostart = std::path::PathBuf::from("/etc/xdg/autostart");
+            let mut cases = cases;
             if autostart.is_dir() {
                 cases.push((autostart, "startup", "autostart folders"));
             } else {
                 eprintln!("{autostart:?} is not on this computer, so it is not examined.");
             }
-        }
+            cases
+        };
         for (target, link, reason) in cases {
             std::os::unix::fs::symlink(&target, archive.path().join(link)).unwrap();
             let before = names_in(&target);
