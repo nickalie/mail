@@ -4488,13 +4488,18 @@ async fn finalize_sent_draft(
             // that went out, and the parts it has are those of the draft on
             // Gmail. Gmail's copy of the sent message has its files, thus
             // the body is read again from it, by the body walk or an open.
+            // An encrypted copy is not read again: no read decrypts it, and
+            // the plaintext of the draft must stay. A policy that does not
+            // read keeps the plaintext too, as the message went out.
             let had_files = !staged_paths.is_empty()
                 || tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id = ?1)",
                     params![draft_id],
                     |row| row.get::<_, bool>(0),
                 )?;
-            if had_files {
+            let encrypted = crate::mail_security::draft_policy(&tx, account_id, draft_id)
+                .map_or(true, |(policy, _)| policy.require_encryption);
+            if had_files && !encrypted {
                 repo::messages::fetch_body_again(&tx, draft_id)?;
             }
             let thread_id = repo::messages::get_row(&tx, draft_id)?.and_then(|row| row.thread_id);
@@ -5927,6 +5932,48 @@ mod tests {
             .await
             .unwrap();
         (dir, ctx, config)
+    }
+
+    /// A sent draft with files is read again from Gmail's copy, but an
+    /// encrypted one keeps the plaintext of the draft.
+    #[tokio::test]
+    async fn only_a_plain_sent_draft_with_files_is_read_again() {
+        let (_dir, ctx, config) = gmail_account().await;
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO messages (id, account_id, folder_id, subject, date,
+                         is_draft, is_outgoing, body_state, message_id)
+                       VALUES (700, 1, 1, 'Plain', 1, 1, 1, 'cached', 'plain@test.dev'),
+                              (701, 1, 1, 'Secret', 1, 1, 1, 'cached', 'secret@test.dev');
+                     INSERT INTO attachments (message_id, filename, size)
+                       VALUES (700, 'plan.pdf', 10), (701, 'plan.pdf', 10);",
+                )?;
+                let encrypted =
+                    json!({"draftId": 701, "mailSecurity": {"requireEncryption": true}});
+                repo::actions::enqueue(conn, 1, "send", Some(701), None, &encrypted, None)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (id, name) in [(700, "plain"), (701, "secret")] {
+            let sent = json!({"id": name, "threadId": name});
+            finalize_sent_draft(&ctx, &config, id, sent, &format!("<{name}@test.dev>"))
+                .await
+                .unwrap();
+        }
+        let states = ctx
+            .db
+            .read(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT body_state FROM messages WHERE id IN (700, 701) ORDER BY id",
+                )?;
+                let states = statement.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(states.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(states, ["none", "cached"]);
     }
 
     /// Gmail dates a draft by its upload, some time after the local save.

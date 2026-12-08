@@ -475,6 +475,30 @@ fn multipart(
     out
 }
 
+/// The mail security of draft `draft_id` of account `account_id`, with the
+/// address of the account: the policy that its queued send keeps, else the
+/// policy of the account. The send and its sent copy both use it.
+pub(crate) fn draft_policy(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+    draft_id: i64,
+) -> Result<(MailSecurity, String)> {
+    let config =
+        repo::accounts::get_config(conn, account_id)?.ok_or_else(|| error("Account not found"))?;
+    use rusqlite::OptionalExtension;
+    let payload: Option<String> = conn.query_row("SELECT payload FROM pending_actions WHERE message_id=?1 AND kind='send' AND state IN ('pending','inflight') ORDER BY id DESC LIMIT 1", [draft_id], |r| r.get(0)).optional()?;
+    let policy = if let Some(payload) = payload {
+        let payload: serde_json::Value = serde_json::from_str(&payload)?;
+        match payload.get("mailSecurity") {
+            Some(value) => serde_json::from_value(value.clone())?,
+            None => config.settings.security,
+        }
+    } else {
+        config.settings.security
+    };
+    Ok((policy, config.email))
+}
+
 /// Every transport calls this immediately before uploading MIME. Queue-time
 /// policy survives setting changes and application restarts without downgrade.
 pub async fn protect_draft(
@@ -484,16 +508,9 @@ pub async fn protect_draft(
     raw: Vec<u8>,
     recipients: Vec<Address>,
 ) -> Result<Vec<u8>> {
-    let (policy, sender) = db.read(move |conn| {
-        let config = repo::accounts::get_config(conn, account_id)?.ok_or_else(|| error("Account not found"))?;
-        use rusqlite::OptionalExtension;
-        let payload: Option<String> = conn.query_row("SELECT payload FROM pending_actions WHERE message_id=?1 AND kind='send' AND state IN ('pending','inflight') ORDER BY id DESC LIMIT 1", [draft_id], |r| r.get(0)).optional()?;
-        let policy = if let Some(payload) = payload {
-            let payload: serde_json::Value = serde_json::from_str(&payload)?;
-            match payload.get("mailSecurity") { Some(value) => serde_json::from_value(value.clone())?, None => config.settings.security }
-        } else { config.settings.security };
-        Ok((policy, config.email))
-    }).await?;
+    let (policy, sender) = db
+        .read(move |conn| draft_policy(conn, account_id, draft_id))
+        .await?;
     if !policy.enabled() {
         return Ok(raw);
     }
