@@ -47,6 +47,11 @@ pub struct Draft {
 pub struct Gmail {
     pub drafts: BTreeMap<String, Draft>,
     history: Vec<String>,
+    /// The method and path of every request to the Gmail API, in order.
+    pub requests: Vec<String>,
+    /// Gmail asks the account to wait two minutes, as it does after too
+    /// many requests.
+    pub limited: bool,
 }
 
 impl Gmail {
@@ -100,6 +105,17 @@ impl Gmail {
         }
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let path = path.strip_prefix("/gmail/v1/users/me/").unwrap_or(path);
+        self.requests.push(format!("{method} {path}"));
+        if self.limited {
+            let until = chrono::Utc::now() + chrono::Duration::minutes(2);
+            let until = until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let message = format!("User-rate limit exceeded.  Retry after {until}");
+            let reason = json!([{"reason": "userRateLimitExceeded"}]);
+            return (
+                429,
+                json!({"error": {"message": message, "errors": reason}}),
+            );
+        }
         let parts = path.split('/').collect::<Vec<_>>();
         let missing = (404, json!({"error": {"message": target}}));
         // A request names a message by its id, which a new version changes.
