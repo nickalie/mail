@@ -17,9 +17,10 @@
 //! the connection stays closed. The check at the interval stays in every
 //! case: it finds mail that filters move past the Inbox.
 
+use crate::accounts::providers;
 use crate::error::{CoreError, Result};
 use crate::imap::{self, IdleOutcome, ImapCredentials, Session};
-use crate::models::{AccountConfig, AccountSettings, ConnectionSecurity, Provider};
+use crate::models::{AccountConfig, AccountSettings, Provider};
 use crate::sync::engine::SyncCtx;
 use crate::sync::pacing;
 use std::convert::Infallible;
@@ -27,8 +28,25 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-/// Gmail's IMAP server, for an account that has none recorded.
-const GMAIL_IMAP: (&str, u16) = ("imap.gmail.com", 993);
+/// The IMAP server that receives the account's Google token.
+#[derive(Debug, Clone, Copy)]
+struct Endpoint {
+    host: &'static str,
+    port: u16,
+    /// The certificates that this server can show in addition to the ones
+    /// that the system trusts.
+    trusted_certificate_pem: &'static str,
+}
+
+/// Gmail's own IMAP server, which only the system's trust store checks. The
+/// signal never uses the servers or imported certificates that the account
+/// stores: a backup or a synced record could set them, and then a different
+/// server would receive the token.
+const GMAIL: Endpoint = Endpoint {
+    host: providers::GMAIL.incoming_host,
+    port: providers::GMAIL.incoming_port,
+    trusted_certificate_pem: "",
+};
 
 /// How long the signal waits, before and between connections.
 #[derive(Debug, Clone, Copy)]
@@ -60,8 +78,8 @@ const TIMING: Timing = Timing {
     reconnect: Duration::from_secs(2),
     failed_first: Duration::from_secs(30),
     failed_most: Duration::from_secs(30 * 60),
-    refused_first: Duration::from_secs(5 * 60),
-    refused_most: Duration::from_secs(5 * 60 * 60),
+    refused_first: pacing::REFUSED_FIRST,
+    refused_most: pacing::REFUSED_MOST,
 };
 
 /// Why a connection ended.
@@ -135,7 +153,8 @@ pub(super) async fn run(
     signed_in: watch::Receiver<bool>,
     wake: mpsc::Sender<()>,
 ) {
-    run_with(ctx, config, settings, Actor { wake, signed_in }, TIMING).await
+    let actor = Actor { wake, signed_in };
+    run_with(ctx, config, settings, actor, GMAIL, TIMING).await
 }
 
 async fn run_with(
@@ -143,6 +162,7 @@ async fn run_with(
     config: AccountConfig,
     mut settings: watch::Receiver<AccountSettings>,
     mut actor: Actor,
+    server: Endpoint,
     timing: Timing,
 ) {
     let account_id = config.id;
@@ -155,7 +175,7 @@ async fn run_with(
             return;
         }
         let started = Instant::now();
-        let end = match open(&ctx, &config).await {
+        let end = match open(&ctx, &config, server).await {
             Ok(session) => {
                 tracing::debug!(account_id, "Gmail IDLE: waiting for new mail");
                 if std::mem::take(&mut catch_up) {
@@ -194,7 +214,9 @@ async fn run_with(
                 retry_wait(timing.failed_first, timing.failed_most, &mut failures)
             }
         };
-        if !pause(spread(wait), &mut settings, &mut actor).await {
+        // Accounts that failed together don't try again together.
+        let wait = pacing::spread(wait, rand::random());
+        if !pause(wait, &mut settings, &mut actor).await {
             return;
         }
     }
@@ -208,17 +230,9 @@ fn refused(error: &CoreError) -> bool {
 /// The wait after `failures` failures in a row, `first` doubled after each,
 /// up to `most`. Counts this failure.
 fn retry_wait(first: Duration, most: Duration, failures: &mut u32) -> Duration {
-    let doubling = 1u32.checked_shl((*failures).min(31)).unwrap_or(u32::MAX);
+    let wait = pacing::doubled(first, most, *failures);
     *failures = failures.saturating_add(1);
-    first
-        .checked_mul(doubling)
-        .map_or(most, |wait| wait.min(most))
-}
-
-/// `wait`, longer or shorter by up to a quarter, so accounts that failed
-/// together don't try again together.
-fn spread(wait: Duration) -> Duration {
-    wait.mul_f64(0.75 + 0.5 * rand::random::<f64>())
+    wait
 }
 
 /// Wait until the push setting is on and the account is signed in. False
@@ -255,28 +269,25 @@ async fn pause(
     }
 }
 
-/// Sign in to Gmail's IMAP server with the account's access token, and open
-/// the Inbox read-only.
-async fn open(ctx: &SyncCtx, config: &AccountConfig) -> Result<Session> {
+/// Sign in to `server` with the account's access token, and open the Inbox
+/// read-only.
+async fn open(ctx: &SyncCtx, config: &AccountConfig, server: Endpoint) -> Result<Session> {
     let access_token = ctx.tokens.access_token(config.id, Provider::Gmail).await?;
-    let (host, port) = if config.incoming_host.is_empty() {
-        GMAIL_IMAP
-    } else {
-        (config.incoming_host.as_str(), config.incoming_port)
-    };
     let user = if config.username.is_empty() {
         &config.email
     } else {
         &config.username
     };
-    let mut connection = config.settings.connection.clone();
     // Gmail's IMAP port speaks TLS from the first byte, and a token is never
-    // sent without it.
-    connection.incoming_security = ConnectionSecurity::Tls;
+    // sent without it. Of the account's own connection settings, only its
+    // server timeout applies; its proxy applies through its owner.
+    let mut connection = providers::GMAIL.connection();
+    connection.trusted_certificate_pem = server.trusted_certificate_pem.to_owned();
+    connection.server_timeout_secs = config.settings.connection.server_timeout_secs;
     let mut session = imap::connect_as(
         config.proxy_owner(),
-        host,
-        port,
+        server.host,
+        server.port,
         ImapCredentials::XOAuth2 {
             user: user.clone(),
             access_token,

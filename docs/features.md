@@ -227,7 +227,8 @@ and when you ask. **Instant updates** lets an IMAP or JMAP server tell Flectar
 Mail of new mail as soon as it arrives. A Gmail account then keeps one IMAP
 connection to Gmail that only waits for news of its Inbox, and checks through
 Gmail's API within seconds of it; when Gmail's IMAP can't be reached, as when
-IMAP is off in Gmail's settings, the account checks at its interval. Mail that
+a Google Workspace admin has turned IMAP off, the account checks at its
+interval. Mail that
 Gmail's filters move past the Inbox still comes in with the next check at the
 interval. Turned off, the account checks at its
 interval, which saves battery and data, and helps with a server that drops

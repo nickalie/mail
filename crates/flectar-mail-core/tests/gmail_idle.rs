@@ -1,7 +1,9 @@
 //! A Gmail account gets new mail within seconds of Gmail's IMAP IDLE push
 //! (#677), against a local Gmail server and a local IMAP server, while its
 //! check interval is an hour. The push starts the pass the timer starts, and
-//! when that pass finds nothing new, one more a few seconds later.
+//! when that pass finds nothing new, one more a few seconds later. The
+//! account reaches both servers through its own proxy, because it connects
+//! only to Gmail's own IMAP server.
 //! This file keeps to one test, as `support/gmail.rs` explains.
 #![cfg(all(desktop, unix, not(target_vendor = "apple")))]
 
@@ -15,17 +17,19 @@ use flectar_mail_core::net::proxy;
 use gmail_support::{Gmail, start_gmail, subjects, sync, trust_server};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 #[allow(dead_code)]
 #[path = "support/gmail.rs"]
 mod gmail_support;
 
-const CERT: &str = include_str!("fixtures/tls/server.pem");
+/// Names Gmail's IMAP server, which the test process trusts.
+const CERT: &str = include_str!("fixtures/tls/gmail.pem");
 const KEY: &str = include_str!("fixtures/tls/server-key.pem");
 
 /// A local IMAP server with Gmail's Inbox. It records every command, tells
@@ -106,9 +110,60 @@ async fn start_imap(
     (port, push)
 }
 
-/// A Gmail account that `gmail` serves through its proxy, with its IMAP
-/// server on `imap`, which checks every hour.
-async fn start_core(dir: &std::path::Path, gmail: u16, imap: u16) -> Core {
+/// The account's proxy. It sends the tunnel to Gmail's IMAP server to the
+/// local IMAP server on `imap`, and counts it in `imap_tunnels`. It sends
+/// every other tunnel to the local Gmail server on `gmail`.
+async fn start_proxy(gmail: u16, imap: u16, imap_tunnels: Arc<AtomicUsize>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let imap_tunnels = imap_tunnels.clone();
+            tokio::spawn(async move {
+                let _ = tunnel(tcp, gmail, imap, &imap_tunnels).await;
+            });
+        }
+    });
+    port
+}
+
+async fn tunnel(
+    tcp: TcpStream,
+    gmail: u16,
+    imap: u16,
+    imap_tunnels: &AtomicUsize,
+) -> std::io::Result<()> {
+    let mut client = BufReader::new(tcp);
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        if client.read_line(&mut line).await? == 0 {
+            return Ok(());
+        }
+        head += &line;
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut server = if head.starts_with("CONNECT imap.gmail.com:993 ") {
+        imap_tunnels.fetch_add(1, Ordering::SeqCst);
+        client
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await?;
+        TcpStream::connect(("127.0.0.1", imap)).await?
+    } else {
+        // The local Gmail server answers the request itself.
+        let mut server = TcpStream::connect(("127.0.0.1", gmail)).await?;
+        server.write_all(head.as_bytes()).await?;
+        server
+    };
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
+}
+
+/// A Gmail account that checks every hour and reaches its servers through
+/// the proxy on `proxy`.
+async fn start_core(dir: &std::path::Path, proxy: u16) -> Core {
     let credentials = DevelopmentFileCredentialStore::new(dir.join("credentials.json"));
     let sign_in = json!({"version": 1, "refresh_token": "refresh", "client_id": "client"});
     credentials
@@ -118,22 +173,19 @@ async fn start_core(dir: &std::path::Path, gmail: u16, imap: u16) -> Core {
         .await
         .unwrap();
     let settings = json!({
-        "connection": {
-            "incomingSecurity": "tls",
-            "smtpSecurity": "tls",
-            "trustedCertificatePem": CERT,
-        },
+        "connection": {"incomingSecurity": "tls", "smtpSecurity": "tls"},
         "checkInterval": {"minutes": 60},
     })
     .to_string();
+    // The account never connects to the IMAP server that it stores.
     core.db
         .write(move |conn| {
             conn.execute(
                 "INSERT INTO accounts
                    (id,email,provider,auth_kind,username,incoming_host,incoming_port,smtp_host,smtp_port,created_at,mail_protocol,settings_json)
                  VALUES
-                   (1,'me@gmail.example','gmail','oauth2','me@gmail.example','127.0.0.1',?1,'127.0.0.1',1,0,'gmail',?2)",
-                rusqlite::params![imap, settings],
+                   (1,'me@gmail.example','gmail','oauth2','me@gmail.example','127.0.0.1',1,'127.0.0.1',1,0,'gmail',?1)",
+                rusqlite::params![settings],
             )?;
             Ok(())
         })
@@ -142,7 +194,7 @@ async fn start_core(dir: &std::path::Path, gmail: u16, imap: u16) -> Core {
     let server = proxy::ManualProxy {
         kind: proxy::ProxyKind::Http,
         host: "127.0.0.1".into(),
-        port: gmail,
+        port: proxy,
         user: String::new(),
         bypass: String::new(),
     };
@@ -198,8 +250,11 @@ fn an_idle_push_brings_new_gmail_mail_without_a_check() {
         let commands = Arc::new(Mutex::new(Vec::new()));
         let (idling, mut idles) = mpsc::unbounded_channel();
         let (imap, push) = start_imap(commands.clone(), idling).await;
+        let imap_tunnels = Arc::new(AtomicUsize::new(0));
+        let gmail_port = start_gmail(gmail.clone()).await;
+        let proxy = start_proxy(gmail_port, imap, imap_tunnels.clone()).await;
         let dir = tempfile::tempdir().unwrap();
-        let core = start_core(dir.path(), start_gmail(gmail.clone()).await, imap).await;
+        let core = start_core(dir.path(), proxy).await;
         sync(&core).await;
         assert_eq!(subjects(&core, View::Drafts).await, ["holiday"]);
 
@@ -242,7 +297,9 @@ fn an_idle_push_brings_new_gmail_mail_without_a_check() {
         tokio::time::sleep(Duration::from_secs(8)).await;
         assert_eq!(history_reads(&gmail), before + 2, "{:?}", requests(&gmail));
 
-        // A push does not end a wait that Gmail asked for.
+        // A push does not end a wait after Gmail said that the account sent
+        // too many requests, also when Gmail named no time and the account
+        // chose the wait.
         gmail.lock().unwrap().limited = true;
         let before = requests(&gmail).len();
         push.send("* 4 EXISTS".into()).unwrap();
@@ -258,6 +315,26 @@ fn an_idle_push_brings_new_gmail_mail_without_a_check() {
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert_eq!(requests(&gmail), before);
 
+        // When the account needs a new sign-in, the connection closes and
+        // stays closed. "Sync now" ends the wait that the account chose.
+        {
+            let mut gmail = gmail.lock().unwrap();
+            gmail.limited = false;
+            gmail.unauthorized = true;
+        }
+        let refused = core.sync_accounts(Some(&[1])).await;
+        assert!(refused.is_err(), "{:?}", requests(&gmail));
+        let closed = tokio::time::timeout(Duration::from_secs(15), async {
+            while commands.lock().unwrap().last().map(String::as_str) != Some("LOGOUT") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        closed
+            .await
+            .unwrap_or_else(|_| panic!("no LOGOUT: {:?}", commands.lock().unwrap()));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(imap_tunnels.load(Ordering::SeqCst), 1);
+
         // The connection only waited: it never read or changed mail.
         let commands = commands.lock().unwrap().clone();
         for command in &commands {
@@ -269,7 +346,8 @@ fn an_idle_push_brings_new_gmail_mail_without_a_check() {
                     "ID",
                     "EXAMINE",
                     "IDLE",
-                    "DONE"
+                    "DONE",
+                    "LOGOUT"
                 ]
                 .contains(&verb),
                 "{command} in {commands:?}"

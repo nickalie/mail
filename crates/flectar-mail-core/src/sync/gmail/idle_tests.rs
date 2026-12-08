@@ -214,10 +214,15 @@ impl Signal {
             .unwrap();
         config.email = "me@gmail.example".into();
         config.username = "me@gmail.example".into();
+        // The signal ignores the servers that the account stores.
         config.incoming_host = "127.0.0.1".into();
-        config.incoming_port = server.port;
-        config.settings.connection.trusted_certificate_pem = CERT.into();
+        config.incoming_port = 1;
         change(&mut config.settings);
+        let endpoint = Endpoint {
+            host: "127.0.0.1",
+            port: server.port,
+            trusted_certificate_pem: CERT,
+        };
         let (settings, settings_rx) = watch::channel(config.settings.clone());
         let (signed_in, signed_in_rx) = watch::channel(signed_in);
         let (wake, wakes) = mpsc::channel(8);
@@ -225,7 +230,14 @@ impl Signal {
             wake,
             signed_in: signed_in_rx,
         };
-        let task = tokio::spawn(run_with(ctx.clone(), config, settings_rx, actor, timing));
+        let task = tokio::spawn(run_with(
+            ctx.clone(),
+            config,
+            settings_rx,
+            actor,
+            endpoint,
+            timing,
+        ));
         Self {
             _dir: dir,
             ctx,
@@ -297,7 +309,13 @@ async fn new_mail_in_the_inbox_wakes_the_sync_once() {
 #[tokio::test]
 async fn a_burst_of_changes_wakes_the_sync_once() {
     let server = Server::start(false).await;
-    let mut signal = Signal::start(&server, |_| {}).await;
+    // A long debounce, so that a slow computer still sends the three pushes
+    // before it ends.
+    let timing = Timing {
+        debounce: Duration::from_secs(3),
+        ..FAST
+    };
+    let mut signal = Signal::start_with(&server, |_| {}, true, timing).await;
     server.idling(1).await;
 
     // New mail, a message deleted and one read elsewhere, 100 ms apart.
@@ -308,7 +326,7 @@ async fn a_burst_of_changes_wakes_the_sync_once() {
         server.idling(nth + 1).await;
         server.send(push);
     }
-    assert_eq!(signal.wakes_in(Duration::from_secs(2)).await, 1);
+    assert_eq!(signal.wakes_in(Duration::from_secs(5)).await, 1);
     assert_read_only(&server.commands());
     signal.task.abort();
 }
@@ -475,8 +493,10 @@ fn waits_after_failures_grow_to_a_limit() {
     assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
     // IDLE starts again before servers may end it.
     assert!(TIMING.renew < Duration::from_secs(29 * 60));
-    for _ in 0..100 {
-        let wait = spread(Duration::from_secs(100));
-        assert!((75..=125).contains(&wait.as_secs()), "{wait:?}");
-    }
+}
+
+#[test]
+fn only_gmail_s_own_server_receives_the_token() {
+    assert_eq!((GMAIL.host, GMAIL.port), ("imap.gmail.com", 993));
+    assert_eq!(GMAIL.trusted_certificate_pem, "");
 }
