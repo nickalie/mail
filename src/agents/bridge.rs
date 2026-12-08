@@ -2015,18 +2015,7 @@ mod tests {
         let mut host = DraftingHost::start(profile.path()).await;
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
         let id = attachment_id(&mut host, message_id).await;
-        // A folder of the system, such as /usr/bin, that is not hidden.
-        let programs = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .find(|folder| {
-                folder.is_absolute()
-                    && folder.is_dir()
-                    && !folder.components().any(|part| {
-                        let part = part.as_os_str().to_string_lossy().to_lowercase();
-                        part.starts_with('.')
-                            || ["appdata", "programdata", "library"].contains(&part.as_str())
-                    })
-            })
-            .expect("PATH has a folder of the system");
+        let programs = folder_on_path();
         let path = programs.join("flectar-invoice-7f3a.pdf");
         let error = host
             .call(
@@ -2037,6 +2026,70 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("folders on PATH"), "{programs:?}: {error}");
         assert!(!path.exists());
+    }
+
+    /// A folder of the system on PATH, such as /usr/bin, that is not hidden.
+    fn folder_on_path() -> std::path::PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .find(|folder| {
+                folder.is_absolute()
+                    && folder.is_dir()
+                    && !folder.components().any(|part| {
+                        let part = part.as_os_str().to_string_lossy().to_lowercase();
+                        part.starts_with('.')
+                            || ["appdata", "programdata", "library"].contains(&part.as_str())
+                    })
+            })
+            .expect("PATH has a folder of the system")
+    }
+
+    /// An agent types a folder of the user that is a link to a folder where
+    /// the system starts programs. The app examines the folder that the link
+    /// goes to, and makes no file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn links_to_folders_that_start_programs_get_no_file() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
+        let id = attachment_id(&mut host, message_id).await;
+        let name = "flectar-invoice-7f3a.pdf";
+        let mut cases = vec![(folder_on_path(), "bills", "folders on PATH")];
+        #[cfg(linux_desktop)]
+        {
+            // The system folder of the programs that start when a user signs in.
+            let autostart = std::path::PathBuf::from("/etc/xdg/autostart");
+            if autostart.is_dir() {
+                cases.push((autostart, "startup", "autostart folders"));
+            } else {
+                eprintln!("{autostart:?} is not on this computer, so it is not examined.");
+            }
+        }
+        for (target, link, reason) in cases {
+            std::os::unix::fs::symlink(&target, archive.path().join(link)).unwrap();
+            let before = names_in(&target);
+            for path in [archive.path().join(link).join(name), target.join(name)] {
+                let error = host
+                    .call(
+                        "save_attachment",
+                        json!({ "message_id": message_id, "attachment_id": id, "path": path }),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(error.contains(reason), "{path:?}: {error}");
+                let activity = host.core.agent_activity(1).await.unwrap();
+                assert_eq!(
+                    activity[0].outcome,
+                    flectar_mail_core::models::AgentOutcome::Refused
+                );
+            }
+            assert_eq!(names_in(&target), before, "{target:?}");
+        }
+        // The folder of the user holds only the links.
+        let mut links = names_in(archive.path());
+        links.retain(|link| link != "bills" && link != "startup");
+        assert!(links.is_empty(), "{links:?}");
     }
 
     fn base64(bytes: &[u8]) -> String {
