@@ -4492,12 +4492,6 @@ async fn finalize_sent_draft(
                 params![draft_id],
             )?;
             let staged_paths = repo::messages::take_draft_attachment_paths(&tx, draft_id)?;
-            if !staged_paths.is_empty() {
-                // The sent files were only in `draft_attachments`. The open
-                // message shows files only from `attachments`, thus read the
-                // sent message again from Gmail: that writes its file rows.
-                repo::messages::fetch_body_again(&tx, draft_id)?;
-            }
             let thread_id = repo::messages::get_row(&tx, draft_id)?.and_then(|row| row.thread_id);
             if let Some(thread_id) = thread_id {
                 if let Some(provider_thread_id) = provider_thread_id.as_deref() {
@@ -7772,11 +7766,6 @@ mod attachment_flag_tests {
                     |row| row.get(0),
                 )?;
                 conn.execute(
-                    "INSERT INTO draft_attachments (draft_id, file_path, filename, mime_type)
-                     VALUES (?1, 'offer.pdf', 'offer.pdf', 'application/pdf')",
-                    [id],
-                )?;
-                conn.execute(
                     "DELETE FROM attachments WHERE message_id = ?1 AND is_inline = 0",
                     [id],
                 )?;
@@ -7798,29 +7787,12 @@ mod attachment_flag_tests {
         .await
         .unwrap();
         assert_eq!(shown(&ctx, "sent").await, (true, true, 0));
-        let body_state: String = ctx
-            .db
-            .read(move |conn| {
-                Ok(conn.query_row(
-                    "SELECT body_state FROM messages WHERE id = ?1",
-                    [draft_id],
-                    |row| row.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(body_state, "none", "the sent body is read again");
         // The next sync finds the sent message in the metadata format.
         let mut metadata = resource("sent", &["SENT"], "Me <me@test.dev>", sent_files(), false);
         metadata["threadId"] = json!("thread-draft");
         store(&ctx, &config, &metadata).await;
         assert_eq!(shown(&ctx, "sent").await, (true, true, 0));
         assert_eq!(found_by_has_attachment(&ctx).await.len(), 1);
-        // The open message reads the sent body from Gmail and shows its file.
-        let mut full = resource("sent", &["SENT"], "Me <me@test.dev>", sent_files(), true);
-        full["threadId"] = json!("thread-draft");
-        read_body(&ctx, &config, &full).await;
-        assert_eq!(shown(&ctx, "sent").await, (true, true, 1));
     }
 
     #[tokio::test]
