@@ -484,18 +484,6 @@ pub async fn protect_draft(
     raw: Vec<u8>,
     recipients: Vec<Address>,
 ) -> Result<Vec<u8>> {
-    let (raw, _) = protect_draft_telling(db, account_id, draft_id, raw, recipients).await?;
-    Ok(raw)
-}
-
-/// [`protect_draft`], and whether it encrypted the MIME.
-pub(crate) async fn protect_draft_telling(
-    db: &Db,
-    account_id: i64,
-    draft_id: i64,
-    raw: Vec<u8>,
-    recipients: Vec<Address>,
-) -> Result<(Vec<u8>, bool)> {
     let (policy, sender) = db.read(move |conn| {
         let config = repo::accounts::get_config(conn, account_id)?.ok_or_else(|| error("Account not found"))?;
         use rusqlite::OptionalExtension;
@@ -507,12 +495,11 @@ pub(crate) async fn protect_draft_telling(
         Ok((policy, config.email))
     }).await?;
     if !policy.enabled() {
-        return Ok((raw, false));
+        return Ok(raw);
     }
-    let raw = Gpg::default()
+    Gpg::default()
         .protect(&raw, &policy, &sender, &recipients)
-        .await?;
-    Ok((raw, policy.require_encryption))
+        .await
 }
 
 impl Core {

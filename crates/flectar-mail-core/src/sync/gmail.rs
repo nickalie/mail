@@ -3879,8 +3879,8 @@ async fn sync_inbox_count(ctx: &SyncCtx, account_id: i64, api: &GmailApi) -> Res
 
 struct PreparedDraft {
     raw: Vec<u8>,
-    /// The MIME before encryption, when mail security encrypted it into
-    /// `raw`. The sent copy of the draft keeps it.
+    /// The MIME before mail security signed or encrypted it into `raw`,
+    /// if it did. The sent copy of the draft keeps it.
     plaintext: Option<Vec<u8>>,
     message_id: String,
     provider_thread_id: Option<String>,
@@ -4073,15 +4073,10 @@ async fn prepare_draft(
         .collect();
     let (message_id, raw) = crate::mime::build_message_owned(outgoing)?;
     let mime = raw.clone();
-    let (raw, encrypted) = crate::mail_security::protect_draft_telling(
-        &ctx.db,
-        config.id,
-        draft_id,
-        raw,
-        security_recipients,
-    )
-    .await?;
-    let plaintext = encrypted.then_some(mime);
+    let raw =
+        crate::mail_security::protect_draft(&ctx.db, config.id, draft_id, raw, security_recipients)
+            .await?;
+    let plaintext = (raw != mime).then_some(mime);
     let bare_message_id = message_id.trim_matches(['<', '>']).to_owned();
     if stored_message_id.as_deref() != Some(bare_message_id.as_str()) {
         let stable_id = bare_message_id.clone();
@@ -4464,7 +4459,7 @@ fn shared_version(draft: &Value, shared: Option<&str>) -> Result<()> {
 }
 
 /// Record draft `draft_id` as the message `sent` that went out. `plaintext`
-/// is the MIME that the send built and then encrypted, if it did.
+/// is the MIME that the send built and then signed or encrypted, if it did.
 async fn finalize_sent_draft(
     ctx: &SyncCtx,
     config: &AccountConfig,
@@ -4484,8 +4479,8 @@ async fn finalize_sent_draft(
     // The body of the draft has no parts for its staged files, and the parts
     // it has are those of the draft on Gmail. Gmail's copy has the files,
     // thus the body is read again from it, by the body walk or an open.
-    // No read decrypts an encrypted copy: that sent copy keeps the MIME
-    // that the send built, with its files.
+    // No read unwraps a signed or encrypted copy: that sent copy keeps the
+    // MIME that the send built, with its files.
     let read_again = plaintext.is_none();
     let built = match plaintext.map(|mime| (crate::sync::ingest::parse_or_text(&mime), mime)) {
         Some((parsed, mime)) if !parsed.attachments.is_empty() => {
@@ -5984,9 +5979,10 @@ mod tests {
     }
 
     /// A sent draft with files is read again from Gmail's copy, but one
-    /// that its send encrypted keeps the plaintext MIME, with its files.
+    /// that its send signed or encrypted keeps the plaintext MIME, with its
+    /// files.
     #[tokio::test]
-    async fn an_encrypted_sent_draft_keeps_its_files() {
+    async fn a_protected_sent_draft_keeps_its_files() {
         let (_dir, ctx, config) = gmail_account().await;
         ctx.db
             .write(|conn| {
