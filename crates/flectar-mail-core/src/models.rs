@@ -3872,6 +3872,8 @@ pub struct AgentAccess {
     /// Attach files from the user's computer to the drafts that agents
     /// write. Settings saved before this switch existed read it as off.
     pub can_attach_files: bool,
+    /// Save the attachments of messages as new files on this computer.
+    pub can_save_attachments: bool,
     /// Mark messages read or unread, flagged or not.
     pub can_mark: bool,
     /// Move messages between folders, to the archive or to the trash.
@@ -4692,5 +4694,21 @@ mod tests {
             normalized_workspace_list_pane_width(i64::MAX),
             MAX_WORKSPACE_LIST_PANE_WIDTH
         );
+    }
+
+    /// Settings saved before agents could save attachments keep them off.
+    #[test]
+    fn saving_attachments_is_off_until_the_user_turns_it_on() {
+        assert!(!AgentAccess::default().can_save_attachments);
+        let saved: AgentAccess =
+            serde_json::from_str(r#"{"enabled":true,"canWriteDrafts":true}"#).unwrap();
+        assert!(saved.enabled && saved.can_write_drafts);
+        assert!(!saved.can_save_attachments);
+        let on = AgentAccess {
+            can_save_attachments: true,
+            ..AgentAccess::default()
+        };
+        let text = serde_json::to_string(&on).unwrap();
+        assert!(text.contains(r#""canSaveAttachments":true"#), "{text}");
     }
 }

@@ -4363,8 +4363,7 @@ msgstr ""
 #: ui/components/agent-access-page.slint:81
 msgid ""
 "Agents can read the accounts and folders you choose, your contacts and your "
-"calendars, and save attachments on your computer. They can do nothing more "
-"unless you allow it below."
+"calendars. They can do nothing more unless you allow it below."
 msgstr ""
 
 #: ui/components/agent-access-page.slint:93
@@ -4416,90 +4415,101 @@ msgid ""
 msgstr ""
 
 #: ui/components/agent-access-page.slint:202
-msgid "Mark messages"
+msgid "Save attachments"
 msgstr ""
 
 #: ui/components/agent-access-page.slint:203
-msgid "Agents can mark messages read or unread, and flag them."
+msgid ""
+"Agents can save the files attached to messages as new files on your "
+"computer. They never replace a file, and never save in hidden folders or in "
+"folders that start programs."
 msgstr ""
 
 #: ui/components/agent-access-page.slint:212
-msgid "Move messages"
+msgid "Mark messages"
 msgstr ""
 
 #: ui/components/agent-access-page.slint:213
+msgid "Agents can mark messages read or unread, and flag them."
+msgstr ""
+
+#: ui/components/agent-access-page.slint:222
+msgid "Move messages"
+msgstr ""
+
+#: ui/components/agent-access-page.slint:223
 msgid ""
 "Agents can move messages to the archive, to Trash or to other folders. They "
 "can't delete anything for good."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:222
+#: ui/components/agent-access-page.slint:232
 msgid "Label messages"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:223
+#: ui/components/agent-access-page.slint:233
 msgid "Agents can add your labels to messages and take them off."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:232
+#: ui/components/agent-access-page.slint:242
 msgid "Ask to send"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:233
+#: ui/components/agent-access-page.slint:243
 msgid ""
 "Agents can ask to send a draft. It opens for you to check, and only you can "
 "send it."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:242
+#: ui/components/agent-access-page.slint:252
 msgid "Connect an app"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:248
+#: ui/components/agent-access-page.slint:258
 msgid "App"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:249
+#: ui/components/agent-access-page.slint:259
 msgid "The app that runs your agent."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:280
+#: ui/components/agent-access-page.slint:290
 msgid "Setup for the chosen app"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:289
-#: ui/components/agent-access-page.slint:289
-#: ui/components/agent-access-page.slint:289 ui/device-sync.slint:1225
-#: ui/components/agent-access-page.slint:289 ui/device-sync.slint:1225
+#: ui/components/agent-access-page.slint:299
+#: ui/components/agent-access-page.slint:299
+#: ui/components/agent-access-page.slint:299 ui/device-sync.slint:1225
+#: ui/components/agent-access-page.slint:299 ui/device-sync.slint:1225
 msgid "Copy"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:311
+#: ui/components/agent-access-page.slint:321
 msgid "Recent activity"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:318
+#: ui/components/agent-access-page.slint:328
 msgid "No agent has read your mail yet."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:360
-#: ui/components/agent-access-page.slint:360
+#: ui/components/agent-access-page.slint:370
+#: ui/components/agent-access-page.slint:370
 msgid "Undo"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:364
+#: ui/components/agent-access-page.slint:374
 msgid "Undone"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:377
+#: ui/components/agent-access-page.slint:387
 msgid "You can undo what agents change for a week."
 msgstr ""
 
-#: ui/components/agent-access-page.slint:386
+#: ui/components/agent-access-page.slint:396
 msgid "Clear activity"
 msgstr ""
 
-#: ui/components/agent-access-page.slint:394
+#: ui/components/agent-access-page.slint:404
 msgid ""
 "What a message says comes from its sender. A well-behaved agent treats it as "
 "data, but no agent is immune to instructions hidden in mail, so give agents "

@@ -17,13 +17,6 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The text that the Flatpak adds when it does not find a file.
-pub(super) const SANDBOXED: &str = if cfg!(feature = "flatpak") {
-    " Flectar Mail runs in a sandbox, and sees only the folders the user shares with it."
-} else {
-    ""
-};
-
 const ATTACHING_OFF: &str = "Attaching files is off. The user can turn on Attach files in \
 Flectar Mail, in Settings, AI agents.";
 const APP_DATA: &str = "Agents can't attach the files Flectar Mail keeps its own data in.";
