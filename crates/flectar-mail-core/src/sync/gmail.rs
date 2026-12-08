@@ -2540,11 +2540,12 @@ async fn store_resources(
                     if let Some(old_thread) = existing.thread_id.filter(|id| *id != thread_id) {
                         old_threads.push(old_thread);
                     }
-                    // The metadata format that sync reads gives no files, and
-                    // a Gmail message does not change. Thus the flag never
-                    // goes down here: when the body is stored, its files
-                    // decide it, as they do for the open message. A draft
-                    // keeps the flag that the files of the composer gave it.
+                    // A Gmail message does not change, but the metadata
+                    // format that sync reads gives no files. Thus the flag
+                    // never goes down here. The stored file rows of the body
+                    // can set it. A message that the user sent from Flectar
+                    // keeps its flag without rows: its files were in
+                    // `draft_attachments`.
                     tx.execute(
                         "UPDATE messages SET
                              thread_id = ?2, folder_id = ?3, uid = NULL,
@@ -2553,12 +2554,11 @@ async fn store_resources(
                              bcc_json = ?10, date = ?11, internal_date = ?12,
                              is_read = ?13, is_starred = ?14, is_draft = ?15,
                              is_outgoing = ?16, is_automated = ?17,
-                             has_attachments = CASE
-                                 WHEN body_state = 'cached' AND is_draft = 0
-                                 THEN EXISTS (SELECT 1 FROM attachments
-                                              WHERE message_id = ?1 AND is_inline = 0)
-                                 ELSE MAX(has_attachments, ?18)
-                             END,
+                             has_attachments = MAX(
+                                 has_attachments, ?18,
+                                 EXISTS (SELECT 1 FROM attachments
+                                         WHERE message_id = ?1 AND is_inline = 0)
+                             ),
                              size = ?19, snippet = ?20,
                              list_unsubscribe = ?21, list_unsubscribe_post = ?22,
                              sender_addr = ?23, sender_verification = ?24,
@@ -7747,6 +7747,52 @@ mod attachment_flag_tests {
             found,
             ["Documents inline", "Documents offer", "Documents office"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_from_flectar_keeps_its_paperclip() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let draft = resource("draft", &["DRAFT"], "Me <me@test.dev>", sent_files(), true);
+        store(&ctx, &config, &draft).await;
+        read_body(&ctx, &config, &draft).await;
+        // The composer saves the draft: its files go to `draft_attachments`,
+        // and the file rows that sync stored go away.
+        let draft_id = ctx
+            .db
+            .write(|conn| {
+                let id: i64 = conn.query_row(
+                    "SELECT id FROM messages WHERE gm_msgid = 'draft'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "DELETE FROM attachments WHERE message_id = ?1 AND is_inline = 0",
+                    [id],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET has_attachments = 1 WHERE id = ?1",
+                    [id],
+                )?;
+                Ok(id)
+            })
+            .await
+            .unwrap();
+        finalize_sent_draft(
+            &ctx,
+            &config,
+            draft_id,
+            json!({"id": "sent", "threadId": "thread-draft"}),
+            "<sent@test.dev>",
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown(&ctx, "sent").await, (true, true, 0));
+        // The next sync finds the sent message in the metadata format.
+        let mut metadata = resource("sent", &["SENT"], "Me <me@test.dev>", sent_files(), false);
+        metadata["threadId"] = json!("thread-draft");
+        store(&ctx, &config, &metadata).await;
+        assert_eq!(shown(&ctx, "sent").await, (true, true, 0));
+        assert_eq!(found_by_has_attachment(&ctx).await.len(), 1);
     }
 
     #[tokio::test]
