@@ -13,6 +13,7 @@ use flectar_mail_core::accounts::credentials::{
 use flectar_mail_core::config::Paths;
 use flectar_mail_core::models::{View, now_ms};
 use flectar_mail_core::net::proxy;
+use mail_parser::{Message, MimeHeaders};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +43,8 @@ pub struct Draft {
 }
 
 /// The drafts on Gmail, and the ones that changed, in order. The id of a draft
-/// is its first subject, and also the id of its thread.
+/// is its first subject, and also the id of its thread. A sent draft stays,
+/// with the label SENT in place of DRAFT.
 #[derive(Default)]
 pub struct Gmail {
     pub drafts: BTreeMap<String, Draft>,
@@ -68,25 +70,43 @@ impl Gmail {
         found.map(|(id, _)| id.clone())
     }
 
-    fn message(&self, id: &str) -> Value {
+    /// The message of draft `id`. In the `full` format, its parts are those
+    /// of its MIME, as Gmail gives them.
+    fn message(&self, id: &str, full: bool) -> Value {
         let draft = &self.drafts[id];
         let mail = mail_parser::MessageParser::default()
             .parse(&draft.mime)
             .unwrap();
-        let headers = mail
-            .headers_raw()
-            .map(|(name, value)| json!({"name": name, "value": value.trim()}))
-            .collect::<Vec<_>>();
-        let text = mail.body_text(0).unwrap();
-        json!({
-            "id": draft.message, "threadId": id, "labelIds": draft.labels,
-            "internalDate": now_ms().to_string(),
-            "payload": {
+        let payload = if full {
+            part(&mail, 0, "", &mut Vec::new())
+        } else {
+            let headers = mail
+                .headers_raw()
+                .map(|(name, value)| json!({"name": name, "value": value.trim()}))
+                .collect::<Vec<_>>();
+            let text = mail.body_text(0).unwrap();
+            json!({
                 "mimeType": "text/plain",
                 "headers": headers,
                 "body": {"size": text.len(), "data": URL_SAFE_NO_PAD.encode(text.as_bytes())},
-            },
+            })
+        };
+        json!({
+            "id": draft.message, "threadId": id, "labelIds": draft.labels,
+            "internalDate": now_ms().to_string(),
+            "payload": payload,
         })
+    }
+
+    /// The file `attachment` of draft `id`.
+    fn file(&self, id: &str, attachment: &str) -> Option<Vec<u8>> {
+        let mime = &self.drafts[id].mime;
+        let mail = mail_parser::MessageParser::default().parse(mime).unwrap();
+        let mut files = Vec::new();
+        part(&mail, 0, "", &mut files);
+        files
+            .into_iter()
+            .find_map(|(name, bytes)| (name == attachment).then_some(bytes))
     }
 
     fn history_id(&self) -> String {
@@ -103,7 +123,9 @@ impl Gmail {
         let parts = path.split('/').collect::<Vec<_>>();
         let missing = (404, json!({"error": {"message": target}}));
         // A request names a message by its id, which a new version changes.
+        let full = query.split('&').any(|pair| pair == "format=full");
         let draft = match parts.as_slice() {
+            ["drafts", "send"] => String::new(),
             ["messages", message, ..] => match self.draft_of(message) {
                 Some(id) => id,
                 None => return missing,
@@ -133,8 +155,16 @@ impl Gmail {
                     .map(|draft| json!({"id": draft.message}))
                     .collect::<Vec<_>>()
             }),
-            ("GET", ["messages", _]) => self.message(&draft),
-            ("GET", ["threads", id]) => json!({"id": id, "messages": [self.message(id)]}),
+            ("GET", ["messages", _]) => self.message(&draft, full),
+            ("GET", ["messages", _, "attachments", attachment]) => {
+                match self.file(&draft, attachment) {
+                    Some(bytes) => json!({
+                        "size": bytes.len(), "data": URL_SAFE_NO_PAD.encode(bytes),
+                    }),
+                    None => return missing,
+                }
+            }
+            ("GET", ["threads", id]) => json!({"id": id, "messages": [self.message(id, full)]}),
             ("POST", ["drafts"]) | ("PUT", ["drafts", _]) => {
                 let body: Value = serde_json::from_str(body).unwrap();
                 let raw = body["message"]["raw"].as_str().unwrap();
@@ -148,8 +178,24 @@ impl Gmail {
                 self.write(&id, &mime);
                 json!({"id": id, "message": {"id": self.drafts[&id].message, "threadId": id}})
             }
+            // Gmail sends a draft as it is, and the draft is gone.
+            ("POST", ["drafts", "send"]) => {
+                let body: Value = serde_json::from_str(body).unwrap();
+                let id = body["id"].as_str().unwrap();
+                if !self
+                    .drafts
+                    .get(id)
+                    .is_some_and(|draft| draft.labels.contains("DRAFT"))
+                {
+                    return missing;
+                }
+                self.change(id, &["SENT"], &["DRAFT"]);
+                let draft = &self.drafts[id];
+                json!({"id": draft.message, "threadId": id, "labelIds": draft.labels})
+            }
             ("GET", ["drafts"]) => json!({
                 "drafts": self.drafts.iter()
+                    .filter(|(_, draft)| draft.labels.contains("DRAFT"))
                     .map(|(id, draft)| json!({"id": id, "message": {"id": draft.message}}))
                     .collect::<Vec<_>>()
             }),
@@ -194,6 +240,56 @@ impl Gmail {
         labels.retain(|label| !remove.contains(&label.as_str()));
         self.history.push(id.to_owned());
     }
+}
+
+/// Part `id` of `mail`, numbered `part_id`, as Gmail's full format gives it:
+/// text comes inline, and each file is an attachment to download. The files
+/// go into `files`, by their attachment ids.
+fn part(mail: &Message, id: u32, part_id: &str, files: &mut Vec<(String, Vec<u8>)>) -> Value {
+    let part = &mail.parts[id as usize];
+    let raw = mail.raw_message();
+    let head = &raw[part.raw_header_offset() as usize..part.raw_body_offset() as usize];
+    let mut headers = Vec::<(String, String)>::new();
+    for line in String::from_utf8_lossy(head).lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some((_, value)) = headers.last_mut() {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.to_owned(), value.trim().to_owned()));
+        }
+    }
+    let mime_type = part.content_type().map_or("text/plain".to_owned(), |kind| {
+        let subtype = kind.subtype().unwrap_or_default();
+        format!("{}/{subtype}", kind.ctype()).to_ascii_lowercase()
+    });
+    let filename = part.attachment_name().unwrap_or_default();
+    let mut value = json!({
+        "partId": part_id, "mimeType": mime_type, "filename": filename,
+        "headers": headers.iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect::<Vec<_>>(),
+    });
+    let bytes = part.contents();
+    if let Some(children) = part.sub_parts() {
+        let children = children.iter().enumerate().map(|(index, child)| {
+            let child_id = match part_id {
+                "" => index.to_string(),
+                _ => format!("{part_id}.{index}"),
+            };
+            self::part(mail, *child, &child_id, files)
+        });
+        value["parts"] = children.collect();
+        value["body"] = json!({"size": 0});
+    } else if filename.is_empty() {
+        value["body"] = json!({"size": bytes.len(), "data": URL_SAFE_NO_PAD.encode(bytes)});
+    } else {
+        let attachment = format!("file-{part_id}");
+        value["body"] = json!({"size": bytes.len(), "attachmentId": attachment});
+        files.push((attachment, bytes.to_vec()));
+    }
+    value
 }
 
 /// The lines of an HTTP head, without the blank one, and its body.

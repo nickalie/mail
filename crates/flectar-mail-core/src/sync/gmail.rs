@@ -4484,6 +4484,19 @@ async fn finalize_sent_draft(
                 params![draft_id],
             )?;
             let staged_paths = repo::messages::take_draft_attachment_paths(&tx, draft_id)?;
+            // The body here is the draft's: it has no parts for the files
+            // that went out, and the parts it has are those of the draft on
+            // Gmail. Gmail's copy of the sent message has its files, thus
+            // the body is read again from it, by the body walk or an open.
+            let had_files = !staged_paths.is_empty()
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id = ?1)",
+                    params![draft_id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+            if had_files {
+                repo::messages::fetch_body_again(&tx, draft_id)?;
+            }
             let thread_id = repo::messages::get_row(&tx, draft_id)?.and_then(|row| row.thread_id);
             if let Some(thread_id) = thread_id {
                 if let Some(provider_thread_id) = provider_thread_id.as_deref() {
