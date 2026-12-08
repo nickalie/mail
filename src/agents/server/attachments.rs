@@ -635,12 +635,18 @@ mod tests {
     #[test]
     fn the_copies_that_a_stopped_app_left_go_at_the_next_start() {
         let folder = tempfile::tempdir().unwrap();
-        // An earlier run that had the process id of this run.
-        let left = folder
-            .path()
-            .join(format!("{COPIES_PREFIX}{}.0-x1", std::process::id()));
-        std::fs::create_dir(&left).unwrap();
-        std::fs::write(left.join("0"), "plan").unwrap();
+        // Earlier runs that had the process id of this run: one with an other
+        // start time, and one with a name of the process id only. A marker of
+        // the process id only keeps the second folder, thus this test fails.
+        let pid = std::process::id();
+        let left = [
+            folder.path().join(format!("{COPIES_PREFIX}{pid}.0-x1")),
+            folder.path().join(format!("{COPIES_PREFIX}{pid}-x1")),
+        ];
+        for left in &left {
+            std::fs::create_dir(left).unwrap();
+            std::fs::write(left.join("0"), "plan").unwrap();
+        }
         let in_use = folder.path().join(format!("{}x3", copies_of_this_run()));
         std::fs::create_dir(&in_use).unwrap();
         std::fs::write(in_use.join("0"), "plan").unwrap();
@@ -649,7 +655,9 @@ mod tests {
         let file = folder.path().join(format!("{COPIES_PREFIX}file"));
         std::fs::write(&file, "plan").unwrap();
         remove_left_copies(folder.path());
-        assert!(!left.exists());
+        for left in &left {
+            assert!(!left.exists(), "{}", left.display());
+        }
         assert!(in_use.join("0").exists());
         assert!(opened.exists());
         assert!(file.exists());
