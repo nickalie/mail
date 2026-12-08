@@ -208,16 +208,10 @@ mod platform {
         path::{Component, Path, PathBuf, Prefix},
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx,
-        GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW, VOLUME_NAME_DOS,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH,
+        MoveFileExW, VOLUME_NAME_DOS,
     };
-
-    /// The bit of a reparse tag that `IsReparseTagNameSurrogate` examines.
-    /// Links and junctions have it. The folders of OneDrive and of other
-    /// file services also have a reparse tag, but without this bit.
-    const NAME_SURROGATE: u32 = 0x2000_0000;
 
     pub(super) fn open(path: &Path) -> io::Result<Folder> {
         // Without FILE_SHARE_DELETE, no program can move, delete or replace
@@ -228,7 +222,13 @@ mod platform {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        if !is_folder(attribute_tag(&handle)?) {
+        // On Windows, `is_dir` is false for a reparse point whose tag is a
+        // name surrogate (`IsReparseTagNameSurrogate`): links and junctions.
+        // The folders of OneDrive and of other Cloud Files services have a
+        // reparse tag without this bit, thus they are folders. std reads the
+        // tag only for a reparse point. Thus FAT and exFAT, which do not
+        // supply the tag, also work.
+        if !handle.metadata()?.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
                 "the path does not name a folder",
@@ -239,32 +239,6 @@ mod platform {
             _handle: handle,
             path,
         })
-    }
-
-    /// The attributes and the reparse tag of the item that `handle` opens.
-    fn attribute_tag(handle: &std::fs::File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
-        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-        // SAFETY: the handle is open, and `info` has the size that is given.
-        let done = unsafe {
-            GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
-                FileAttributeTagInfo,
-                (&raw mut info).cast(),
-                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-            )
-        };
-        if done == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(info)
-    }
-
-    /// Tells if the item is a folder and not a link or a junction to a
-    /// folder.
-    fn is_folder(info: FILE_ATTRIBUTE_TAG_INFO) -> bool {
-        info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
-            && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                || info.ReparseTag & NAME_SURROGATE == 0)
     }
 
     fn handle_path(handle: &std::fs::File) -> io::Result<PathBuf> {
@@ -368,22 +342,6 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn links_are_not_folders_but_cloud_folders_are() {
-            let item = |attributes, tag| FILE_ATTRIBUTE_TAG_INFO {
-                FileAttributes: attributes,
-                ReparseTag: tag,
-            };
-            let reparse_folder = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
-            // IO_REPARSE_TAG_SYMLINK and IO_REPARSE_TAG_MOUNT_POINT.
-            assert!(!is_folder(item(reparse_folder, 0xA000_000C)));
-            assert!(!is_folder(item(reparse_folder, 0xA000_0003)));
-            // IO_REPARSE_TAG_CLOUD_6, a folder of OneDrive.
-            assert!(is_folder(item(reparse_folder, 0x9000_601A)));
-            assert!(is_folder(item(FILE_ATTRIBUTE_DIRECTORY, 0)));
-            assert!(!is_folder(item(0, 0)));
-        }
 
         #[test]
         fn handle_paths_lose_the_verbatim_prefix() {
