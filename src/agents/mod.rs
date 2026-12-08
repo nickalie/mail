@@ -29,63 +29,7 @@ struct Lifecycle {
     runtime: Handle,
     data_dir: PathBuf,
     core: Arc<Core>,
-    gate: Gate,
     server: Option<server::AgentServer>,
-}
-
-/// Keeps the endpoint closed until the app removed the copies that an
-/// earlier run left: the removal can delete the folder of a call.
-#[derive(Default)]
-struct Gate {
-    swept: bool,
-    /// The last value that `set_enabled` got before the sweep.
-    wanted: Option<bool>,
-}
-
-impl Gate {
-    /// Gives the value to apply now for a change in Settings. Before the
-    /// sweep, it keeps the value for `swept` and gives nothing.
-    fn change(&mut self, enabled: bool) -> Option<bool> {
-        if self.swept {
-            Some(enabled)
-        } else {
-            self.wanted = Some(enabled);
-            None
-        }
-    }
-
-    /// Ends the sweep and gives the value to apply, if one is known.
-    ///
-    /// `saved` is the setting that the start task read before the sweep
-    /// ended. A change in Settings that came before this call is in
-    /// `wanted` and wins over `saved`. `wanted` can also be older than
-    /// `saved`: Settings saves a value first and then calls `set_enabled`.
-    /// In that case, the `set_enabled` call of the newer value comes after
-    /// this call and corrects the endpoint, thus it agrees with Settings.
-    fn swept(&mut self, saved: Option<bool>) -> Option<bool> {
-        self.swept = true;
-        self.wanted.take().or(saved)
-    }
-}
-
-impl Lifecycle {
-    /// Opens or closes the endpoint to match `enabled`.
-    fn apply(&mut self, enabled: bool) {
-        match (enabled, self.server.is_some()) {
-            (true, false) => {
-                match server::AgentServer::start(
-                    &self.runtime,
-                    &self.data_dir,
-                    Arc::clone(&self.core),
-                ) {
-                    Ok(server) => self.server = Some(server),
-                    Err(error) => eprintln!("Agent access couldn't open its connection: {error}"),
-                }
-            }
-            (false, true) => self.server = None,
-            _ => {}
-        }
-    }
 }
 
 static LIFECYCLE: Mutex<Option<Lifecycle>> = Mutex::new(None);
@@ -98,28 +42,20 @@ pub(crate) fn core_ready(runtime: &Handle, data_dir: &Path, core: Arc<Core>) {
             runtime: runtime.clone(),
             data_dir: data_dir.to_owned(),
             core,
-            gate: Gate::default(),
             server: None,
         });
     }
+    let copies = settings_core.agent_file_copies_dir();
+    runtime.spawn_blocking(move || server::remove_left_copies(&copies));
     runtime.spawn(async move {
-        let copies = settings_core.agent_file_copies_dir();
-        let _ = tokio::task::spawn_blocking(move || server::remove_left_copies(&copies)).await;
-        let saved = settings_core.get_settings().await;
-        if let Ok(mut lifecycle) = LIFECYCLE.lock()
-            && let Some(lifecycle) = lifecycle.as_mut()
-        {
-            let saved = saved.ok().map(|settings| settings.agent_access.enabled);
-            if let Some(enabled) = lifecycle.gate.swept(saved) {
-                lifecycle.apply(enabled);
-            }
+        if let Ok(settings) = settings_core.get_settings().await {
+            set_enabled(settings.agent_access.enabled);
         }
     });
 }
 
 /// Opens or closes the endpoint to match the access setting. The endpoint
-/// exists only while access is on. Before the removal of the left copies,
-/// this only keeps `enabled`: `core_ready` applies it after the removal.
+/// exists only while access is on.
 pub(crate) fn set_enabled(enabled: bool) {
     let Ok(mut lifecycle) = LIFECYCLE.lock() else {
         return;
@@ -127,8 +63,17 @@ pub(crate) fn set_enabled(enabled: bool) {
     let Some(lifecycle) = lifecycle.as_mut() else {
         return;
     };
-    if let Some(enabled) = lifecycle.gate.change(enabled) {
-        lifecycle.apply(enabled);
+    match (enabled, lifecycle.server.is_some()) {
+        (true, false) => match server::AgentServer::start(
+            &lifecycle.runtime,
+            &lifecycle.data_dir,
+            Arc::clone(&lifecycle.core),
+        ) {
+            Ok(server) => lifecycle.server = Some(server),
+            Err(error) => eprintln!("Agent access couldn't open its connection: {error}"),
+        },
+        (false, true) => lifecycle.server = None,
+        _ => {}
     }
 }
 
@@ -246,33 +191,6 @@ fn activity_recorded() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_change_in_settings_before_the_sweep_waits_for_it_and_wins() {
-        let mut gate = Gate::default();
-        assert_eq!(gate.change(true), None, "the endpoint stays closed");
-        assert_eq!(gate.change(false), None);
-        assert_eq!(gate.swept(Some(true)), Some(false), "the last change wins");
-    }
-
-    #[test]
-    fn without_a_change_the_sweep_applies_the_saved_setting() {
-        assert_eq!(Gate::default().swept(Some(true)), Some(true));
-        assert_eq!(
-            Gate::default().swept(None),
-            None,
-            "a failed read keeps the endpoint closed"
-        );
-    }
-
-    #[test]
-    fn a_change_after_the_sweep_applies_at_once() {
-        let mut gate = Gate::default();
-        gate.change(true);
-        gate.swept(None);
-        assert_eq!(gate.change(false), Some(false));
-        assert_eq!(gate.wanted, None, "nothing is kept for later");
-    }
 
     #[test]
     fn the_user_checks_one_draft_an_agent_asks_to_send_at_a_time() {

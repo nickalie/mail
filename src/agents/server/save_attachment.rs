@@ -172,7 +172,7 @@ async fn new_file(core: &Core, path: &str) -> Result<PathBuf, Failure> {
 
 /// Tells if `file`, in a resolved folder, is hidden or in a folder where apps
 /// keep their settings.
-pub(super) fn holds_settings(file: &Path) -> bool {
+fn holds_settings(file: &Path) -> bool {
     in_hidden_folder(file) || has_settings_name(file)
 }
 

@@ -30,6 +30,12 @@ const APP_DATA: &str = "Agents can't attach the files Flectar Mail keeps its own
 /// The start of the name of each folder of copies.
 const COPIES_PREFIX: &str = "agent-files-";
 
+/// The start of the name of the folders of copies of this run of the app. The
+/// process id keeps them apart from the folders that an earlier run left.
+fn copies_of_this_run() -> String {
+    format!("{COPIES_PREFIX}{}-", std::process::id())
+}
+
 /// The files that one call attaches.
 pub(super) struct Attached {
     /// Their names, as agents read them.
@@ -140,20 +146,22 @@ async fn copies_folder(core: &Core) -> Result<tempfile::TempDir, Failure> {
         .await
         .map_err(cant_copy)?;
     tempfile::Builder::new()
-        .prefix(COPIES_PREFIX)
+        .prefix(&copies_of_this_run())
         .tempdir_in(&folder)
         .map_err(cant_copy)
 }
 
-/// Removes the folders of copies in `folder` that the app did not remove,
-/// because it stopped before their drafts saved. Call it before agents can
-/// attach files.
+/// Removes the folders of copies in `folder` that an earlier run of the app
+/// did not remove, because it stopped before their drafts saved. The folders
+/// of this run stay, thus the removal can run at any time. A left folder with
+/// the process id of this run goes at a later start.
 pub(crate) fn remove_left_copies(folder: &Path) {
+    let this_run = copies_of_this_run();
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(COPIES_PREFIX)
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(COPIES_PREFIX)
+            && !name.starts_with(&this_run)
             && entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             let _ = std::fs::remove_dir_all(entry.path());
@@ -615,19 +623,26 @@ mod tests {
         assert!(matches!(size, Ok(10)));
     }
 
-    /// Only the folders of copies go. A copy that a draft keeps stays.
+    /// Only the folders of copies of an earlier run go. A copy that a draft
+    /// keeps stays, and so does a folder that a call of this run uses.
     #[test]
     fn the_copies_that_a_stopped_app_left_go_at_the_next_start() {
         let folder = tempfile::tempdir().unwrap();
-        let left = folder.path().join(format!("{COPIES_PREFIX}x1"));
+        let left = folder
+            .path()
+            .join(format!("{COPIES_PREFIX}{}-x1", std::process::id() + 1));
         std::fs::create_dir(&left).unwrap();
         std::fs::write(left.join("0"), "plan").unwrap();
+        let in_use = folder.path().join(format!("{}x3", copies_of_this_run()));
+        std::fs::create_dir(&in_use).unwrap();
+        std::fs::write(in_use.join("0"), "plan").unwrap();
         let opened = folder.path().join("opened-x2");
         std::fs::create_dir(&opened).unwrap();
         let file = folder.path().join(format!("{COPIES_PREFIX}file"));
         std::fs::write(&file, "plan").unwrap();
         remove_left_copies(folder.path());
         assert!(!left.exists());
+        assert!(in_use.join("0").exists());
         assert!(opened.exists());
         assert!(file.exists());
     }
