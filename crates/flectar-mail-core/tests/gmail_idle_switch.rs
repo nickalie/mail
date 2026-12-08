@@ -61,10 +61,10 @@ fn the_instant_updates_switch_of_a_gmail_account() {
         sync(&core).await;
         assert_eq!(subjects(&core, View::Drafts).await, ["holiday"]);
 
-        // New mail comes with the check at the interval (60 s, +25 % at
-        // most), with no Refresh. No IMAP connection opens meanwhile.
+        // New mail comes with the check at the interval (60 s, ±5 %, so
+        // 57–63 s), with no Refresh. No IMAP connection opens meanwhile.
         write(&gmail, "lunch");
-        shows(&core, &["holiday", "lunch"], Duration::from_secs(100)).await;
+        shows(&core, &["holiday", "lunch"], Duration::from_secs(80)).await;
         assert_eq!(imap_tunnels.load(Ordering::SeqCst), 0);
         assert!(imap.commands().is_empty(), "{:?}", imap.commands());
 
@@ -80,8 +80,10 @@ fn the_instant_updates_switch_of_a_gmail_account() {
             .expect("no IDLE after the switch went on")
             .unwrap();
         assert_eq!(imap_tunnels.load(Ordering::SeqCst), 1);
-        // Let the pass that the settings change started end.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The settings changes queued passes. This sync goes into the queue
+        // after them, and it ends only after a pass that starts after them.
+        // Thus no pass that the settings started reads "dinner".
+        sync(&core).await;
         write(&gmail, "dinner");
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(subjects(&core, View::Drafts).await, ["holiday", "lunch"]);
