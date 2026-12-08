@@ -1344,9 +1344,9 @@ mod tests {
         }
     }
 
-    /// Each refused call leaves the draft as it was, and the app keeps no
-    /// copy of a file that the call gave. A pipe next to a good file is
-    /// refused at once.
+    /// Each refused call leaves the draft as it was. The app refuses these
+    /// calls before it copies a file, thus no copy stays. A pipe next to a
+    /// good file is refused at once.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn refused_calls_leave_no_copies_and_the_draft_as_it_was() {
@@ -1375,9 +1375,11 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         symlink(&pipe, at("pipe.pdf")).unwrap();
         symlink("/", at("root")).unwrap();
-        // A path that goes up to the root folder and into /proc.
+        // A path that goes up to the root folder and into /proc. The steps
+        // up follow the real path, because the temp folder can go through a
+        // link.
         let mut up = home.path().to_path_buf();
-        for _ in 1..home.path().components().count() {
+        for _ in 1..home.path().canonicalize().unwrap().components().count() {
             up.push("..");
         }
         let up = up.join("proc").join("self").join("status");
@@ -1393,13 +1395,10 @@ mod tests {
         let before = bytes_of(&host, draft_id).await;
         let staged = names_in(&profile.path().join("draft_attachments"));
 
-        let refusals = [
+        let mut refusals = vec![
             (json!([at("shared")]), "is a link"),
             (json!([at("notes.txt"), pipe]), "isn't a regular file"),
             (json!([at("pipe.pdf")]), "is a link"),
-            (json!([up]), "closed to them"),
-            (json!([at("root/proc/self/status")]), "/proc, /sys and /dev"),
-            (json!([at("root/sys/kernel/notes")]), "/proc, /sys and /dev"),
             // The draft has 13 MB, and the two files add 13 MB.
             (
                 json!([sized("six.bin", 6), sized("seven.bin", 7)]),
@@ -1408,6 +1407,12 @@ mod tests {
             // The draft has 2 files, and the 31 files make 33.
             (json!(many), "32 attachments at most"),
         ];
+        // Other systems have no /proc and /sys to resolve into.
+        if cfg!(linux_desktop) {
+            refusals.push((json!([up]), "closed to them"));
+            refusals.push((json!([at("root/proc/self/status")]), "/proc, /sys and /dev"));
+            refusals.push((json!([at("root/sys/kernel/notes")]), "/proc, /sys and /dev"));
+        }
         for (attach, reason) in &refusals {
             let call = host.call(
                 "update_draft",
