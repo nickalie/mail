@@ -3,14 +3,19 @@
 //! use here.
 
 use super::{
-    Answer, Arguments, Changes, Failure, Scope,
-    attachments::{SANDBOXED, path_on_this_computer},
-    is_downloaded, listed_attachments, readable_message,
+    Answer, Arguments, Changes, Failure, Scope, attachments::path_on_this_computer, is_downloaded,
+    listed_attachments, readable_message, turned_off,
 };
 use crate::agents::{protocol::ANSWER_TIMEOUT, tools::MAX_PATH_CHARS};
-use flectar_mail_core::{Core, agents::is_end_to_end_encrypted, models::MessageDetail};
+use flectar_mail_core::{
+    Core,
+    agents::is_end_to_end_encrypted,
+    models::{AgentAccess, MessageDetail},
+    new_file::{Entry, Folder},
+};
 use serde_json::json;
 use std::{
+    ffi::OsString,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
@@ -19,11 +24,19 @@ use std::{
 /// The time that the app keeps free to write the file and to answer.
 const TIME_TO_SAVE: Duration = Duration::from_secs(10);
 
+/// The id of the Flatpak, if `FLATPAK_ID` does not give it.
+const FLATPAK_APP_ID: &str = "com.flectar.mail";
+
 pub(super) async fn save_attachment(
     core: &Core,
+    access: &AgentAccess,
     scope: &Scope,
     arguments: Arguments<'_>,
 ) -> Result<Answer, Failure> {
+    // This writes on the user's computer, so it has a switch of its own.
+    if !access.can_save_attachments {
+        return Err(Failure::Refused(turned_off("Saving attachments")));
+    }
     let started = Instant::now();
     let message_id = arguments.required_integer("message_id")?;
     let attachment_id = arguments.required_integer("attachment_id")?;
@@ -47,17 +60,37 @@ pub(super) async fn save_attachment(
             "The download took too long, so nothing was saved. Try again.".to_owned(),
         ));
     }
-    crate::documents::save_copy(Path::new(&cached), &destination)
+    let mut source = tokio::fs::File::open(&cached)
         .await
         .map_err(|error| {
-            Failure::Failed(format!(
-                "Flectar Mail can't save the attachment at {path}: {error}"
-            ))
-        })?;
-    let size = tokio::fs::metadata(&destination)
-        .await
-        .map_err(|error| Failure::Failed(format!("Flectar Mail can't read {path}: {error}")))?
-        .len();
+            Failure::Failed(format!("Flectar Mail can't get the attachment: {error}"))
+        })?
+        .into_std()
+        .await;
+    let typed_folder = destination.typed_folder.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        let size = destination
+            .folder
+            .save_new(&destination.name, &mut source)?;
+        // While the folder is open, no other program can move it.
+        #[cfg(windows)]
+        crate::documents::mark_of_the_web(&destination.folder.path().join(&destination.name));
+        Ok::<_, std::io::Error>(size)
+    })
+    .await
+    .map_err(|error| Failure::Failed(format!("Flectar Mail can't save the attachment: {error}")))?;
+    let size = match saved {
+        Ok(size) => size,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            return Err(already_there(path));
+        }
+        Err(error) => {
+            return Err(Failure::Failed(format!(
+                "Flectar Mail can't save the attachment at {path}: {error}{}",
+                sandbox_hint(error.kind(), &typed_folder)
+            )));
+        }
+    };
     Ok(Answer {
         text: format!("Saved the attachment at {path} ({size} bytes)."),
         structured: json!({ "path": path, "size": size }),
@@ -66,6 +99,12 @@ pub(super) async fn save_attachment(
         items: 1,
         changes: Changes::NONE,
     })
+}
+
+fn already_there(path: &str) -> Failure {
+    Failure::Failed(format!(
+        "There's already a file at {path}. Flectar Mail doesn't replace it."
+    ))
 }
 
 /// Tells if an agent that can read `message` can save this attachment of it.
@@ -98,9 +137,18 @@ fn check_attachment(message: &MessageDetail, attachment_id: i64) -> Result<(), F
     Ok(())
 }
 
+/// Where a new file goes: its folder, open, and its name.
+struct Destination {
+    folder: Folder,
+    name: OsString,
+    /// The folder as the agent typed it.
+    typed_folder: PathBuf,
+}
+
 /// The file to make at `path`, checked. Nothing is there, and its folder
-/// exists.
-async fn new_file(core: &Core, path: &str) -> Result<PathBuf, Failure> {
+/// exists. The checks examine the open folder, and the save writes in it. Thus
+/// a folder that changes to a link after the checks gets no file.
+async fn new_file(core: &Core, path: &str) -> Result<Destination, Failure> {
     if path.chars().count() > MAX_PATH_CHARS {
         return Err(Failure::Failed(format!(
             "path can hold {MAX_PATH_CHARS} characters at most."
@@ -121,53 +169,170 @@ async fn new_file(core: &Core, path: &str) -> Result<PathBuf, Failure> {
     ) else {
         return Err(names_folder());
     };
-    let no_folder = || {
+    let no_folder = |kind: ErrorKind| {
         Failure::Failed(format!(
-            "There's no folder at {}.{SANDBOXED}",
-            folder.display()
+            "There's no folder at {}.{}",
+            folder.display(),
+            sandbox_hint(kind, folder)
         ))
     };
     let resolved = match tokio::fs::canonicalize(folder).await {
         Ok(resolved) => resolved,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Err(no_folder()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(no_folder(error.kind())),
         Err(error) => return Err(unusable(error)),
     };
-    if core.keeps_file(&resolved).await {
+    let opened = {
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let folder = Folder::open(&resolved)?;
+            let entry = folder.entry(&name)?;
+            Ok::<_, std::io::Error>((
+                folder,
+                entry,
+                program_folders(|name: &str| std::env::var_os(name)),
+            ))
+        })
+        .await
+        .map_err(|error| Failure::Failed(format!("Flectar Mail can't use {path}: {error}")))?
+    };
+    let (opened, entry, programs) = match opened {
+        Ok(opened) => opened,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Err(no_folder(error.kind()));
+        }
+        Err(error) => {
+            return Err(Failure::Failed(format!(
+                "Flectar Mail can't use {path}: {error}{}",
+                sandbox_hint(error.kind(), folder)
+            )));
+        }
+    };
+    if core.keeps_file(opened.path()).await {
         return Err(Failure::Refused(
             "Agents can't save files in the folders Flectar Mail keeps its own data in.".to_owned(),
         ));
     }
     // The sender controls the file. Programs read their settings, and the
-    // system finds what it starts, in these places.
-    if holds_settings(&resolved.join(name)) {
+    // system finds what it starts, in these places. The path as typed and the
+    // path of the open folder must both pass.
+    if holds_settings(&opened.path().join(name)) || holds_settings(given) {
         return Err(Failure::Refused(format!(
             "Agents can't save files at {path}. Hidden files and folders, and folders where apps \
              keep their settings, are closed to them."
         )));
     }
-    if !tokio::fs::metadata(&resolved)
-        .await
-        .map_err(unusable)?
-        .is_dir()
+    if runs_programs(&programs, folder, opened.path()) {
+        return Err(Failure::Refused(format!(
+            "Agents can't save files at {path}. The system runs programs from folders on PATH and \
+             from autostart folders, so these are closed to them."
+        )));
+    }
+    // A link is not followed. A link to a missing file is also in the way.
+    match entry {
+        Entry::Nothing => Ok(Destination {
+            folder: opened,
+            name: name.to_owned(),
+            typed_folder: folder.to_owned(),
+        }),
+        Entry::Folder => Err(names_folder()),
+        Entry::Other => Err(already_there(path)),
+    }
+}
+
+/// The folders where the system finds programs to run: each folder on `PATH`,
+/// and the folders of the programs that start when the user signs in. `var`
+/// reads an environment variable. Each folder is there as given, and with its
+/// links resolved.
+fn program_folders(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let mut folders = var("PATH")
+        .map(|list| std::env::split_paths(&list).collect::<Vec<_>>())
+        .unwrap_or_default();
+    #[cfg(linux_desktop)]
     {
-        return Err(no_folder());
+        let config_home = var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|folder| folder.is_absolute())
+            .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".config")));
+        folders.extend(config_home.map(|folder| folder.join("autostart")));
+        let config_dirs = var("XDG_CONFIG_DIRS")
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| "/etc/xdg".into());
+        folders.extend(std::env::split_paths(&config_dirs).map(|folder| folder.join("autostart")));
+        folders.push("/etc/xdg/autostart".into());
     }
-    // Use the folder that the checks examined. The resolved paths of Windows
-    // also permit names that other programs cannot open.
-    let file = if cfg!(windows) {
-        given.to_path_buf()
+    #[cfg(target_os = "macos")]
+    {
+        folders.extend(var("HOME").map(|home| PathBuf::from(home).join("Library/LaunchAgents")));
+        folders.push("/Library/LaunchAgents".into());
+    }
+    #[cfg(windows)]
+    {
+        const STARTUP: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
+        for base in ["APPDATA", "ProgramData"] {
+            folders.extend(var(base).map(|folder| PathBuf::from(folder).join(STARTUP)));
+        }
+    }
+    folders.retain(|folder| folder.is_absolute());
+    let resolved = folders
+        .iter()
+        .filter_map(|folder| std::fs::canonicalize(folder).ok())
+        .collect::<Vec<_>>();
+    folders.extend(resolved);
+    folders
+}
+
+/// Tells if the folder of a new file, as typed or as opened, is one of
+/// `programs`.
+fn runs_programs(programs: &[PathBuf], typed: &Path, opened: &Path) -> bool {
+    let (typed, opened) = (folder_key(typed), folder_key(opened));
+    programs
+        .iter()
+        .map(|folder| folder_key(folder))
+        .any(|key| key == typed || key == opened)
+}
+
+/// A form of `folder` to compare. The folders of Windows and macOS do not
+/// tell capitals from small letters.
+fn folder_key(folder: &Path) -> String {
+    let folder = folder.components().collect::<PathBuf>();
+    let key = folder.to_string_lossy();
+    if cfg!(windows) {
+        let key = key.replace('/', "\\");
+        let key = match (key.strip_prefix(r"\\?\UNC\"), key.strip_prefix(r"\\?\")) {
+            (Some(share), _) => format!(r"\\{share}"),
+            (None, Some(path)) => path.to_owned(),
+            (None, None) => key,
+        };
+        key.trim_end_matches('\\').to_lowercase()
+    } else if cfg!(target_os = "macos") {
+        key.to_lowercase()
     } else {
-        resolved.join(name)
-    };
-    // Do not follow a link here. A link to a missing file is also in the way.
-    match tokio::fs::symlink_metadata(&file).await {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(file),
-        Err(error) => Err(unusable(error)),
-        Ok(there) if there.is_dir() => Err(names_folder()),
-        Ok(_) => Err(Failure::Failed(format!(
-            "There's already a file at {path}. Flectar Mail doesn't replace it."
-        ))),
+        key.into_owned()
     }
+}
+
+/// What the error of the Flatpak adds when the sandbox can be the cause: how
+/// the user shares `folder` with the app.
+fn sandbox_hint(kind: ErrorKind, folder: &Path) -> String {
+    let app_id = std::env::var("FLATPAK_ID").unwrap_or_else(|_| FLATPAK_APP_ID.to_owned());
+    share_hint(cfg!(feature = "flatpak"), &app_id, kind, folder)
+}
+
+fn share_hint(sandboxed: bool, app_id: &str, kind: ErrorKind, folder: &Path) -> String {
+    if !sandboxed
+        || !matches!(
+            kind,
+            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+        )
+    {
+        return String::new();
+    }
+    format!(
+        " Flectar Mail runs in a Flatpak sandbox, and can save files only in the folders that the \
+         user shares with it. To share this folder, the user can run flatpak override --user \
+         --filesystem=\"{}\" {app_id} and restart Flectar Mail, or use Flatseal.",
+        folder.display()
+    )
 }
 
 /// Tells if `file`, in a resolved folder, is hidden or in a folder where apps
@@ -225,6 +390,149 @@ fn holds_settings(file: &Path) -> bool {
 mod tests {
     use super::*;
     use flectar_mail_core::models::AttachmentMeta;
+
+    /// An environment with these variables only.
+    fn environment(variables: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> {
+        let variables = variables
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.as_os_str().to_owned()))
+            .collect::<Vec<_>>();
+        move |name| {
+            variables
+                .iter()
+                .find(|(variable, _)| variable == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn folders_on_path_are_closed_as_typed_and_as_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let tools = root.join("tools");
+        let documents = root.join("documents");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::create_dir(&documents).unwrap();
+        let list = std::env::join_paths([&tools, &root.join("missing")]).unwrap();
+        let programs = program_folders(environment(&[("PATH", Path::new(&list))]));
+        assert!(runs_programs(&programs, &tools, &tools));
+        // Another spelling of the same folder.
+        assert!(runs_programs(
+            &programs,
+            &tools.join(".").join(""),
+            &documents
+        ));
+        assert!(!runs_programs(&programs, &documents, &documents));
+        // A sub-folder runs no programs.
+        assert!(!runs_programs(
+            &programs,
+            &tools.join("bills"),
+            &tools.join("bills")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&tools, &link).unwrap();
+            // Typed through a link, the open folder is the folder on PATH.
+            assert!(runs_programs(&programs, &link, &tools));
+            // PATH names the link, and the folder is typed as it is.
+            let list = std::env::join_paths([&link]).unwrap();
+            let programs = program_folders(environment(&[("PATH", Path::new(&list))]));
+            assert!(runs_programs(&programs, &tools, &tools));
+            assert!(!runs_programs(&programs, &documents, &documents));
+        }
+    }
+
+    #[test]
+    fn autostart_folders_are_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let closed: Vec<PathBuf>;
+        #[cfg(linux_desktop)]
+        {
+            let config = root.join("config");
+            let programs = program_folders(environment(&[("XDG_CONFIG_HOME", &config)]));
+            closed = vec![config.join("autostart"), "/etc/xdg/autostart".into()];
+            assert!(!runs_programs(&programs, &config, &config));
+            let programs = program_folders(environment(&[("HOME", &root)]));
+            assert!(runs_programs(
+                &programs,
+                &root.join(".config/autostart"),
+                &root.join(".config/autostart")
+            ));
+            let programs = program_folders(environment(&[("XDG_CONFIG_HOME", &config)]));
+            for folder in &closed {
+                assert!(runs_programs(&programs, folder, folder), "{folder:?}");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let programs = program_folders(environment(&[("HOME", &root)]));
+            closed = vec![
+                root.join("Library/LaunchAgents"),
+                "/Library/LaunchAgents".into(),
+            ];
+            for folder in &closed {
+                assert!(runs_programs(&programs, folder, folder), "{folder:?}");
+            }
+            assert!(runs_programs(
+                &programs,
+                &root.join("library/launchagents"),
+                &root.join("library/launchagents")
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let programs = program_folders(environment(&[
+                ("APPDATA", &root.join("Roaming")),
+                ("ProgramData", &root.join("ProgramData")),
+            ]));
+            let startup = r"Microsoft\Windows\Start Menu\Programs\Startup";
+            closed = vec![
+                root.join("Roaming").join(startup),
+                root.join("ProgramData").join(startup),
+            ];
+            for folder in &closed {
+                assert!(runs_programs(&programs, folder, folder), "{folder:?}");
+            }
+        }
+        assert!(!closed.is_empty());
+        let documents = root.join("documents");
+        let programs = program_folders(environment(&[]));
+        assert!(!runs_programs(&programs, &documents, &documents));
+    }
+
+    #[test]
+    fn the_flatpak_says_how_to_share_a_folder() {
+        let folder = Path::new("/home/alex/Bills 2026");
+        let hint = share_hint(
+            true,
+            "com.flectar.mail",
+            ErrorKind::PermissionDenied,
+            folder,
+        );
+        assert!(
+            hint.contains(
+                r#"flatpak override --user --filesystem="/home/alex/Bills 2026" com.flectar.mail"#
+            ),
+            "{hint}"
+        );
+        assert!(hint.contains("Flatseal"), "{hint}");
+        for kind in [ErrorKind::NotFound, ErrorKind::ReadOnlyFilesystem] {
+            assert_eq!(share_hint(true, "com.flectar.mail", kind, folder), hint);
+        }
+        assert!(share_hint(true, "com.flectar.mail", ErrorKind::StorageFull, folder).is_empty());
+        assert!(
+            share_hint(
+                false,
+                "com.flectar.mail",
+                ErrorKind::PermissionDenied,
+                folder
+            )
+            .is_empty()
+        );
+    }
 
     #[test]
     fn only_listed_attachments_of_downloaded_messages_are_saved() {

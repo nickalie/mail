@@ -37,6 +37,7 @@ pub mod mime;
 pub mod models;
 pub mod net;
 mod network;
+pub mod new_file;
 pub mod oauth;
 pub mod pop3;
 mod prefetch;

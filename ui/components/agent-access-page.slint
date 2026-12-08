@@ -78,7 +78,7 @@ export component AgentAccessPage inherits VerticalLayout {
         SettingsSwitchRow {
             compact: root.compact;
             title: @tr("Let AI agents read your mail");
-            description: @tr("Agents can read the accounts and folders you choose, your contacts and your calendars, and save attachments on your computer. They can do nothing more unless you allow it below.");
+            description: @tr("Agents can read the accounts and folders you choose, your contacts and your calendars. They can do nothing more unless you allow it below.");
             checked <=> AgentAccess.enabled;
             title-color: root.body-text;
             description-color: root.faint-text;
@@ -183,6 +183,16 @@ export component AgentAccessPage inherits VerticalLayout {
                 title-color: root.body-text;
                 description-color: root.faint-text;
                 toggled(checked) => { AgentAccess.set-can-write-drafts(checked); }
+            }
+            Rectangle { height: 1px; background: root.card-border-color; }
+            SettingsSwitchRow {
+                compact: root.compact;
+                title: @tr("Save attachments");
+                description: @tr("Agents can save the files attached to messages as new files on your computer. They never replace a file, and never save in hidden folders or in folders that start programs.");
+                checked <=> AgentAccess.can-save-attachments;
+                title-color: root.body-text;
+                description-color: root.faint-text;
+                toggled(checked) => { AgentAccess.set-can-save-attachments(checked); }
             }
             Rectangle { height: 1px; background: root.card-border-color; }
             SettingsSwitchRow {

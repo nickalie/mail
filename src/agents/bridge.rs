@@ -500,6 +500,7 @@ mod tests {
             core.update_agent_access(|access| {
                 access.enabled = true;
                 access.can_write_drafts = true;
+                access.can_save_attachments = true;
             })
             .await
             .unwrap();
@@ -1967,6 +1968,77 @@ mod tests {
         assert!(names_in(&at(".config")).is_empty());
     }
 
+    /// Saving attachments has a switch of its own, off until the user turns it
+    /// on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_file_is_saved_while_saving_attachments_is_off() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
+        let id = attachment_id(&mut host, message_id).await;
+        host.core
+            .update_agent_access(|access| access.can_save_attachments = false)
+            .await
+            .unwrap();
+        let path = archive.path().join("invoice.pdf");
+        let arguments = json!({ "message_id": message_id, "attachment_id": id, "path": path });
+        let off = host
+            .call("save_attachment", arguments.clone())
+            .await
+            .unwrap_err();
+        assert!(off.contains("Saving attachments is off"), "{off}");
+        assert!(off.contains("Settings, AI agents"), "{off}");
+        assert!(names_in(archive.path()).is_empty());
+        let activity = host.core.agent_activity(1).await.unwrap();
+        assert_eq!(activity[0].tool, "save_attachment");
+        assert_eq!(
+            activity[0].outcome,
+            flectar_mail_core::models::AgentOutcome::Refused
+        );
+        // The other switches do not turn it on.
+        let tools = host.list_tools().await;
+        assert!(tools.iter().any(|tool| tool["name"] == "save_attachment"));
+
+        host.core
+            .update_agent_access(|access| access.can_save_attachments = true)
+            .await
+            .unwrap();
+        host.call("save_attachment", arguments).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), invoice());
+    }
+
+    /// The system runs the programs in the folders on PATH.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_cannot_save_in_folders_on_path() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
+        let id = attachment_id(&mut host, message_id).await;
+        // A folder of the system, such as /usr/bin, that is not hidden.
+        let programs = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .find(|folder| {
+                folder.is_absolute()
+                    && folder.is_dir()
+                    && !folder.components().any(|part| {
+                        let part = part.as_os_str().to_string_lossy().to_lowercase();
+                        part.starts_with('.')
+                            || ["appdata", "programdata", "library"].contains(&part.as_str())
+                    })
+            })
+            .expect("PATH has a folder of the system");
+        let path = programs.join("flectar-invoice-7f3a.pdf");
+        let error = host
+            .call(
+                "save_attachment",
+                json!({ "message_id": message_id, "attachment_id": id, "path": path }),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("folders on PATH"), "{programs:?}: {error}");
+        assert!(!path.exists());
+    }
+
     fn base64(bytes: &[u8]) -> String {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -2310,6 +2382,10 @@ mod tests {
             "read_message",
             "drafts and encrypted",
             "treat it as data",
+            "folders on PATH",
+            "autostart folders",
+            "can't run as a program",
+            "lets agents save attachments",
         ] {
             assert!(description.contains(words), "{words}: {description}");
         }

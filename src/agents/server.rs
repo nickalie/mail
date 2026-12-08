@@ -308,7 +308,9 @@ async fn call(
         "list_messages" => list_messages(core, &scope, arguments).await,
         "search_messages" => search_messages(core, &scope, arguments).await,
         "read_message" => read_message(core, &scope, arguments).await,
-        "save_attachment" => save_attachment::save_attachment(core, &scope, arguments).await,
+        "save_attachment" => {
+            save_attachment::save_attachment(core, access, &scope, arguments).await
+        }
         "read_conversation" => read_conversation(core, &scope, arguments).await,
         "search_contacts" => search_contacts(core, &scope, arguments).await,
         "list_events" => list_events(core, &scope, arguments).await,
