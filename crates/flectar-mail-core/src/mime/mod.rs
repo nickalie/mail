@@ -321,10 +321,15 @@ fn find_byte(bytes: &[u8], from: usize, target: u8) -> Option<usize> {
 /// attachments (no paperclip, no footer chip). An explicit disposition is
 /// authoritative; the Content-ID is only a fallback for parts that declare no
 /// disposition at all.
-pub fn part_is_inline(disposition: Option<&str>, has_content_id: bool) -> bool {
+///
+/// An `inline` part with a file name and no Content-ID is a file: the text
+/// cannot show it, and the open message lists it with the files. Some mail
+/// apps send each file so. This rule decides the paperclip, `has:attachment`
+/// and the files of the open message alike.
+pub fn part_is_inline(disposition: Option<&str>, has_content_id: bool, has_filename: bool) -> bool {
     match disposition {
         Some(value) if value.eq_ignore_ascii_case("attachment") => false,
-        Some(value) if value.eq_ignore_ascii_case("inline") => true,
+        Some(value) if value.eq_ignore_ascii_case("inline") => has_content_id || !has_filename,
         _ => has_content_id,
     }
 }
@@ -397,7 +402,11 @@ pub fn plan_bodystructure(bs: &async_imap::imap_proto::BodyStructure<'_>) -> Mim
             .is_some_and(|value| value.eq_ignore_ascii_case("attachment"))
             || filename.is_some();
         let content_id = other.id.as_ref().map(|value| normalize_cid(value));
-        let is_inline = part_is_inline(disposition, content_id.is_some());
+        let is_inline = part_is_inline(
+            disposition,
+            content_id.is_some(),
+            filename.as_deref().is_some_and(|name| !name.is_empty()),
+        );
 
         let kind = if mime_type == "text/plain" {
             Some(TextSectionKind::Plain)
@@ -1171,6 +1180,42 @@ mod selective_section_tests {
         let plan = plan_bodystructure(&structure);
         assert!(plan.attachments[0].is_inline);
         assert!(!plan.has_file_attachments());
+    }
+
+    #[test]
+    fn a_named_inline_part_without_a_content_id_is_a_file() {
+        // Some mail apps send each file as `inline; filename=...`, without a
+        // Content-ID: the text cannot show it, and the open message lists it.
+        let structure = BodyStructure::Multipart {
+            common: common("multipart", "mixed", &[], None),
+            bodies: vec![
+                text("plain", &[], None, ContentEncoding::SevenBit, 20),
+                basic(
+                    "application",
+                    "pdf",
+                    Some(("inline", "invoice-29.pdf")),
+                    None,
+                    30_000,
+                ),
+                basic(
+                    "image",
+                    "png",
+                    Some(("inline", "logo.png")),
+                    Some("<logo@office.example>"),
+                    100,
+                ),
+            ],
+            extension: None,
+        };
+        let plan = plan_bodystructure(&structure);
+        assert_eq!(
+            plan.attachments
+                .iter()
+                .map(|part| (part.filename.as_deref().unwrap_or_default(), part.is_inline))
+                .collect::<Vec<_>>(),
+            vec![("invoice-29.pdf", false), ("logo.png", true)]
+        );
+        assert!(plan.has_file_attachments());
     }
 
     #[test]
@@ -3690,7 +3735,11 @@ fn collect_attachments(
             calendars.push(String::from_utf8_lossy(part.contents()).into_owned());
         }
         let content_id = part.content_id().map(|s| s.to_string());
-        let is_inline = part_is_inline(embedded::disposition(part), content_id.is_some());
+        let is_inline = part_is_inline(
+            embedded::disposition(part),
+            content_id.is_some(),
+            part.attachment_name().is_some_and(|name| !name.is_empty()),
+        );
         let inner = part.message();
         // A message without a name of its own is named by its subject.
         let filename = part.attachment_name().map(|s| s.to_string()).or_else(|| {
@@ -4955,6 +5004,14 @@ mod tests {
         let parsed = parse_message(raw).unwrap();
         assert_eq!(parsed.attachments.len(), 1);
         assert!(parsed.attachments[0].is_inline);
+    }
+
+    #[test]
+    fn named_inline_file_without_content_id_is_not_inline() {
+        let raw = b"From: office@office.example\r\nTo: me@test.example\r\nSubject: Documents\r\nContent-Type: multipart/mixed; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nSee the files.\r\n--b1\r\nContent-Type: application/pdf; name=\"invoice-29.pdf\"\r\nContent-Disposition: inline; filename=\"invoice-29.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nAAAA\r\n--b1--\r\n";
+        let parsed = parse_message(raw).unwrap();
+        assert_eq!(parsed.attachments.len(), 1);
+        assert!(!parsed.attachments[0].is_inline);
     }
 
     #[test]
