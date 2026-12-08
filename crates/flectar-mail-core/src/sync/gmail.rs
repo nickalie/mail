@@ -3879,6 +3879,9 @@ async fn sync_inbox_count(ctx: &SyncCtx, account_id: i64, api: &GmailApi) -> Res
 
 struct PreparedDraft {
     raw: Vec<u8>,
+    /// The MIME before encryption, when mail security encrypted it into
+    /// `raw`. The sent copy of the draft keeps it.
+    plaintext: Option<Vec<u8>>,
     message_id: String,
     provider_thread_id: Option<String>,
     provider_draft_id: Option<String>,
@@ -4069,9 +4072,16 @@ async fn prepare_draft(
         .cloned()
         .collect();
     let (message_id, raw) = crate::mime::build_message_owned(outgoing)?;
-    let raw =
-        crate::mail_security::protect_draft(&ctx.db, config.id, draft_id, raw, security_recipients)
-            .await?;
+    let mime = raw.clone();
+    let (raw, encrypted) = crate::mail_security::protect_draft_telling(
+        &ctx.db,
+        config.id,
+        draft_id,
+        raw,
+        security_recipients,
+    )
+    .await?;
+    let plaintext = encrypted.then_some(mime);
     let bare_message_id = message_id.trim_matches(['<', '>']).to_owned();
     if stored_message_id.as_deref() != Some(bare_message_id.as_str()) {
         let stable_id = bare_message_id.clone();
@@ -4087,6 +4097,7 @@ async fn prepare_draft(
     }
     Ok(PreparedDraft {
         raw,
+        plaintext,
         message_id,
         provider_thread_id,
         provider_draft_id,
@@ -4251,7 +4262,15 @@ async fn send_remote_draft(
 ) -> Result<()> {
     let prepared = prepare_draft(ctx, config, api, draft_id).await?;
     if let Some(sent) = api.find_sent_by_message_id(&prepared.message_id).await? {
-        return finalize_sent_draft(ctx, config, draft_id, sent, &prepared.message_id).await;
+        return finalize_sent_draft(
+            ctx,
+            config,
+            draft_id,
+            sent,
+            &prepared.message_id,
+            prepared.plaintext,
+        )
+        .await;
     }
 
     // Always update/create the Gmail draft immediately before sending so a
@@ -4271,8 +4290,15 @@ async fn send_remote_draft(
             // therefore ambiguous: reconcile by Message-ID and wait for Gmail's
             // search index rather than creating a second outgoing message.
             if let Some(sent) = api.find_sent_by_message_id(&prepared.message_id).await? {
-                return finalize_sent_draft(ctx, config, draft_id, sent, &prepared.message_id)
-                    .await;
+                return finalize_sent_draft(
+                    ctx,
+                    config,
+                    draft_id,
+                    sent,
+                    &prepared.message_id,
+                    prepared.plaintext,
+                )
+                .await;
             }
             return Err(CoreError::Network(
                 "Gmail draft disappeared; waiting to reconcile the send".into(),
@@ -4326,7 +4352,15 @@ async fn send_remote_draft(
             }
         }
     };
-    finalize_sent_draft(ctx, config, draft_id, sent, &prepared.message_id).await
+    finalize_sent_draft(
+        ctx,
+        config,
+        draft_id,
+        sent,
+        &prepared.message_id,
+        prepared.plaintext,
+    )
+    .await
 }
 
 /// Send a draft another of the user's devices scheduled, as Gmail keeps it:
@@ -4360,7 +4394,7 @@ async fn send_draft_as_is(
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| CoreError::NotFound("the draft's Message-ID".into()))?;
     if let Some(sent) = api.find_sent_by_message_id(&message_id).await? {
-        return finalize_sent_draft(ctx, config, draft_id, sent, &message_id).await;
+        return finalize_sent_draft(ctx, config, draft_id, sent, &message_id, None).await;
     }
     let provider_draft_id =
         provider_draft_id.ok_or_else(|| CoreError::NotFound("Gmail draft".into()))?;
@@ -4378,7 +4412,9 @@ async fn send_draft_as_is(
         // Gone: sent meanwhile, as its Message-ID shows, or deleted.
         Err(error @ CoreError::NotFound(_)) => {
             return match api.find_sent_by_message_id(&message_id).await? {
-                Some(sent) => finalize_sent_draft(ctx, config, draft_id, sent, &message_id).await,
+                Some(sent) => {
+                    finalize_sent_draft(ctx, config, draft_id, sent, &message_id, None).await
+                }
                 None => Err(error),
             };
         }
@@ -4404,7 +4440,7 @@ async fn send_draft_as_is(
             }
         }
     };
-    finalize_sent_draft(ctx, config, draft_id, sent, &message_id).await
+    finalize_sent_draft(ctx, config, draft_id, sent, &message_id, None).await
 }
 
 /// Whether Gmail's `draft` holds the version its shared schedule names,
@@ -4427,12 +4463,15 @@ fn shared_version(draft: &Value, shared: Option<&str>) -> Result<()> {
     }
 }
 
+/// Record draft `draft_id` as the message `sent` that went out. `plaintext`
+/// is the MIME that the send built and then encrypted, if it did.
 async fn finalize_sent_draft(
     ctx: &SyncCtx,
     config: &AccountConfig,
     draft_id: i64,
     sent: Value,
     message_id: &str,
+    plaintext: Option<Vec<u8>>,
 ) -> Result<()> {
     let provider_message_id = required_string(&sent, "id")?.to_owned();
     let provider_thread_id = sent
@@ -4442,6 +4481,22 @@ async fn finalize_sent_draft(
     let account_id = config.id;
     let message_id = message_id.trim_matches(['<', '>']).to_owned();
     let sent_at = now_ms();
+    // The body of the draft has no parts for its staged files, and the parts
+    // it has are those of the draft on Gmail. Gmail's copy has the files,
+    // thus the body is read again from it, by the body walk or an open.
+    // No read decrypts an encrypted copy: that sent copy keeps the MIME
+    // that the send built, with its files.
+    let read_again = plaintext.is_none();
+    let built = match plaintext.map(|mime| (crate::sync::ingest::parse_or_text(&mime), mime)) {
+        Some((parsed, mime)) if !parsed.attachments.is_empty() => {
+            let dir = ctx.paths.mail_dir(account_id);
+            tokio::fs::create_dir_all(&dir).await?;
+            let path = dir.join(format!("gmail-sent-{draft_id}.eml"));
+            crate::file_io::write_atomic(&path, &mime, "Gmail sent message").await?;
+            Some((path.to_string_lossy().into_owned(), parsed))
+        }
+        _ => None,
+    };
     let (thread_id, staged_paths) = ctx
         .db
         .write(move |conn| {
@@ -4484,22 +4539,16 @@ async fn finalize_sent_draft(
                 params![draft_id],
             )?;
             let staged_paths = repo::messages::take_draft_attachment_paths(&tx, draft_id)?;
-            // The body here is the draft's: it has no parts for the files
-            // that went out, and the parts it has are those of the draft on
-            // Gmail. Gmail's copy of the sent message has its files, thus
-            // the body is read again from it, by the body walk or an open.
-            // An encrypted copy is not read again: no read decrypts it, and
-            // the plaintext of the draft must stay. A policy that does not
-            // read keeps the plaintext too, as the message went out.
-            let had_files = !staged_paths.is_empty()
-                || tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id = ?1)",
-                    params![draft_id],
-                    |row| row.get::<_, bool>(0),
-                )?;
-            let encrypted = crate::mail_security::draft_policy(&tx, account_id, draft_id)
-                .map_or(true, |(policy, _)| policy.require_encryption);
-            if had_files && !encrypted {
+            if let Some((path, parsed)) = &built {
+                crate::sync::ingest::store_body(&tx, draft_id, path, parsed)?;
+            } else if read_again
+                && (!staged_paths.is_empty()
+                    || tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id = ?1)",
+                        params![draft_id],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+            {
                 repo::messages::fetch_body_again(&tx, draft_id)?;
             }
             let thread_id = repo::messages::get_row(&tx, draft_id)?.and_then(|row| row.thread_id);
@@ -5934,46 +5983,76 @@ mod tests {
         (dir, ctx, config)
     }
 
-    /// A sent draft with files is read again from Gmail's copy, but an
-    /// encrypted one keeps the plaintext of the draft.
+    /// A sent draft with files is read again from Gmail's copy, but one
+    /// that its send encrypted keeps the plaintext MIME, with its files.
     #[tokio::test]
-    async fn only_a_plain_sent_draft_with_files_is_read_again() {
+    async fn an_encrypted_sent_draft_keeps_its_files() {
         let (_dir, ctx, config) = gmail_account().await;
         ctx.db
             .write(|conn| {
                 conn.execute_batch(
                     "INSERT INTO messages (id, account_id, folder_id, subject, date,
                          is_draft, is_outgoing, body_state, message_id)
-                       VALUES (700, 1, 1, 'Plain', 1, 1, 1, 'cached', 'plain@test.dev'),
-                              (701, 1, 1, 'Secret', 1, 1, 1, 'cached', 'secret@test.dev');
+                       VALUES (700, 1, 1, 'Secret', 1, 1, 1, 'cached', 'secret@test.dev'),
+                              (701, 1, 1, 'Plain', 1, 1, 1, 'cached', 'plain@test.dev');
                      INSERT INTO attachments (message_id, filename, size)
-                       VALUES (700, 'plan.pdf', 10), (701, 'plan.pdf', 10);",
+                       VALUES (701, 'plan.pdf', 10);",
                 )?;
-                let encrypted =
-                    json!({"draftId": 701, "mailSecurity": {"requireEncryption": true}});
-                repo::actions::enqueue(conn, 1, "send", Some(701), None, &encrypted, None)?;
                 Ok(())
             })
             .await
             .unwrap();
-        for (id, name) in [(700, "plain"), (701, "secret")] {
+        let plaintext = "From: me@test.dev\r\nTo: you@test.dev\r\nSubject: Secret\r\n\
+            Message-ID: <secret@test.dev>\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nThe plan.\r\n\
+            --b\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=\"plan.pdf\"\r\n\r\n%PDF\r\n--b--\r\n";
+        for (id, name, plaintext) in [
+            (700, "secret", Some(plaintext.as_bytes().to_vec())),
+            (701, "plain", None),
+        ] {
             let sent = json!({"id": name, "threadId": name});
-            finalize_sent_draft(&ctx, &config, id, sent, &format!("<{name}@test.dev>"))
-                .await
-                .unwrap();
+            finalize_sent_draft(
+                &ctx,
+                &config,
+                id,
+                sent,
+                &format!("<{name}@test.dev>"),
+                plaintext,
+            )
+            .await
+            .unwrap();
         }
-        let states = ctx
+        let (states, files) = ctx
             .db
             .read(|conn| {
                 let mut statement = conn.prepare(
-                    "SELECT body_state FROM messages WHERE id IN (700, 701) ORDER BY id",
+                    "SELECT body_state, has_attachments, raw_path IS NOT NULL
+                     FROM messages WHERE id IN (700, 701) ORDER BY id",
                 )?;
-                let states = statement.query_map([], |row| row.get::<_, String>(0))?;
-                Ok(states.collect::<rusqlite::Result<Vec<_>>>()?)
+                let states = statement.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })?;
+                let states = states.collect::<rusqlite::Result<Vec<_>>>()?;
+                let files: String = conn.query_row(
+                    "SELECT group_concat(filename) FROM attachments WHERE message_id = 700",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((states, files))
             })
             .await
             .unwrap();
-        assert_eq!(states, ["none", "cached"]);
+        assert_eq!(
+            states,
+            [("cached".into(), true, true), ("none".into(), false, false)]
+        );
+        assert_eq!(files, "plan.pdf");
     }
 
     /// Gmail dates a draft by its upload, some time after the local save.
