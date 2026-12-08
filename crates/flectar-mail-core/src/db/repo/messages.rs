@@ -1900,6 +1900,17 @@ pub fn staged_attachments(conn: &Connection, draft_id: i64) -> Result<Vec<Staged
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// The path of the staged file with this `draft_attachments` row.
+pub fn staged_attachment_path(conn: &Connection, row_id: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT file_path FROM draft_attachments WHERE id = ?1",
+            params![row_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Remove composer staging rows and return their app-managed file paths so the
 /// caller can delete them after the surrounding transaction commits.
 pub fn take_draft_attachment_paths(conn: &Connection, draft_id: i64) -> Result<Vec<String>> {

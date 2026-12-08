@@ -14,6 +14,7 @@ mod cleanup;
 pub mod config;
 pub mod db;
 pub mod device_sync;
+mod draft_files;
 pub mod embed;
 pub mod error;
 pub mod events;
@@ -4451,6 +4452,7 @@ impl Core {
             })
             .await?;
         let t_db = t0.elapsed();
+        self.show_draft_files(&mut detail.messages).await?;
         // Resolve embedded cid: images to data: URIs for the native HTML
         // renderer, which cannot fetch cid: URLs. Batched: one DB read and one
         // encode pass for the whole thread.
@@ -4646,6 +4648,8 @@ impl Core {
         if detail.body_state == "none" {
             self.request_body(detail.account_id, message_id).await;
         }
+        self.show_draft_files(std::slice::from_mut(&mut detail))
+            .await?;
         if let Some(html) = detail.html_body.take() {
             detail.html_body = if let Some(thread_id) = preview_thread {
                 // Render cached content immediately; missing inline attachments
@@ -7968,7 +7972,8 @@ impl Core {
 
     /// Return a stable cached attachment path. Legacy messages extract from
     /// their raw MIME; selectively-cached messages download only the requested
-    /// IMAP section through the priority reader.
+    /// IMAP section through the priority reader. A file of a draft gives the
+    /// file that the composer or an agent attached.
     pub async fn get_attachment(&self, attachment_id: i64) -> Result<String> {
         self.cached_attachment(attachment_id, false).await
     }
@@ -7980,6 +7985,11 @@ impl Core {
     }
 
     async fn cached_attachment(&self, attachment_id: i64, original: bool) -> Result<String> {
+        // A file of a draft is already here, as the composer or an agent
+        // attached it.
+        if let Some(row_id) = draft_files::staged_row_id(attachment_id) {
+            return self.staged_file_path(row_id).await;
+        }
         let fetch_lock = {
             let mut locks = self.attachment_locks.lock().await;
             match locks.get(&attachment_id).and_then(std::sync::Weak::upgrade) {

@@ -82,13 +82,23 @@ const SUMMARY_SELECT: &str = "
               FROM messages m WHERE m.thread_id = t.id
               ORDER BY COALESCE(m.internal_date, m.date) DESC LIMIT 1)
              AS verification_code,
-           (SELECT json_array(f.id, f.filename, f.mime_type, f.size)
-              FROM messages fm JOIN attachments f ON f.message_id = fm.id
-              WHERE fm.thread_id = t.id AND f.is_inline = 0
-              ORDER BY fm.date DESC, f.id LIMIT 1) AS first_attachment,
+           (SELECT json_array(id, filename, mime_type, size) FROM (
+                SELECT f.id, f.filename, f.mime_type, f.size, fm.date, f.id AS place
+                  FROM messages fm JOIN attachments f ON f.message_id = fm.id
+                  WHERE fm.thread_id = t.id AND f.is_inline = 0
+                    AND NOT EXISTS (SELECT 1 FROM draft_attachments d WHERE d.draft_id = fm.id)
+                UNION ALL
+                SELECT -d.id, d.filename, d.mime_type, NULL, fm.date, d.id
+                  FROM messages fm JOIN draft_attachments d ON d.draft_id = fm.id
+                  WHERE fm.thread_id = t.id)
+              ORDER BY date DESC, place LIMIT 1) AS first_attachment,
            (SELECT COUNT(*)
               FROM messages fm JOIN attachments f ON f.message_id = fm.id
-              WHERE fm.thread_id = t.id AND f.is_inline = 0) AS attachment_total
+              WHERE fm.thread_id = t.id AND f.is_inline = 0
+                AND NOT EXISTS (SELECT 1 FROM draft_attachments d WHERE d.draft_id = fm.id))
+             + (SELECT COUNT(*)
+                  FROM messages fm JOIN draft_attachments d ON d.draft_id = fm.id
+                  WHERE fm.thread_id = t.id) AS attachment_total
     FROM threads t
     JOIN accounts a ON a.id = t.account_id
     LEFT JOIN snoozes s ON s.thread_id = t.id";
@@ -235,7 +245,9 @@ pub fn recompute(conn: &Connection, thread_id: i64) -> Result<()> {
             message_count   = (SELECT COUNT(*) FROM messages WHERE thread_id = ?1),
             unread_count    = (SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND is_read = 0 AND is_draft = 0),
             starred_count   = (SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND is_starred = 1),
-            attachment_count= (SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND has_attachments = 1),
+            attachment_count= (SELECT COUNT(*) FROM messages m WHERE thread_id = ?1
+                               AND (has_attachments = 1 OR EXISTS (
+                                   SELECT 1 FROM draft_attachments d WHERE d.draft_id = m.id))),
             important_count = (SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND importance > 0),
             snippet         = COALESCE((SELECT snippet FROM messages WHERE thread_id = ?1 ORDER BY date DESC LIMIT 1), '')
          WHERE id = ?1",
@@ -700,7 +712,10 @@ const MESSAGE_SUMMARY_SELECT: &str = "
              AS account_addresses,
            COALESCE(m.local_subject_prefix, '') || m.subject AS subject,
            m.snippet, m.from_name, m.from_addr, m.to_json, m.date,
-           m.is_read, m.is_starred, m.is_draft, m.is_outgoing, m.has_attachments, m.importance,
+           m.is_read, m.is_starred, m.is_draft, m.is_outgoing,
+           (m.has_attachments = 1 OR EXISTS (
+               SELECT 1 FROM draft_attachments d WHERE d.draft_id = m.id)) AS has_attachments,
+           m.importance,
            (m.message_id IS NOT NULL AND EXISTS (
                SELECT 1 FROM message_refs mr
                JOIN messages reply ON reply.id = mr.message_id
@@ -719,12 +734,18 @@ const MESSAGE_SUMMARY_SELECT: &str = "
            (SELECT group_concat(ml.label_id) FROM message_labels ml
               WHERE ml.message_id = m.id) AS label_ids,
            m.verification_code,
-           (SELECT json_array(f.id, f.filename, f.mime_type, f.size)
-              FROM attachments f
-              WHERE f.message_id = m.id AND f.is_inline = 0
-              ORDER BY f.id LIMIT 1) AS first_attachment,
-           (SELECT COUNT(*) FROM attachments f
-              WHERE f.message_id = m.id AND f.is_inline = 0) AS attachment_total
+           COALESCE(
+               (SELECT json_array(-d.id, d.filename, d.mime_type, NULL)
+                  FROM draft_attachments d WHERE d.draft_id = m.id
+                  ORDER BY d.id LIMIT 1),
+               (SELECT json_array(f.id, f.filename, f.mime_type, f.size)
+                  FROM attachments f
+                  WHERE f.message_id = m.id AND f.is_inline = 0
+                  ORDER BY f.id LIMIT 1)) AS first_attachment,
+           COALESCE(
+               NULLIF((SELECT COUNT(*) FROM draft_attachments d WHERE d.draft_id = m.id), 0),
+               (SELECT COUNT(*) FROM attachments f
+                  WHERE f.message_id = m.id AND f.is_inline = 0)) AS attachment_total
     FROM messages m
     JOIN threads t ON t.id = m.thread_id
     JOIN accounts a ON a.id = m.account_id
