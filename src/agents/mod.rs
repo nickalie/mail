@@ -32,7 +32,30 @@ struct Lifecycle {
     /// The app removed the copies that an earlier run left. Until then, the
     /// endpoint stays closed: the removal can delete the folder of a call.
     swept: bool,
+    /// The last access value that Settings gave before `swept`. It is newer
+    /// than the value that `core_ready` reads.
+    wanted: Option<bool>,
     server: Option<server::AgentServer>,
+}
+
+impl Lifecycle {
+    /// Opens or closes the endpoint to match `enabled`.
+    fn apply(&mut self, enabled: bool) {
+        match (enabled, self.server.is_some()) {
+            (true, false) => {
+                match server::AgentServer::start(
+                    &self.runtime,
+                    &self.data_dir,
+                    Arc::clone(&self.core),
+                ) {
+                    Ok(server) => self.server = Some(server),
+                    Err(error) => eprintln!("Agent access couldn't open its connection: {error}"),
+                }
+            }
+            (false, true) => self.server = None,
+            _ => {}
+        }
+    }
 }
 
 static LIFECYCLE: Mutex<Option<Lifecycle>> = Mutex::new(None);
@@ -46,45 +69,43 @@ pub(crate) fn core_ready(runtime: &Handle, data_dir: &Path, core: Arc<Core>) {
             data_dir: data_dir.to_owned(),
             core,
             swept: false,
+            wanted: None,
             server: None,
         });
     }
     runtime.spawn(async move {
         let copies = settings_core.agent_file_copies_dir();
         let _ = tokio::task::spawn_blocking(move || server::remove_left_copies(&copies)).await;
+        let saved = settings_core.get_settings().await;
         if let Ok(mut lifecycle) = LIFECYCLE.lock()
             && let Some(lifecycle) = lifecycle.as_mut()
         {
             lifecycle.swept = true;
-        }
-        // A change in Settings during the removal is saved, thus this reads it.
-        if let Ok(settings) = settings_core.get_settings().await {
-            set_enabled(settings.agent_access.enabled);
+            // A change in Settings before this lock is in `wanted`. A change
+            // after it calls `set_enabled`, which then opens or closes the
+            // endpoint.
+            let saved = saved.ok().map(|settings| settings.agent_access.enabled);
+            if let Some(enabled) = lifecycle.wanted.take().or(saved) {
+                lifecycle.apply(enabled);
+            }
         }
     });
 }
 
 /// Opens or closes the endpoint to match the access setting. The endpoint
 /// exists only while access is on. Before the removal of the left copies,
-/// this does nothing: `core_ready` calls it after the removal.
+/// this only keeps `enabled`: `core_ready` applies it after the removal.
 pub(crate) fn set_enabled(enabled: bool) {
     let Ok(mut lifecycle) = LIFECYCLE.lock() else {
         return;
     };
-    let Some(lifecycle) = lifecycle.as_mut().filter(|lifecycle| lifecycle.swept) else {
+    let Some(lifecycle) = lifecycle.as_mut() else {
         return;
     };
-    match (enabled, lifecycle.server.is_some()) {
-        (true, false) => match server::AgentServer::start(
-            &lifecycle.runtime,
-            &lifecycle.data_dir,
-            Arc::clone(&lifecycle.core),
-        ) {
-            Ok(server) => lifecycle.server = Some(server),
-            Err(error) => eprintln!("Agent access couldn't open its connection: {error}"),
-        },
-        (false, true) => lifecycle.server = None,
-        _ => {}
+    if lifecycle.swept {
+        lifecycle.apply(enabled);
+    } else {
+        lifecycle.wanted = Some(enabled);
     }
 }
 

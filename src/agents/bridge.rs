@@ -1196,6 +1196,30 @@ mod tests {
         assert!(draft.attachments.is_empty());
     }
 
+    /// The app refuses a folder where apps keep their settings before it
+    /// opens the file. Thus a file that is not there gets the same refusal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_folders_are_refused_before_the_open() {
+        let profile = tempfile::tempdir().unwrap();
+        let home = visible_folder();
+        let mut host = DraftingHost::start(profile.path()).await;
+        let mut paths = vec![home.path().join(".config").join("missing.pdf")];
+        if cfg!(windows) {
+            paths.push(r"C:\ProgramData\missing.pdf".into());
+            paths.push(home.path().join("AppData").join("missing.pdf"));
+        }
+        if cfg!(target_os = "macos") {
+            paths.push(home.path().join("Library").join("missing.pdf"));
+        }
+        for path in &paths {
+            let error = host.create(json!([path])).await.unwrap_err();
+            assert!(
+                error.contains("Hidden files and folders"),
+                "{path:?}: {error}"
+            );
+        }
+    }
+
     /// A pipe is not a regular file, and the app does not wait for a process
     /// to write to it.
     #[cfg(unix)]
