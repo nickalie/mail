@@ -4,6 +4,8 @@
 //! The test process trusts its certificate through SSL_CERT_FILE, which only
 //! Linux and the BSDs honour. The verifier reads it once per process, so a file
 //! that uses this module keeps to one test.
+// Each test file uses only some of these helpers.
+#![allow(dead_code)]
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flectar_mail_core::Core;
@@ -41,8 +43,9 @@ pub struct Draft {
     pub labels: BTreeSet<String>,
 }
 
-/// The drafts on Gmail, and the ones that changed, in order. The id of a draft
-/// is its first subject, and also the id of its thread.
+/// The messages on Gmail, and the ones that changed, in order. Most of them
+/// are drafts. The id of a message is its first subject, and also the id of
+/// its thread.
 #[derive(Default)]
 pub struct Gmail {
     pub drafts: BTreeMap<String, Draft>,
@@ -61,6 +64,13 @@ impl Gmail {
         self.drafts.insert(id.to_owned(), draft);
     }
 
+    /// Deliver a message to the inbox, unread.
+    pub fn deliver(&mut self, id: &str, mime: &str) {
+        self.write(id, mime);
+        self.drafts.get_mut(id).unwrap().labels =
+            BTreeSet::from(["INBOX", "UNREAD"].map(Into::into));
+    }
+
     /// The draft that has `message` now.
     fn draft_of(&self, message: &str) -> Option<String> {
         let mut drafts = self.drafts.iter();
@@ -68,25 +78,34 @@ impl Gmail {
         found.map(|(id, _)| id.clone())
     }
 
-    fn message(&self, id: &str) -> Value {
+    /// The resource of message `id`, in the full format, or in the metadata
+    /// format, which has the headers but not the parts.
+    fn message(&self, id: &str, full: bool) -> Value {
         let draft = &self.drafts[id];
         let mail = mail_parser::MessageParser::default()
             .parse(&draft.mime)
             .unwrap();
-        let headers = mail
-            .headers_raw()
-            .map(|(name, value)| json!({"name": name, "value": value.trim()}))
-            .collect::<Vec<_>>();
-        let text = mail.body_text(0).unwrap();
+        let mut payload = part(&mail, 0, String::new(), &draft.message);
+        if !full {
+            let payload = payload.as_object_mut().unwrap();
+            payload.retain(|key, _| ["mimeType", "headers"].contains(&key.as_str()));
+        }
         json!({
             "id": draft.message, "threadId": id, "labelIds": draft.labels,
             "internalDate": now_ms().to_string(),
-            "payload": {
-                "mimeType": "text/plain",
-                "headers": headers,
-                "body": {"size": text.len(), "data": URL_SAFE_NO_PAD.encode(text.as_bytes())},
-            },
+            "payload": payload,
         })
+    }
+
+    /// The contents of the file `attachment` of message `id`.
+    fn attachment(&self, id: &str, attachment: &str) -> Value {
+        let draft = &self.drafts[id];
+        let mail = mail_parser::MessageParser::default()
+            .parse(&draft.mime)
+            .unwrap();
+        let index = attachment.rsplit_once('-').unwrap().1.parse::<usize>();
+        let contents = mail.parts[index.unwrap()].contents();
+        json!({"size": contents.len(), "data": URL_SAFE_NO_PAD.encode(contents)})
     }
 
     fn history_id(&self) -> String {
@@ -108,8 +127,9 @@ impl Gmail {
                 Some(id) => id,
                 None => return missing,
             },
-            ["threads" | "drafts", id] if !self.drafts.contains_key(*id) => return missing,
-            ["threads" | "drafts", id] => (*id).to_owned(),
+            ["drafts", "send"] => String::new(),
+            ["threads" | "drafts", id, ..] if !self.drafts.contains_key(*id) => return missing,
+            ["threads" | "drafts", id, ..] => (*id).to_owned(),
             _ => String::new(),
         };
         let answer = match (method, parts.as_slice()) {
@@ -133,8 +153,14 @@ impl Gmail {
                     .map(|draft| json!({"id": draft.message}))
                     .collect::<Vec<_>>()
             }),
-            ("GET", ["messages", _]) => self.message(&draft),
-            ("GET", ["threads", id]) => json!({"id": id, "messages": [self.message(id)]}),
+            ("GET", ["messages", _]) => self.message(&draft, !query.contains("format=metadata")),
+            ("GET", ["messages", _, "attachments", attachment]) => {
+                self.attachment(&draft, attachment)
+            }
+            ("GET", ["threads", id]) => {
+                let message = self.message(id, !query.contains("format=metadata"));
+                json!({"id": id, "messages": [message]})
+            }
             ("POST", ["drafts"]) | ("PUT", ["drafts", _]) => {
                 let body: Value = serde_json::from_str(body).unwrap();
                 let raw = body["message"]["raw"].as_str().unwrap();
@@ -148,8 +174,17 @@ impl Gmail {
                 self.write(&id, &mime);
                 json!({"id": id, "message": {"id": self.drafts[&id].message, "threadId": id}})
             }
+            // As on Gmail, a sent draft keeps its message, now in Sent.
+            ("POST", ["drafts", "send"]) => {
+                let body: Value = serde_json::from_str(body).unwrap();
+                let id = body["id"].as_str().unwrap();
+                self.change(id, &["SENT"], &["DRAFT"]);
+                let message = &self.drafts[id].message;
+                json!({"id": message, "threadId": id, "labelIds": ["SENT"]})
+            }
             ("GET", ["drafts"]) => json!({
                 "drafts": self.drafts.iter()
+                    .filter(|(_, draft)| draft.labels.contains("DRAFT"))
                     .map(|(id, draft)| json!({"id": id, "message": {"id": draft.message}}))
                     .collect::<Vec<_>>()
             }),
@@ -170,7 +205,7 @@ impl Gmail {
                 self.change(&draft, &["TRASH"], &[]);
                 json!({})
             }
-            ("POST", ["messages", _, "modify"]) => {
+            ("POST", ["messages" | "threads", _, "modify"]) => {
                 let body: Value = serde_json::from_str(body).unwrap();
                 let labels = |key: &str| {
                     let labels = body[key].as_array().unwrap().iter();
@@ -194,6 +229,46 @@ impl Gmail {
         labels.retain(|label| !remove.contains(&label.as_str()));
         self.history.push(id.to_owned());
     }
+}
+
+/// Part `index` of `mail` as Gmail gives it in the full format, with the id
+/// `part_id`. A part with a file name gives its contents through the
+/// attachments of message `message`, as Gmail does for files.
+fn part(mail: &mail_parser::Message, index: usize, part_id: String, message: &str) -> Value {
+    use mail_parser::MimeHeaders;
+    let part = &mail.parts[index];
+    let raw = mail.raw_message.as_ref();
+    let headers = part.headers().iter().map(|header| {
+        let value = &raw[header.offset_start as usize..header.offset_end as usize];
+        json!({"name": header.name.as_str(), "value": String::from_utf8_lossy(value).trim()})
+    });
+    let mime_type = part.content_type().map_or("text/plain".to_owned(), |kind| {
+        let subtype = kind.subtype().unwrap_or("plain");
+        format!("{}/{subtype}", kind.ctype()).to_ascii_lowercase()
+    });
+    let filename = part.attachment_name().unwrap_or_default();
+    let mut resource = json!({
+        "partId": part_id, "mimeType": mime_type, "filename": filename,
+        "headers": headers.collect::<Vec<_>>(),
+    });
+    let contents = part.contents();
+    resource["body"] = if let Some(children) = part.sub_parts() {
+        let prefix = if part_id.is_empty() {
+            String::new()
+        } else {
+            format!("{part_id}.")
+        };
+        let children = children.iter().enumerate().map(|(number, child)| {
+            self::part(mail, *child as usize, format!("{prefix}{number}"), message)
+        });
+        resource["parts"] = Value::Array(children.collect());
+        json!({"size": 0})
+    } else if filename.is_empty() {
+        json!({"size": contents.len(), "data": URL_SAFE_NO_PAD.encode(contents)})
+    } else {
+        json!({"size": contents.len(), "attachmentId": format!("{message}-{index}")})
+    };
+    resource
 }
 
 /// The lines of an HTTP head, without the blank one, and its body.
