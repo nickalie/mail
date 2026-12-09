@@ -49,6 +49,10 @@ pub struct Draft {
 pub struct Gmail {
     pub drafts: BTreeMap<String, Draft>,
     history: Vec<String>,
+    /// Each request, as its method and target, in order. Only some tests
+    /// read it.
+    #[allow(dead_code)]
+    pub requests: Vec<String>,
 }
 
 impl Gmail {
@@ -84,7 +88,8 @@ impl Gmail {
                 .headers_raw()
                 .map(|(name, value)| json!({"name": name, "value": value.trim()}))
                 .collect::<Vec<_>>();
-            let text = mail.body_text(0).unwrap();
+            // An encrypted message has no text part.
+            let text = mail.body_text(0).unwrap_or_default();
             json!({
                 "mimeType": "text/plain",
                 "headers": headers,
@@ -115,6 +120,7 @@ impl Gmail {
 
     /// The status and JSON of the answer to one request.
     fn answer(&mut self, method: &str, target: &str, body: &str) -> (u16, Value) {
+        self.requests.push(format!("{method} {target}"));
         if target == "/token" {
             return (200, json!({"access_token": "access", "expires_in": 3600}));
         }
@@ -150,11 +156,27 @@ impl Gmail {
                 "sendAsEmail": "me@gmail.example", "isPrimary": true
             }),
             ("GET", ["settings", "vacation"]) => json!({}),
-            ("GET", ["messages"]) => json!({
-                "messages": self.drafts.values()
-                    .map(|draft| json!({"id": draft.message}))
-                    .collect::<Vec<_>>()
-            }),
+            // As on Gmail, a query for a Message-ID gives only its messages.
+            ("GET", ["messages"]) => {
+                let message_id = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("q="))
+                    .map(decode)
+                    .and_then(|q| q.strip_prefix("rfc822msgid:").map(str::to_owned));
+                let message_id = message_id.map(|id| id.trim_matches(['<', '>']).to_owned());
+                let found = self.drafts.values().filter(|draft| {
+                    message_id.as_ref().is_none_or(|wanted| {
+                        let mail = mail_parser::MessageParser::default().parse(&draft.mime);
+                        mail.and_then(|mail| mail.message_id().map(str::to_owned))
+                            .is_some_and(|id| id == *wanted)
+                    })
+                });
+                json!({
+                    "messages": found
+                        .map(|draft| json!({"id": draft.message}))
+                        .collect::<Vec<_>>()
+                })
+            }
             ("GET", ["messages", _]) => self.message(&draft, full),
             ("GET", ["messages", _, "attachments", attachment]) => {
                 match self.file(&draft, attachment) {
@@ -240,6 +262,25 @@ impl Gmail {
         labels.retain(|label| !remove.contains(&label.as_str()));
         self.history.push(id.to_owned());
     }
+}
+
+/// A value of a URL query, decoded.
+fn decode(value: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = value.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        match byte {
+            b'+' => bytes.push(b' '),
+            b'%' if rest.len() >= 2 => {
+                let hex = std::str::from_utf8(&rest[..2]).unwrap();
+                bytes.push(u8::from_str_radix(hex, 16).unwrap());
+                rest = &rest[2..];
+            }
+            _ => bytes.push(byte),
+        }
+    }
+    String::from_utf8(bytes).unwrap()
 }
 
 /// Part `id` of `mail`, numbered `part_id`, as Gmail's full format gives it:
