@@ -7998,6 +7998,7 @@ mod attachment_flag_tests {
             draft_id,
             json!({"id": "sent", "threadId": "thread-draft"}),
             "<sent@test.dev>",
+            None,
         )
         .await
         .unwrap();

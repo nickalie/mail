@@ -211,13 +211,14 @@ fn gmail_mail_with_files_stays_found_by_has_attachment() {
                 .contains("offer.pdf")
         );
         sync(&core).await;
-        // The open sent message shows no files yet: its files stay only in
-        // `draft_attachments` (docs/backlog/gmail-sent-message-opens-without-files.md).
-        assert_eq!(shown(&core, View::Sent, "offer").await, (true, 0));
+        // The app reads the body of the sent message again from Gmail, and
+        // the open message shows its file.
+        open(&core, View::Sent, "offer").await;
+        assert_eq!(shown(&core, View::Sent, "offer").await, (true, 1));
         gmail.lock().unwrap().change("offer", &["STARRED"], &[]);
         sync(&core).await;
         assert!(row(&core, View::Sent, "offer").await.is_starred);
-        assert_eq!(shown(&core, View::Sent, "offer").await, (true, 0));
+        assert_eq!(shown(&core, View::Sent, "offer").await, (true, 1));
         assert_eq!(found(&core).await, ["invoice", "notes", "offer", "report"]);
 
         // An earlier version stored these flags: a metadata sync set them
@@ -257,7 +258,7 @@ fn gmail_mail_with_files_stays_found_by_has_attachment() {
         assert_eq!(shown(&core, View::Inbox, "invoice").await, (true, 3));
         assert_eq!(shown(&core, View::Inbox, "report").await, (true, 1));
         assert!(!shown(&core, View::Inbox, "sale").await.0);
-        assert_eq!(shown(&core, View::Sent, "offer").await, (true, 0));
+        assert_eq!(shown(&core, View::Sent, "offer").await, (true, 1));
         // A draft gets its flag from the files of the composer, not here.
         assert!(!shown(&core, View::Drafts, "notes").await.0);
     });
