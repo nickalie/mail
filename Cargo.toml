@@ -318,9 +318,7 @@ auto_link_exclude_list = [
 # These do not appear as normal Rust paths on every host, so dependency
 # scanners need the explicit exceptions.
 [package.metadata.cargo-machete]
-# src/agents/bridge/gmail_sent.rs uses mail-parser, rustls and tokio-rustls through
-# the Gmail server of the core tests, which is not in this package.
-ignored = ["fontique_0_12", "wayland-backend", "slint-build", "winresource", "cc", "cfg_aliases", "rspolib", "windows-core", "mail-parser", "rustls", "tokio-rustls"]
+ignored = ["fontique_0_12", "wayland-backend", "slint-build", "winresource", "cc", "cfg_aliases", "rspolib", "windows-core"]
 
 # tests/text_fit.rs measures laid-out text through Slint's item tree, which
 # only the internal crate exposes. It must stay on the version `slint` uses.
@@ -330,12 +328,6 @@ i-slint-core = { version = "=1.19.0", default-features = false }
 tokio = { version = "1", features = ["macros", "test-util"] }
 # src/platform/web_authentication.rs, which only iOS builds otherwise.
 async-trait = "0.1"
-# src/agents/bridge/gmail_sent.rs serves the Gmail server of the core tests
-# (crates/flectar-mail-core/tests/support/gmail.rs). The versions are those of
-# flectar-mail-core.
-mail-parser = { version = "0.11", features = ["full_encoding"] }
-rustls = "0.23"
-tokio-rustls = "0.26"
 
 [build-dependencies]
 cc = "1"

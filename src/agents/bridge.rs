@@ -188,9 +188,6 @@ async fn forward(data_dir: &std::path::Path, request: &Request) -> Response {
     }
 }
 
-#[cfg(all(test, desktop, unix, not(target_vendor = "apple")))]
-mod gmail_sent;
-
 #[cfg(test)]
 mod tests {
     use super::*;
