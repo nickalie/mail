@@ -2374,8 +2374,11 @@ fn persist_attachment_parts(
             continue;
         };
         // Shown in the message or as a file, as a MIME part read here is.
-        let is_inline =
-            crate::mime::part_is_inline(part.content_disposition(), part.content_id().is_some());
+        let is_inline = crate::mime::part_is_inline(
+            part.content_disposition(),
+            part.content_id().is_some(),
+            part.name().is_some_and(|name| !name.is_empty()),
+        );
         let existing: Option<i64> = db
             .query_row(
                 "SELECT id FROM attachments WHERE message_id=?1 AND part_id=?2 AND jmap_blob_id=?3",

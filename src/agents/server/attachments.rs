@@ -379,7 +379,7 @@ fn is_link_error(error: &std::io::Error) -> bool {
 /// The path of the open file, as the system finds it from `handle`. Links
 /// are resolved in it.
 fn path_of(handle: &tokio::fs::File) -> std::io::Result<PathBuf> {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_desktop)]
     {
         use std::os::fd::AsRawFd;
         std::fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))
@@ -427,7 +427,7 @@ fn path_of(handle: &tokio::fs::File) -> std::io::Result<PathBuf> {
             path.resize(length, 0);
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(linux_desktop, target_os = "macos", windows)))]
     {
         let _ = handle;
         Err(std::io::ErrorKind::Unsupported.into())

@@ -10,6 +10,7 @@ use flectar_mail_core::models::{
 use gmail_support::{Gmail, start_core, start_gmail, subjects, sync, trust_server};
 use std::sync::{Arc, Mutex};
 
+#[allow(dead_code)]
 #[path = "support/gmail.rs"]
 mod gmail_support;
 

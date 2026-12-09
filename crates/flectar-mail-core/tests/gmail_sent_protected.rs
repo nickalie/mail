@@ -16,6 +16,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+#[allow(dead_code)]
 #[path = "support/gmail.rs"]
 mod gmail_support;
 

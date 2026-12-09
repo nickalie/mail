@@ -6,6 +6,6 @@ CA-marked endpoint certificate. `inspection-ca.pem` stands for a root that
 antivirus or company network software installs in the system store;
 `inspected-server.pem` is signed by it, names localhost and 127.0.0.1, and
 uses the same key as the others. The CA's own key was discarded. `gmail.pem`
-names the Gmail API's hosts, for a local Gmail server that only the test
-process trusts. Their long expiration is intentional to avoid time-sensitive
+names the Gmail API's hosts and Gmail's IMAP server, for a local Gmail server
+that only the test process trusts. Their long expiration is intentional to avoid time-sensitive
 CI.

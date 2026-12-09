@@ -1,10 +1,12 @@
 //! Native Gmail REST provider.
 //!
-//! Gmail accounts never open IMAP or SMTP connections. Metadata backfill uses
-//! messages.list plus 50-call multipart batches, live reconciliation uses the
-//! History API, reads hydrate complete Gmail threads, mutations use native
-//! labels, and drafts/sending use the Gmail API. The existing SQLite cache and
-//! pending-action queue remain provider-neutral and fully offline-first.
+//! Gmail accounts read and change mail only through the Gmail API, never IMAP
+//! or SMTP. Metadata backfill uses messages.list plus 50-call multipart
+//! batches, live reconciliation uses the History API, reads hydrate complete
+//! Gmail threads, mutations use native labels, and drafts/sending use the
+//! Gmail API. The existing SQLite cache and pending-action queue remain
+//! provider-neutral and fully offline-first. The one IMAP connection, in
+//! [`idle`], only waits in IDLE to tell the sync of new mail at once.
 
 use super::engine::{
     PauseEnd, PriorityFetchCmd, SERVER_SEARCH_PAGES, ServerHits, SyncCmd, SyncCtx, caught_up,
@@ -30,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod idle;
 mod prefetch;
 
 const GMAIL_API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -2329,35 +2332,14 @@ async fn retain_history_threads(
         .collect())
 }
 
+/// Whether a message has a file the user can open, by the rule its body uses
+/// when it is read ([`PartSpec::is_file`]): the paperclip, `has:attachment`
+/// and the files of the open message agree. A payload in Gmail's metadata
+/// format carries no part bodies, thus it has no files here.
 fn payload_has_file_attachments(root: &Value) -> Result<bool> {
-    let mut stack = vec![root];
-    let mut visited = 0_usize;
-    while let Some(part) = stack.pop() {
-        visited += 1;
-        if visited > MAX_GMAIL_MIME_PARTS {
-            return Err(CoreError::Mime(format!(
-                "Gmail MIME tree exceeds the {MAX_GMAIL_MIME_PARTS}-part safety limit"
-            )));
-        }
-        let filename = part
-            .get("filename")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let disposition = part_headers(part)
-            .get("content-disposition")
-            .map(String::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if disposition.starts_with("attachment")
-            || (!filename.is_empty() && !disposition.starts_with("inline"))
-        {
-            return Ok(true);
-        }
-        if let Some(children) = part.get("parts").and_then(Value::as_array) {
-            stack.extend(children);
-        }
-    }
-    Ok(false)
+    let mut specs = Vec::new();
+    collect_part_specs(root, &mut specs)?;
+    Ok(specs.iter().any(PartSpec::is_file))
 }
 
 #[derive(Debug, Clone)]
@@ -2561,6 +2543,12 @@ async fn store_resources(
                     if let Some(old_thread) = existing.thread_id.filter(|id| *id != thread_id) {
                         old_threads.push(old_thread);
                     }
+                    // A Gmail message does not change, but the metadata
+                    // format that sync reads gives no files. Thus the flag
+                    // never goes down here. The stored file rows of the body
+                    // can set it. A message that the user sent from Flectar
+                    // keeps its flag without rows: its files were in
+                    // `draft_attachments`.
                     tx.execute(
                         "UPDATE messages SET
                              thread_id = ?2, folder_id = ?3, uid = NULL,
@@ -2569,7 +2557,12 @@ async fn store_resources(
                              bcc_json = ?10, date = ?11, internal_date = ?12,
                              is_read = ?13, is_starred = ?14, is_draft = ?15,
                              is_outgoing = ?16, is_automated = ?17,
-                             has_attachments = ?18, size = ?19, snippet = ?20,
+                             has_attachments = MAX(
+                                 has_attachments, ?18,
+                                 EXISTS (SELECT 1 FROM attachments
+                                         WHERE message_id = ?1 AND is_inline = 0)
+                             ),
+                             size = ?19, snippet = ?20,
                              list_unsubscribe = ?21, list_unsubscribe_post = ?22,
                              sender_addr = ?23, sender_verification = ?24,
                              gmail_sync_generation = COALESCE(?25, gmail_sync_generation),
@@ -2941,6 +2934,23 @@ struct PartSpec {
     size: i64,
 }
 
+impl PartSpec {
+    /// The part is the text of the message, not a file.
+    fn is_text_body(&self) -> bool {
+        !self.is_attachment
+            && !self.mime_type.eq_ignore_ascii_case("message/rfc822")
+            && (self.mime_type == "text/plain"
+                || self.mime_type == "text/html"
+                || self.mime_type == "text/calendar")
+    }
+
+    /// The part is a file of its own: not the text of the message, and not
+    /// a part the body shows inline ([`crate::mime::part_is_inline`]).
+    fn is_file(&self) -> bool {
+        !self.is_text_body() && !self.is_inline
+    }
+}
+
 fn collect_part_specs(part: &Value, output: &mut Vec<PartSpec>) -> Result<()> {
     let mut visited = 0_usize;
     collect_part_specs_inner(part, output, &mut visited)
@@ -2995,6 +3005,12 @@ fn collect_part_specs_inner(
         || body.get("attachmentId").and_then(Value::as_str).is_some();
     if has_body {
         let is_attachment = filename.is_some() || disposition.starts_with("attachment");
+        let is_inline = crate::mime::part_is_inline(
+            Some(disposition.split(';').next().unwrap_or_default().trim())
+                .filter(|value| !value.is_empty()),
+            content_id.is_some(),
+            filename.is_some(),
+        );
         output.push(PartSpec {
             part_id: part
                 .get("partId")
@@ -3004,8 +3020,7 @@ fn collect_part_specs_inner(
             mime_type,
             filename,
             content_id: content_id.clone(),
-            is_inline: disposition.starts_with("inline")
-                || (content_id.is_some() && !disposition.starts_with("attachment")),
+            is_inline,
             is_attachment,
             charset,
             format,
@@ -3149,11 +3164,7 @@ async fn hydrate_parts(api: &GmailApi, base: &str, resource: &Value) -> Result<H
     collect_part_specs(resource.get("payload").unwrap_or(&Value::Null), &mut specs)?;
     let mut hydrated = HydratedBody::default();
     for spec in specs {
-        let is_text_body = !spec.is_attachment
-            && !spec.mime_type.eq_ignore_ascii_case("message/rfc822")
-            && (spec.mime_type == "text/plain"
-                || spec.mime_type == "text/html"
-                || spec.mime_type == "text/calendar");
+        let is_text_body = spec.is_text_body();
         let is_report = hydrated.disposition_report.is_none()
             && crate::mime::is_disposition_report_part(&spec.mime_type);
         // Gmail hands text over inline converted to UTF-8, while a part too
@@ -5194,6 +5205,9 @@ pub(super) fn spawn(
     let actor_config = config.clone();
     // One waiting wake-up stands for every newer one.
     let (prefetch_tx, prefetch_rx) = mpsc::channel(1);
+    let (signed_in_tx, signed_in_rx) = watch::channel(false);
+    // One waiting signal stands for every newer one.
+    let (signal_tx, signal_rx) = mpsc::channel(1);
     vec![
         // Bodies downloaded ahead of time, so opening mail doesn't wait.
         crate::net::timeouts::spawn(prefetch::run(
@@ -5202,21 +5216,65 @@ pub(super) fn spawn(
             settings_rx.clone(),
             prefetch_rx,
         )),
+        // New mail in seconds: Gmail's IMAP IDLE wakes the sync (#677).
+        crate::net::timeouts::spawn(idle::run(
+            ctx.clone(),
+            config.clone(),
+            settings_rx.clone(),
+            signed_in_rx,
+            signal_tx,
+        )),
         crate::net::timeouts::spawn(async move {
-            run_actor(actor_ctx, actor_config, rx, settings_rx, prefetch_tx).await
+            let wakes = Wakes {
+                prefetch: prefetch_tx,
+                signed_in: signed_in_tx,
+                signal: signal_rx,
+            };
+            run_actor(actor_ctx, actor_config, rx, settings_rx, wakes).await
         }),
         crate::net::timeouts::spawn(async move { run_reader(ctx, config, body_rx).await }),
     ]
 }
 
-/// `prefetch` wakes the walk of bodies to download ahead of time once a pass
-/// reached Gmail.
+/// How the sync and the account's other tasks wake each other.
+struct Wakes {
+    /// Wakes the walk of bodies to download ahead of time once a pass
+    /// reached Gmail.
+    prefetch: mpsc::Sender<()>,
+    /// Tells the IDLE signal, which needs a token that works, that a pass
+    /// reached Gmail (true) or that the account needs a new sign-in (false).
+    signed_in: watch::Sender<bool>,
+    /// The IDLE signal: Gmail told of a change to the Inbox. Starts the pass
+    /// that the timer starts, which a wait Gmail asked for still holds back.
+    signal: mpsc::Receiver<()>,
+}
+
+/// How a wait between passes ended.
+enum Woke {
+    Command(Option<SyncCmd>),
+    Signal,
+}
+
+/// After a pass that the IDLE signal started and that found nothing new,
+/// the next pass starts this soon: Gmail's History API can tell of a change
+/// a moment after its IMAP server does (#677).
+const SIGNAL_RETRY: Duration = Duration::from_secs(5);
+
+/// The point in the account's Gmail history that the sync reached.
+async fn history_point(ctx: &SyncCtx, account_id: i64) -> Option<String> {
+    ctx.db
+        .read(move |conn| repo::gmail::state(conn, account_id))
+        .await
+        .ok()
+        .and_then(|state| state.history_id)
+}
+
 async fn run_actor(
     ctx: SyncCtx,
     config: AccountConfig,
     mut rx: mpsc::Receiver<SyncCmd>,
     mut settings_rx: watch::Receiver<AccountSettings>,
-    prefetch: mpsc::Sender<()>,
+    mut wakes: Wakes,
 ) {
     let account_id = config.id;
     debug_assert_eq!(config.provider, Provider::Gmail);
@@ -5236,6 +5294,8 @@ async fn run_actor(
     let mut backoff = pacing::Backoff::default();
     // Mail that came in before this worker started is caught up on silently.
     let live_since = crate::sync::ingest::live_since(now_ms());
+    // The IDLE signal woke the coming pass.
+    let mut signal_woke = false;
 
     // Accounts that start together take turns.
     if !wait_for_turn(&ctx, account_id, &mut rx, &mut waiters).await {
@@ -5261,6 +5321,17 @@ async fn run_actor(
                 SyncCmd::RunActions | SyncCmd::FetchBody { .. } => {}
             }
         }
+        // A signal that came before this pass reads Gmail's history is
+        // answered by it.
+        while wakes.signal.try_recv().is_ok() {
+            signal_woke = true;
+        }
+        let signalled = std::mem::take(&mut signal_woke);
+        let history_before = if signalled {
+            history_point(&ctx, account_id).await
+        } else {
+            None
+        };
 
         set_state(&ctx, account_id, "syncing").await;
         let settings = settings_rx.borrow_and_update().clone();
@@ -5319,7 +5390,10 @@ async fn run_actor(
                 ctx.pace.account(account_id).reached();
                 set_state(&ctx, account_id, "idle").await;
                 // New mail's bodies follow it in.
-                let _ = prefetch.try_send(());
+                let _ = wakes.prefetch.try_send(());
+                wakes
+                    .signed_in
+                    .send_if_modified(|signed_in| !std::mem::replace(signed_in, true));
                 ctx.bus.emit(CoreEvent::NetworkState { online: true });
                 let (done, total) = ctx
                     .db
@@ -5345,15 +5419,22 @@ async fn run_actor(
                 // Older mail keeps downloading at its own pace; then the
                 // account checks as its settings say, varied a little so
                 // accounts don't check together.
-                let delay = if backfill_done {
-                    check_interval(&ctx.db, &settings).await.map(pacing::varied)
-                } else {
+                let delay = if !backfill_done {
                     Some(BACKFILL_INTERVAL)
+                } else if signalled && history_point(&ctx, account_id).await == history_before {
+                    tracing::debug!(account_id, "Gmail IDLE: nothing new yet, trying again");
+                    Some(SIGNAL_RETRY)
+                } else {
+                    check_interval(&ctx.db, &settings).await.map(pacing::varied)
                 };
                 (delay, actions_remaining)
             }
             Err(CoreError::NeedsReauth) | Err(CoreError::Auth(_)) => {
                 set_state(&ctx, account_id, "needs_reauth").await;
+                // The IDLE connection closes until the account signs in again.
+                wakes
+                    .signed_in
+                    .send_if_modified(|signed_in| std::mem::replace(signed_in, false));
                 for waiter in waiters.drain(..) {
                     let _ = waiter.send(Err("authentication required".into()));
                 }
@@ -5400,22 +5481,29 @@ async fn run_actor(
             continue;
         }
         let next = async {
+            let woke = async {
+                tokio::select! {
+                    command = rx.recv() => Woke::Command(command),
+                    Some(()) = wakes.signal.recv() => Woke::Signal,
+                }
+            };
             match delay {
-                Some(delay) => tokio::time::timeout(delay, rx.recv()).await,
+                Some(delay) => tokio::time::timeout(delay, woke).await,
                 // Only when asked.
-                None => Ok(rx.recv().await),
+                None => Ok(woke.await),
             }
         };
         match next.await {
-            Ok(None) | Ok(Some(SyncCmd::Shutdown)) => return,
-            Ok(Some(SyncCmd::SyncNow { complete })) => {
+            Ok(Woke::Command(None | Some(SyncCmd::Shutdown))) => return,
+            Ok(Woke::Command(Some(SyncCmd::SyncNow { complete }))) => {
                 refresh_settings = true;
                 if let Some(complete) = complete {
                     waiters.push(complete);
                 }
             }
-            Ok(Some(SyncCmd::RunActions)) | Err(_) => {}
-            Ok(Some(SyncCmd::FetchBody { .. })) => {}
+            Ok(Woke::Signal) => signal_woke = true,
+            Ok(Woke::Command(Some(SyncCmd::RunActions))) | Err(_) => {}
+            Ok(Woke::Command(Some(SyncCmd::FetchBody { .. }))) => {}
         }
     }
 }
@@ -7654,5 +7742,403 @@ mod label_list_tests {
         )
         .await
         .unwrap();
+    }
+}
+
+/// The paperclip of a Gmail message, `has:attachment` and the files of the
+/// open message agree.
+#[cfg(test)]
+mod attachment_flag_tests {
+    use super::tests::gmail_account;
+    use super::*;
+
+    fn data(text: &str) -> String {
+        URL_SAFE_NO_PAD.encode(text)
+    }
+
+    /// A file part as Gmail gives it in the full format.
+    fn file(part_id: &str, mime_type: &str, name: &str, headers: Value) -> Value {
+        json!({
+            "partId": part_id, "mimeType": mime_type, "filename": name,
+            "headers": headers,
+            "body": {"size": 30_000, "attachmentId": format!("file-{part_id}")},
+        })
+    }
+
+    /// Gmail's resource of message `id` with the file `parts`, in the full
+    /// format, or in the metadata format (no parts) that sync reads.
+    fn resource(id: &str, labels: &[&str], from: &str, files: Vec<Value>, full: bool) -> Value {
+        let mut payload = json!({
+            "mimeType": "multipart/mixed",
+            "headers": [
+                {"name": "From", "value": from},
+                {"name": "To", "value": "me@test.dev"},
+                {"name": "Subject", "value": format!("Documents {id}")},
+                {"name": "Date", "value": "Thu, 03 Dec 2026 10:00:00 +0300"},
+                {"name": "Message-ID", "value": format!("<{id}@office.example>")},
+                {"name": "Content-Type", "value": "multipart/mixed; boundary=\"b\""},
+            ],
+        });
+        if full {
+            payload["partId"] = json!("");
+            payload["filename"] = json!("");
+            payload["body"] = json!({"size": 0});
+            let mut parts = vec![json!({
+                "partId": "0", "mimeType": "multipart/alternative", "filename": "",
+                "headers": [{"name": "Content-Type",
+                             "value": "multipart/alternative; boundary=\"a\""}],
+                "body": {"size": 0},
+                "parts": [
+                    {"partId": "0.0", "mimeType": "text/plain", "filename": "",
+                     "headers": [{"name": "Content-Type", "value": "text/plain; charset=utf-8"}],
+                     "body": {"size": 15, "data": data("See the files.")}},
+                    {"partId": "0.1", "mimeType": "text/html", "filename": "",
+                     "headers": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+                     "body": {"size": 21, "data": data("<p>See the files.</p>")}},
+                ],
+            })];
+            parts.extend(files);
+            payload["parts"] = Value::Array(parts);
+        }
+        json!({
+            "id": id, "threadId": format!("thread-{id}"), "labelIds": labels,
+            "internalDate": "1796281200000", "sizeEstimate": 92_000,
+            "snippet": "See the files.", "payload": payload,
+        })
+    }
+
+    /// The files of a message as the user got them: two PDF files and one
+    /// XML file, part ids 1 to 3, no Content-ID, with the `disposition`
+    /// that the mail app of the sender gives.
+    fn office_files(disposition: &str) -> Vec<Value> {
+        let attached = |name: &str| {
+            json!([
+                {"name": "Content-Type", "value": format!("application/octet-stream; name=\"{name}\"")},
+                {"name": "Content-Disposition", "value": format!("{disposition}; filename=\"{name}\"")},
+                {"name": "Content-Transfer-Encoding", "value": "base64"},
+            ])
+        };
+        vec![
+            file(
+                "1",
+                "application/pdf",
+                "invoice-29.pdf",
+                attached("invoice-29.pdf"),
+            ),
+            file("2", "application/pdf", "upd-5.pdf", attached("upd-5.pdf")),
+            file("3", "text/xml", "upd-5.xml", attached("upd-5.xml")),
+        ]
+    }
+
+    /// The file of a message that Flectar Mail sent, as `mail-builder`
+    /// writes it.
+    fn sent_files() -> Vec<Value> {
+        vec![file(
+            "1",
+            "application/pdf",
+            "offer.pdf",
+            json!([
+                {"name": "Content-Type", "value": "application/pdf"},
+                {"name": "Content-Disposition", "value": "attachment; filename=\"offer.pdf\""},
+                {"name": "Content-Transfer-Encoding", "value": "base64"},
+            ]),
+        )]
+    }
+
+    async fn store(ctx: &SyncCtx, config: &AccountConfig, resource: &Value) {
+        store_resources(
+            ctx,
+            config,
+            std::slice::from_ref(resource),
+            None,
+            true,
+            false,
+            None,
+            Arrivals::None,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Reads the body of `resource` as an open or a prefetch does.
+    async fn read_body(ctx: &SyncCtx, config: &AccountConfig, resource: &Value) {
+        let api = GmailApi::new(ctx.clone(), config.clone()).unwrap();
+        let body = hydrate_parts(&api, GMAIL_API, resource).await.unwrap();
+        let id = required_string(resource, "id").unwrap().to_owned();
+        store_hydrated_body(ctx, config, id, body).await.unwrap();
+    }
+
+    /// The flag of message `id`, the paperclip of its conversation, and
+    /// how many of its files the open message shows.
+    async fn shown(ctx: &SyncCtx, id: &str) -> (bool, bool, i64) {
+        let id = id.to_owned();
+        ctx.db
+            .read(move |conn| {
+                let (message, flag, thread_id): (i64, bool, i64) = conn.query_row(
+                    "SELECT id, has_attachments, thread_id FROM messages WHERE gm_msgid = ?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let files: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM attachments WHERE message_id = ?1 AND is_inline = 0",
+                    [message],
+                    |row| row.get(0),
+                )?;
+                let clip = repo::threads::get_summary(conn, thread_id)?
+                    .unwrap()
+                    .has_attachments;
+                Ok((flag, clip, files))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn found_by_has_attachment(ctx: &SyncCtx) -> Vec<String> {
+        ctx.db
+            .read(|conn| {
+                let query = crate::search::parse("has:attachment");
+                Ok(repo::search::search(conn, &query, 50)?
+                    .into_iter()
+                    .map(|thread| thread.subject)
+                    .collect())
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_read_message_stay_flagged_after_the_next_sync() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let cases = [
+            (
+                "office",
+                ["INBOX", "UNREAD"],
+                "Office <office@office.example>",
+                office_files("attachment"),
+            ),
+            // Some mail apps mark each file inline.
+            (
+                "inline",
+                ["INBOX", "UNREAD"],
+                "Office <office@yandex.example>",
+                office_files("inline"),
+            ),
+            (
+                "offer",
+                ["SENT", "UNREAD"],
+                "Me <me@test.dev>",
+                sent_files(),
+            ),
+        ];
+        for (id, labels, from, files) in cases {
+            let full = resource(id, &labels, from, files.clone(), true);
+            // Sync first finds the message in the metadata format, then the
+            // body arrives.
+            store(
+                &ctx,
+                &config,
+                &resource(id, &labels, from, files.clone(), false),
+            )
+            .await;
+            read_body(&ctx, &config, &full).await;
+            let files_shown = shown(&ctx, id).await.2;
+            assert_eq!(shown(&ctx, id).await, (true, true, files_shown), "{id}");
+            // The user reads it: the history gives the thread again in the
+            // metadata format, without the files.
+            store(
+                &ctx,
+                &config,
+                &resource(id, &labels[..1], from, files, false),
+            )
+            .await;
+            assert_eq!(shown(&ctx, id).await, (true, true, files_shown), "{id}");
+        }
+        assert_eq!(shown(&ctx, "office").await.2, 3);
+        assert_eq!(shown(&ctx, "inline").await.2, 3);
+        assert_eq!(shown(&ctx, "offer").await.2, 1);
+        let mut found = found_by_has_attachment(&ctx).await;
+        found.sort();
+        assert_eq!(
+            found,
+            ["Documents inline", "Documents offer", "Documents office"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_from_flectar_keeps_its_paperclip() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let draft = resource("draft", &["DRAFT"], "Me <me@test.dev>", sent_files(), true);
+        store(&ctx, &config, &draft).await;
+        read_body(&ctx, &config, &draft).await;
+        // The composer saves the draft: its files go to `draft_attachments`,
+        // and the file rows that sync stored go away.
+        let draft_id = ctx
+            .db
+            .write(|conn| {
+                let id: i64 = conn.query_row(
+                    "SELECT id FROM messages WHERE gm_msgid = 'draft'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "DELETE FROM attachments WHERE message_id = ?1 AND is_inline = 0",
+                    [id],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET has_attachments = 1 WHERE id = ?1",
+                    [id],
+                )?;
+                Ok(id)
+            })
+            .await
+            .unwrap();
+        finalize_sent_draft(
+            &ctx,
+            &config,
+            draft_id,
+            json!({"id": "sent", "threadId": "thread-draft"}),
+            "<sent@test.dev>",
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown(&ctx, "sent").await, (true, true, 0));
+        // The next sync finds the sent message in the metadata format.
+        let mut metadata = resource("sent", &["SENT"], "Me <me@test.dev>", sent_files(), false);
+        metadata["threadId"] = json!("thread-draft");
+        store(&ctx, &config, &metadata).await;
+        assert_eq!(shown(&ctx, "sent").await, (true, true, 0));
+        assert_eq!(found_by_has_attachment(&ctx).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_and_the_body_count_the_same_parts_as_files() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let cases = [
+            // An image that the HTML shows, without a disposition, as Gmail
+            // and Exchange often send it.
+            (
+                "logo",
+                file(
+                    "1",
+                    "image/png",
+                    "logo.png",
+                    json!([{"name": "Content-ID", "value": "<logo@office.example>"}]),
+                ),
+                false,
+            ),
+            // The same image, marked inline.
+            (
+                "banner",
+                file(
+                    "1",
+                    "image/png",
+                    "banner.png",
+                    json!([
+                        {"name": "Content-ID", "value": "<banner@office.example>"},
+                        {"name": "Content-Disposition", "value": "inline; filename=\"banner.png\""},
+                    ]),
+                ),
+                false,
+            ),
+            // A file that its mail app marks inline, without a Content-ID:
+            // the text cannot show it.
+            ("inline", office_files("inline").remove(0), true),
+            // A file without a name or a disposition.
+            (
+                "unnamed",
+                file(
+                    "1",
+                    "application/octet-stream",
+                    "",
+                    json!([{"name": "Content-Type", "value": "application/octet-stream"}]),
+                ),
+                true,
+            ),
+        ];
+        for (id, part, is_file) in cases {
+            let full = resource(id, &["INBOX"], "office@office.example", vec![part], true);
+            assert_eq!(
+                parse_resource(&full).unwrap().has_attachments,
+                is_file,
+                "{id} at sync"
+            );
+            store(&ctx, &config, &full).await;
+            read_body(&ctx, &config, &full).await;
+            assert_eq!(
+                shown(&ctx, id).await,
+                (is_file, is_file, i64::from(is_file)),
+                "{id} when read"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_message_with_a_wrong_flag_gets_its_paperclip_back() {
+        let (dir, ctx, config) = gmail_account().await;
+        let logo = file(
+            "1",
+            "image/png",
+            "logo.png",
+            json!([
+                {"name": "Content-ID", "value": "<logo@office.example>"},
+                {"name": "Content-Disposition", "value": "inline; filename=\"logo.png\""},
+            ]),
+        );
+        let messages = [
+            ("touched", sent_files()),
+            ("untouched", sent_files()),
+            ("draft", sent_files()),
+            ("inline", office_files("inline")),
+            ("logo", vec![logo]),
+        ];
+        for (id, files) in messages {
+            let labels: &[&str] = if id == "draft" {
+                &["DRAFT"]
+            } else {
+                &["INBOX"]
+            };
+            let full = resource(id, labels, "office@office.example", files, true);
+            store(&ctx, &config, &full).await;
+            read_body(&ctx, &config, &full).await;
+        }
+        // An earlier sync set the flag to 0, as the metadata format gave no
+        // files. An earlier version stored the files that their mail app
+        // marks inline as images of the text.
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "UPDATE messages SET has_attachments = 0;
+                     UPDATE threads SET attachment_count = 0;
+                     UPDATE attachments SET is_inline = 1
+                      WHERE message_id = (SELECT id FROM messages WHERE gm_msgid = 'inline');",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(shown(&ctx, "touched").await, (false, false, 1));
+        assert_eq!(shown(&ctx, "inline").await, (false, false, 0));
+
+        // The next sync of its thread corrects it.
+        let metadata = resource(
+            "touched",
+            &["INBOX"],
+            "office@office.example",
+            sent_files(),
+            false,
+        );
+        store(&ctx, &config, &metadata).await;
+        assert_eq!(shown(&ctx, "touched").await, (true, true, 1));
+        assert_eq!(shown(&ctx, "untouched").await, (false, false, 1));
+
+        // The store corrects the others when it opens.
+        let db = crate::db::Db::open(&dir.path().join("mail.db")).unwrap();
+        let reopened = SyncCtx { db, ..ctx.clone() };
+        assert_eq!(shown(&reopened, "untouched").await, (true, true, 1));
+        assert_eq!(shown(&reopened, "inline").await, (true, true, 3));
+        // An image that the text shows stays one.
+        assert_eq!(shown(&reopened, "logo").await, (false, false, 0));
+        // The files of the composer give a draft its flag.
+        assert!(!shown(&reopened, "draft").await.0);
     }
 }

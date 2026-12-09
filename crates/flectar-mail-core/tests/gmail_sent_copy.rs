@@ -12,6 +12,7 @@ use gmail_support::{Gmail, start_core, start_gmail, subjects, sync, trust_server
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
 #[path = "support/gmail.rs"]
 mod gmail_support;
 
@@ -170,7 +171,7 @@ fn sent_composer_drafts_show_their_text_and_files() {
         // The app did not download the text-only message again from Gmail.
         // Gmail names its messages by the id of the draft and a number.
         let gmail = gmail.lock().unwrap();
-        let downloads = gmail.requests.iter().filter(|request| {
+        let downloads = gmail.targets.iter().filter(|request| {
             request.contains("format=full")
                 && (request.contains("/messages/thanks-") || request.contains("/threads/thanks?"))
         });
