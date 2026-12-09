@@ -17,7 +17,10 @@ fn summary_from_row(row: &Row) -> rusqlite::Result<ThreadSummary> {
         message_count: row.get("message_count")?,
         unread_count: row.get("unread_count")?,
         is_starred: row.get::<_, i64>("starred_count")? > 0,
-        has_attachments: row.get::<_, i64>("attachment_count")? > 0,
+        // The stored count can be older than the files of a draft, which the
+        // total reads live.
+        has_attachments: row.get::<_, i64>("attachment_count")? > 0
+            || row.get::<_, i64>("attachment_total")? > 0,
         has_replied: row.get::<_, i64>("has_replied")? > 0,
         high_importance: row.get::<_, i64>("important_count")? > 0,
         snoozed_until: row.get("snoozed_until")?,
@@ -28,21 +31,32 @@ fn summary_from_row(row: &Row) -> rusqlite::Result<ThreadSummary> {
                 .unwrap_or_default(),
         ),
         verification_code: row.get("verification_code")?,
-        first_attachment: row
-            .get::<_, Option<String>>("first_attachment")?
-            .map(|json| {
-                parse_json_column::<(i64, Option<String>, Option<String>, Option<i64>)>(&json, 16)
-            })
-            .transpose()?
-            .map(|(id, filename, mime_type, size)| AttachmentMeta {
-                id,
-                filename: filename.map(|name| crate::mime::shown_attachment_name(&name)),
-                mime_type,
-                size,
-                is_inline: false,
-            }),
+        first_attachment: first_attachment(row, 16)?,
         attachment_total: row.get("attachment_total")?,
     })
+}
+
+/// The `first_attachment` column of a list row. A file of a draft can have no
+/// type, thus it gets the type of its name, as the reader gives it.
+fn first_attachment(row: &Row, column: usize) -> rusqlite::Result<Option<AttachmentMeta>> {
+    let Some(json) = row.get::<_, Option<String>>("first_attachment")? else {
+        return Ok(None);
+    };
+    let (id, filename, mime_type, size) =
+        parse_json_column::<(i64, Option<String>, Option<String>, Option<i64>)>(&json, column)?;
+    let mime_type = match (mime_type, &filename) {
+        (None, Some(name)) if crate::draft_files::staged_row_id(id).is_some() => {
+            Some(crate::queue::mime_guess_from_name(name))
+        }
+        (mime_type, _) => mime_type,
+    };
+    Ok(Some(AttachmentMeta {
+        id,
+        filename: filename.map(|name| crate::mime::shown_attachment_name(&name)),
+        mime_type,
+        size,
+        is_inline: false,
+    }))
 }
 
 /// Parse a SQLite `group_concat` result ("1,3,5") into a list of ids.
@@ -684,19 +698,7 @@ fn message_summary_from_row(row: &Row) -> rusqlite::Result<MessageSummary> {
                 .unwrap_or_default(),
         ),
         verification_code: row.get("verification_code")?,
-        first_attachment: row
-            .get::<_, Option<String>>("first_attachment")?
-            .map(|json| {
-                parse_json_column::<(i64, Option<String>, Option<String>, Option<i64>)>(&json, 20)
-            })
-            .transpose()?
-            .map(|(id, filename, mime_type, size)| AttachmentMeta {
-                id,
-                filename: filename.map(|name| crate::mime::shown_attachment_name(&name)),
-                mime_type,
-                size,
-                is_inline: false,
-            }),
+        first_attachment: first_attachment(row, 20)?,
         attachment_total: row.get("attachment_total")?,
     })
 }

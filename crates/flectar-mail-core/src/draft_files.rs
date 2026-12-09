@@ -152,8 +152,9 @@ mod tests {
         saved.unwrap()
     }
 
-    /// The paperclip, the first file and the count of files of the draft in
-    /// the list of messages and in the list of conversations.
+    /// The paperclip, the name and the type of the first file, and the count
+    /// of files of the draft in the list of messages and in the list of
+    /// conversations.
     async fn listed(core: &Core) -> [(bool, Option<String>, i64); 2] {
         let page = MessagePageRequest {
             cursor: None,
@@ -176,7 +177,15 @@ mod tests {
         let [thread] = &threads[..] else {
             panic!("{} conversations", threads.len())
         };
-        let name = |file: &Option<AttachmentMeta>| file.as_ref().and_then(|f| f.filename.clone());
+        let name = |file: &Option<AttachmentMeta>| {
+            file.as_ref().map(|f| {
+                format!(
+                    "{} {}",
+                    f.filename.clone().unwrap(),
+                    f.mime_type.clone().unwrap()
+                )
+            })
+        };
         [
             (
                 message.has_attachments,
@@ -222,7 +231,7 @@ mod tests {
         let core = start(temp.path()).await;
         let draft_id = save(&core, draft(None, two_files(temp.path())), by_agent).await;
 
-        let first = Some("offer.pdf".to_owned());
+        let first = Some("offer.pdf application/pdf".to_owned());
         assert_eq!(
             listed(&core).await,
             [(true, first.clone(), 2), (true, first, 2)]
@@ -272,6 +281,17 @@ mod tests {
         assert_eq!(found(&core, "has:attachment").await, 1);
         let [message, thread] = listed(&core).await;
         assert!(message.0 && thread.0);
+
+        // A conversation that was stored before the files of drafts counted.
+        core.db
+            .write(|conn| {
+                conn.execute("UPDATE threads SET attachment_count = 0", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let [_, thread] = listed(&core).await;
+        assert!(thread.0);
     }
 
     #[tokio::test]
@@ -286,7 +306,7 @@ mod tests {
             .attachments
             .retain(|file| file.filename == "plan.txt");
         save(&core, opened, false).await;
-        let plan = Some("plan.txt".to_owned());
+        let plan = Some("plan.txt text/plain".to_owned());
         assert_eq!(
             listed(&core).await,
             [(true, plan.clone(), 1), (true, plan, 1)]
