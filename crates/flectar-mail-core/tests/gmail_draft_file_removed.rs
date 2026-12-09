@@ -167,7 +167,7 @@ fn a_file_removed_from_a_gmail_draft_goes_from_the_list_after_sync() {
         assert_eq!(found(&core, "has:attachment").await, 1);
         assert_eq!(found(&core, "filename:plan").await, 1);
         assert_eq!(found(&core, "filename:offer").await, 0);
-        // The composer opens the same file again.
+        // The composer opens the same draft again: only the plan is left.
         let opened = core.get_draft(draft_id).await.unwrap();
         assert_eq!(names(&opened), ["plan.txt"]);
     });

@@ -2102,17 +2102,18 @@ mod tests {
     /// "Invoices", and returns its id.
     async fn receive_parts(host: &mut DraftingHost, subject: &str, parts: &[u8]) -> i64 {
         let local = flectar_mail_core::mail_import::Destination::Local;
-        receive_parts_in(host, local, subject, parts).await
+        receive_parts_in(host, local, subject, parts).await.0
     }
 
     /// Imports a `multipart/mixed` message with `parts` into the folder
-    /// "Invoices" of `destination`, and returns its id.
+    /// "Invoices" of `destination`, and returns its id and the id of that
+    /// folder.
     async fn receive_parts_in(
         host: &mut DraftingHost,
         destination: flectar_mail_core::mail_import::Destination,
         subject: &str,
         parts: &[u8],
-    ) -> i64 {
+    ) -> (i64, i64) {
         use flectar_mail_core::mail_import::{
             ChosenFile, MailImportProgress, MailImportRequest, scan_files,
         };
@@ -2156,14 +2157,15 @@ mod tests {
             .call("list_messages", json!({ "folder_id": report.folders[0] }))
             .await
             .unwrap();
-        listed["messages"]
+        let id = listed["messages"]
             .as_array()
             .unwrap()
             .iter()
             .find(|message| message["subject"] == subject)
             .unwrap()["id"]
             .as_i64()
-            .unwrap()
+            .unwrap();
+        (id, report.folders[0])
     }
 
     /// The id of the only attachment, as an agent reads it.
@@ -3077,7 +3079,7 @@ mod tests {
         let accounts = core.list_accounts().await.unwrap();
         let pop3 = accounts.iter().find(|a| a.email == "alex@pop.example");
         let pop3 = Destination::Account(pop3.unwrap().id);
-        let asked = receive_parts_in(
+        let (asked, received_folder) = receive_parts_in(
             &mut host,
             pop3,
             "Quote",
@@ -3100,22 +3102,7 @@ mod tests {
             .unwrap();
         assert_eq!(created["attachments"], json!(["offer.pdf", "plan.txt"]));
         let draft_id = created["draft_id"].as_i64().unwrap();
-        let folder_of = |id: i64| {
-            let core = source.file_core();
-            async move {
-                core.db
-                    .read(move |conn| {
-                        Ok(conn.query_row(
-                            "SELECT folder_id FROM messages WHERE id = ?1",
-                            [id],
-                            |row| row.get::<_, i64>(0),
-                        )?)
-                    })
-                    .await
-                    .unwrap()
-            }
-        };
-        let received_folder = Scope::Folder(folder_of(asked).await);
+        let received_folder = Scope::Folder(received_folder);
         let drafts = Scope::Unified(StandardMailbox::Drafts);
         let the_plan = b"The plan".to_vec();
 
@@ -3126,8 +3113,8 @@ mod tests {
             seen_rows(&source, drafts, "").await,
             [("Quote".to_owned(), true, offer_chip.clone(), 2)]
         );
-        // The reader shows the files of the draft with their bytes, and no
-        // files for the received message.
+        // The reader opens the last message, the draft, and shows its files
+        // with their bytes. It loads no files for a message that is not open.
         let both = vec![
             ("offer.pdf".to_owned(), invoice()),
             ("plan.txt".to_owned(), the_plan.clone()),
@@ -3147,6 +3134,11 @@ mod tests {
             [("Quote".to_owned(), false, None, 0)]
         );
         assert_eq!(opened(&source, drafts, "Re: Quote").await, [(true, both)]);
+        // The user opens the received message: it has no files.
+        assert_eq!(
+            opened(&source, received_folder, "Quote").await,
+            [(false, Vec::new())]
+        );
         source.set_grouping(MailGrouping::Conversations);
         // The search of the window finds the draft by its files.
         for query in ["has:attachment", "filename:plan", "filename:offer"] {
