@@ -469,14 +469,19 @@ mod tests {
 
         /// Starts the app with its own data and cache folders.
         async fn start_with(paths: flectar_mail_core::config::Paths) -> Self {
+            let data_dir = paths.data_dir.clone();
+            let core = Arc::new(flectar_mail_core::Core::start_mail_ui(paths).await.unwrap());
+            Self::start_on(core, &data_dir).await
+        }
+
+        /// Connects the host to the app of `core`, whose data folder is
+        /// `data_dir`, and gives the app one account.
+        async fn start_on(core: Arc<flectar_mail_core::Core>, data_dir: &std::path::Path) -> Self {
             use flectar_mail_core::models::{
                 AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings,
                 MailProtocol, PortableAccountConfig, Provider,
             };
 
-            let data_dir = paths.data_dir.clone();
-            let data_dir = data_dir.as_path();
-            let core = Arc::new(flectar_mail_core::Core::start_mail_ui(paths).await.unwrap());
             core.import_account_configs(vec![PortableAccountConfig {
                 email: "alex@example.com".into(),
                 display_name: None,
@@ -2096,8 +2101,20 @@ mod tests {
     /// Imports a `multipart/mixed` message with `parts` into the folder
     /// "Invoices", and returns its id.
     async fn receive_parts(host: &mut DraftingHost, subject: &str, parts: &[u8]) -> i64 {
+        let local = flectar_mail_core::mail_import::Destination::Local;
+        receive_parts_in(host, local, subject, parts).await
+    }
+
+    /// Imports a `multipart/mixed` message with `parts` into the folder
+    /// "Invoices" of `destination`, and returns its id.
+    async fn receive_parts_in(
+        host: &mut DraftingHost,
+        destination: flectar_mail_core::mail_import::Destination,
+        subject: &str,
+        parts: &[u8],
+    ) -> i64 {
         use flectar_mail_core::mail_import::{
-            ChosenFile, Destination, MailImportProgress, MailImportRequest, scan_files,
+            ChosenFile, MailImportProgress, MailImportRequest, scan_files,
         };
 
         let mail = tempfile::tempdir().unwrap();
@@ -2124,7 +2141,7 @@ mod tests {
                 MailImportRequest {
                     folders: (0..source.folders.len()).collect(),
                     source,
-                    destination: Destination::Local,
+                    destination,
                     parent_folder: None,
                     loose_folder_name: "Invoices".into(),
                     own_addresses: Vec::new(),
@@ -2951,5 +2968,248 @@ mod tests {
         .await;
         assert!(response.is_error);
         assert_eq!(response.text, NOT_REACHABLE);
+    }
+
+    /// A list row as the user sees it: the subject, the paperclip, the name
+    /// and the type of the file on the chip, and the count of files.
+    type SeenRow = (String, bool, Option<String>, i64);
+
+    /// The rows of `scope` that the list of the window shows for `query`.
+    async fn seen_rows(
+        source: &crate::mail::CoreMailSource,
+        scope: crate::mail_scope::Scope,
+        query: &str,
+    ) -> Vec<SeenRow> {
+        let page = source.load_page(scope, query, None, 50, false).await;
+        page.unwrap()
+            .messages
+            .iter()
+            .map(|row| {
+                let chip = row.first_attachment.as_ref().map(|file| {
+                    let name = file.filename.as_deref().unwrap_or("?");
+                    format!("{name} {}", file.mime_type.as_deref().unwrap_or("?"))
+                });
+                let total = row.attachment_total;
+                (row.subject.clone(), row.has_attachments, chip, total)
+            })
+            .collect()
+    }
+
+    /// The messages that the reader shows when the user opens the row with
+    /// `subject` in `scope`: the paperclip of each message, and the name and
+    /// the bytes of each file, as the user opens it.
+    async fn opened(
+        source: &crate::mail::CoreMailSource,
+        scope: crate::mail_scope::Scope,
+        subject: &str,
+    ) -> Vec<(bool, Vec<(String, Vec<u8>)>)> {
+        let page = source.load_page(scope, "", None, 50, false).await.unwrap();
+        let row = page
+            .messages
+            .iter()
+            .find(|row| row.subject == subject)
+            .unwrap_or_else(|| panic!("no row {subject}"));
+        let conversation = source.load_conversation(row, None).await.unwrap();
+        let mut shown = Vec::new();
+        for message in &conversation.messages {
+            let mut files = Vec::new();
+            for file in &message.attachments {
+                let path = source.attachment_path(file.id).await.unwrap();
+                let name = file.filename.clone().unwrap_or_default();
+                files.push((name, std::fs::read(path).unwrap()));
+            }
+            shown.push((message.has_attachments, files));
+        }
+        shown
+    }
+
+    /// The user's words: "flectar doesn't show that draft has attachments
+    /// until you start edit the draft". An agent writes a reply with two
+    /// files through the MCP tools. The window shows the files at once: in
+    /// the list, in the reader and in the search. A received message in the
+    /// same conversation has no files, and it shows none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_sees_the_files_of_an_agent_draft_before_an_edit() {
+        use crate::mail_scope::{Scope, StandardMailbox};
+        use flectar_mail_core::mail_import::Destination;
+        use flectar_mail_core::models::{
+            AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings, MailGrouping,
+            MailProtocol, PortableAccountConfig, Provider,
+        };
+
+        let profile = tempfile::tempdir().unwrap();
+        let home = visible_folder();
+        let source = crate::mail::CoreMailSource::start(
+            flectar_mail_core::config::Paths::for_tests(profile.path()),
+            Arc::new(
+                flectar_mail_core::accounts::credentials::DevelopmentFileCredentialStore::new(
+                    profile.path().join("credentials.json"),
+                ),
+            ),
+            Arc::new(flectar_mail_core::oauth::redirect::LoopbackRedirectBroker::default()),
+        )
+        .await
+        .unwrap();
+        let mut host = DraftingHost::start_on(source.file_core(), profile.path()).await;
+        // A POP3 account keeps its mail on this device, thus the received
+        // message and the reply of the agent are in one conversation, as on a
+        // mail server.
+        let core = source.file_core();
+        let pop3 = PortableAccountConfig {
+            email: "alex@pop.example".into(),
+            display_name: None,
+            name: None,
+            provider: Provider::Generic,
+            auth_kind: AuthKind::Password,
+            mail_protocol: MailProtocol::Pop3,
+            username: "alex@pop.example".into(),
+            jmap_url: String::new(),
+            incoming_host: "pop.example.com".into(),
+            incoming_port: 995,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            settings: AccountSettings::new(MailConnectionSettings::new(
+                ConnectionSecurity::Tls,
+                ConnectionSecurity::Tls,
+            )),
+        };
+        core.import_account_configs(vec![pop3]).await.unwrap();
+        let accounts = core.list_accounts().await.unwrap();
+        let pop3 = accounts.iter().find(|a| a.email == "alex@pop.example");
+        let pop3 = Destination::Account(pop3.unwrap().id);
+        let asked = receive_parts_in(
+            &mut host,
+            pop3,
+            "Quote",
+            &part("Content-Type: text/plain", b"Send the offer and the plan."),
+        )
+        .await;
+        let offer = home.path().join("offer.pdf");
+        std::fs::write(&offer, invoice()).unwrap();
+        let plan = home.path().join("plan.txt");
+        std::fs::write(&plan, "The plan").unwrap();
+        let created = host
+            .call(
+                "create_draft",
+                json!({
+                    "reply_to_message_id": asked, "subject": "Re: Quote",
+                    "text": "The offer and the plan.", "attach": [offer, plan],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["attachments"], json!(["offer.pdf", "plan.txt"]));
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        let folder_of = |id: i64| {
+            let core = source.file_core();
+            async move {
+                core.db
+                    .read(move |conn| {
+                        Ok(conn.query_row(
+                            "SELECT folder_id FROM messages WHERE id = ?1",
+                            [id],
+                            |row| row.get::<_, i64>(0),
+                        )?)
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let received_folder = Scope::Folder(folder_of(asked).await);
+        let drafts = Scope::Unified(StandardMailbox::Drafts);
+        let the_plan = b"The plan".to_vec();
+
+        // No one opens the draft in the composer. The conversation row of
+        // Drafts shows the paperclip and the chip of the first file.
+        let offer_chip = Some("offer.pdf application/pdf".to_owned());
+        assert_eq!(
+            seen_rows(&source, drafts, "").await,
+            [("Quote".to_owned(), true, offer_chip.clone(), 2)]
+        );
+        // The reader shows the files of the draft with their bytes, and no
+        // files for the received message.
+        let both = vec![
+            ("offer.pdf".to_owned(), invoice()),
+            ("plan.txt".to_owned(), the_plan.clone()),
+        ];
+        assert_eq!(
+            opened(&source, drafts, "Quote").await,
+            [(false, Vec::new()), (true, both.clone())]
+        );
+        // Each message on its own: only the draft has the paperclip.
+        source.set_grouping(MailGrouping::Messages);
+        assert_eq!(
+            seen_rows(&source, drafts, "").await,
+            [("Re: Quote".to_owned(), true, offer_chip.clone(), 2)]
+        );
+        assert_eq!(
+            seen_rows(&source, received_folder, "").await,
+            [("Quote".to_owned(), false, None, 0)]
+        );
+        assert_eq!(opened(&source, drafts, "Re: Quote").await, [(true, both)]);
+        source.set_grouping(MailGrouping::Conversations);
+        // The search of the window finds the draft by its files.
+        for query in ["has:attachment", "filename:plan", "filename:offer"] {
+            let found = seen_rows(&source, drafts, query).await;
+            assert_eq!(found.len(), 1, "{query}: {found:?}");
+        }
+        // The agent finds it too.
+        let found = host
+            .call("search_messages", json!({ "query": "has:attachment" }))
+            .await
+            .unwrap();
+        let ids = found["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [draft_id], "{found}");
+
+        // The agent takes the offer off. The window shows only the plan.
+        host.call(
+            "update_draft",
+            json!({ "draft_id": draft_id, "remove_attachments": ["offer.pdf"] }),
+        )
+        .await
+        .unwrap();
+        let plan_chip = Some("plan.txt text/plain".to_owned());
+        assert_eq!(
+            seen_rows(&source, drafts, "").await,
+            [("Quote".to_owned(), true, plan_chip, 1)]
+        );
+        assert_eq!(
+            opened(&source, drafts, "Quote").await,
+            [
+                (false, Vec::new()),
+                (true, vec![("plan.txt".to_owned(), the_plan)])
+            ]
+        );
+        assert!(
+            seen_rows(&source, drafts, "filename:offer")
+                .await
+                .is_empty()
+        );
+
+        // The user opens the draft in the composer, takes the plan off and
+        // saves. No row and no message shows a paperclip.
+        let row = source.load_page(drafts, "", None, 50, false).await.unwrap();
+        let mut edited = source.load_draft(&row.messages[0]).await.unwrap();
+        assert_eq!(edited.attachments.len(), 1);
+        edited.attachments.clear();
+        source.save_draft(edited).await.unwrap();
+        assert_eq!(
+            seen_rows(&source, drafts, "").await,
+            [("Quote".to_owned(), false, None, 0)]
+        );
+        assert_eq!(
+            opened(&source, drafts, "Quote").await,
+            [(false, Vec::new()), (false, Vec::new())]
+        );
+        assert!(
+            seen_rows(&source, drafts, "has:attachment")
+                .await
+                .is_empty()
+        );
     }
 }
