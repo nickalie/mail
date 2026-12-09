@@ -4,8 +4,6 @@
 //! The test process trusts its certificate through SSL_CERT_FILE, which only
 //! Linux and the BSDs honour. The verifier reads it once per process, so a file
 //! that uses this module keeps to one test.
-// Each test file uses only some of these helpers.
-#![allow(dead_code)]
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flectar_mail_core::Core;
