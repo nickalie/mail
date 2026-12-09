@@ -447,7 +447,8 @@ impl Db {
         // Run migrations on a throwaway connection before the threads start.
         prepare_store(path, StoreKind::Mail, "mail", |conn| {
             migrations::run(conn)?;
-            repo::contacts::backfill_folded(conn)
+            repo::contacts::backfill_folded(conn)?;
+            repo::messages::repair_attachment_flags(conn)
         })?;
         let write_tx = spawn_conn_thread(path.to_path_buf(), "writer", StoreKind::Mail, false)?;
         let read_tx = spawn_conn_thread(path.to_path_buf(), "reader", StoreKind::Mail, true)?;

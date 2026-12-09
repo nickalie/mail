@@ -1036,6 +1036,58 @@ pub fn mime_plan(conn: &Connection, id: i64) -> Result<Option<MimePlan>> {
         .map_err(Into::into)
 }
 
+/// Give the paperclip back to the messages whose stored body has a file,
+/// but whose flag is 0. It repairs what earlier versions stored:
+///
+/// - A part marked `inline` with a file name and no Content-ID was stored as
+///   an image of the text. It is a file ([`crate::mime::part_is_inline`]).
+///   A stored part that has a name and no Content-ID, but is inline, can only
+///   come from that rule.
+/// - Each Gmail sync wrote the flag from Gmail's metadata format, which gives
+///   no files.
+///
+/// A draft keeps the files and the flag that its composer gave it. Cheap when
+/// no message needs it, thus it runs each time the store opens.
+pub fn repair_attachment_flags(conn: &Connection) -> Result<()> {
+    const CACHED_MESSAGE: &str = "SELECT id FROM messages
+         WHERE body_state = 'cached' AND is_draft = 0";
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        &format!(
+            "UPDATE attachments SET is_inline = 0
+             WHERE is_inline = 1 AND content_id IS NULL
+               AND length(trim(COALESCE(filename, ''))) > 0
+               AND message_id IN ({CACHED_MESSAGE})"
+        ),
+        [],
+    )?;
+    let stale = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT m.id, m.thread_id FROM messages m
+             WHERE m.has_attachments = 0 AND m.id IN ({CACHED_MESSAGE})
+               AND EXISTS (SELECT 1 FROM attachments f
+                           WHERE f.message_id = m.id AND f.is_inline = 0)"
+        ))?;
+        stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, Option<i64>)>>>()?
+    };
+    let mut threads = Vec::new();
+    for (id, thread_id) in stale {
+        tx.execute(
+            "UPDATE messages SET has_attachments = 1 WHERE id = ?1",
+            [id],
+        )?;
+        if let Some(thread_id) = thread_id.filter(|thread_id| !threads.contains(thread_id)) {
+            threads.push(thread_id);
+        }
+    }
+    for thread_id in threads {
+        super::threads::recompute(&tx, thread_id)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn store_body(
     conn: &Connection,
     id: i64,
