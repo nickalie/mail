@@ -50,6 +50,14 @@ pub struct Draft {
 pub struct Gmail {
     pub drafts: BTreeMap<String, Draft>,
     history: Vec<String>,
+    /// The method and path of every request to the Gmail API, in order.
+    pub requests: Vec<String>,
+    /// Gmail says that the account sent too many requests, and names no
+    /// time to wait: the account chooses its wait.
+    pub limited: bool,
+    /// Gmail refuses the access token, as it does after the user took back
+    /// the grant.
+    pub unauthorized: bool,
 }
 
 impl Gmail {
@@ -119,6 +127,19 @@ impl Gmail {
         }
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let path = path.strip_prefix("/gmail/v1/users/me/").unwrap_or(path);
+        self.requests.push(format!("{method} {path}"));
+        if self.unauthorized {
+            let message = "Request had invalid authentication credentials.";
+            return (401, json!({"error": {"code": 401, "message": message}}));
+        }
+        if self.limited {
+            let message = "User-rate limit exceeded.";
+            let reason = json!([{"reason": "userRateLimitExceeded"}]);
+            return (
+                429,
+                json!({"error": {"message": message, "errors": reason}}),
+            );
+        }
         let parts = path.split('/').collect::<Vec<_>>();
         let missing = (404, json!({"error": {"message": target}}));
         // A request names a message by its id, which a new version changes.

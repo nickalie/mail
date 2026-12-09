@@ -36,6 +36,8 @@ use std::{
 };
 use tokio::{runtime::Handle, task::JoinHandle};
 
+pub(crate) use attachments::remove_left_copies;
+
 /// How long a connected bridge gets to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Calls all agents together may make in a minute.
@@ -1184,7 +1186,8 @@ async fn create_draft(
     let text = draft_text(arguments)?.unwrap_or_default();
     let recipients = to.len() + cc.len() + bcc.len();
     let mut files = Vec::new();
-    let attached = attachments::attach(core, &mut files, &arguments.files("attach")?).await?;
+    let attached =
+        attachments::attach(core, access, &mut files, &arguments.files("attach")?).await?;
     let names = attachments::names(&files);
     let draft_id = core
         .save_agent_draft(
@@ -1212,7 +1215,7 @@ async fn create_draft(
         text: format!(
             "Saved draft {draft_id} in the Drafts of {from}.{} The user reviews and sends it in \
              Flectar Mail.",
-            attachments::summary("Attached", &attached),
+            attachments::summary("Attached", &attached.names),
         ),
         structured: json!({
             "draft_id": draft_id,
@@ -1297,8 +1300,13 @@ async fn update_draft(
     }
     let removed = arguments.files("remove_attachments")?;
     attachments::remove(&mut draft.attachments, &removed)?;
-    let attached =
-        attachments::attach(core, &mut draft.attachments, &arguments.files("attach")?).await?;
+    let attached = attachments::attach(
+        core,
+        access,
+        &mut draft.attachments,
+        &arguments.files("attach")?,
+    )
+    .await?;
     let names = attachments::names(&draft.attachments);
     draft.draft_id = Some(draft_id);
     let account_id = draft.account_id;
@@ -1313,7 +1321,7 @@ async fn update_draft(
         text: format!(
             "Saved draft {saved}.{}{} The user reviews and sends it in Flectar Mail.",
             attachments::summary("Removed", &removed),
-            attachments::summary("Attached", &attached),
+            attachments::summary("Attached", &attached.names),
         ),
         structured: json!({
             "draft_id": saved,

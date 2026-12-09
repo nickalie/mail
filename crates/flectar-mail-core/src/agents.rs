@@ -204,11 +204,15 @@ impl Core {
             .await
     }
 
-    /// Tells if `path`, with its links resolved, is in a folder where Flectar
-    /// Mail keeps mail, keys and settings. Agents cannot attach those files,
-    /// and cannot save files there.
+    /// Tells if `path` is in a folder where Flectar Mail keeps mail, keys
+    /// and settings. Agents cannot attach those files, and cannot save files
+    /// there. A path can name these folders as the app names them, or with
+    /// their links resolved.
     pub async fn keeps_file(&self, path: &Path) -> bool {
         for folder in [&self.paths.data_dir, &self.paths.cache_dir] {
+            if path.starts_with(folder) {
+                return true;
+            }
             if let Ok(folder) = tokio::fs::canonicalize(folder).await
                 && path.starts_with(folder)
             {
@@ -216,6 +220,13 @@ impl Core {
             }
         }
         false
+    }
+
+    /// The folder for the copies of the files that agents attach. A copy
+    /// stays there until its draft keeps a copy of its own. If the app stops
+    /// before that, the app removes the copy when it starts again.
+    pub fn agent_file_copies_dir(&self) -> std::path::PathBuf {
+        self.paths.temp_dir()
     }
 
     /// Changes what agents may do, read and written on the writer thread so

@@ -23,6 +23,9 @@ pub(crate) const MAX_SUBJECT_CHARS: usize = 998;
 pub(crate) const MAX_DRAFT_CHARS: usize = 100_000;
 /// The longest path or name of a file that a tool takes.
 pub(crate) const MAX_PATH_CHARS: usize = 1024;
+/// What the draft tools tell agents about the files they can attach.
+const ATTACH_RULES: &str = "Only works when the user lets agents attach files. Links, hidden \
+files, files in hidden folders, and the files of Flectar Mail and of the system are refused.";
 
 pub(crate) struct Tool {
     pub(crate) name: &'static str,
@@ -151,8 +154,8 @@ when the user allows it, from their mail.",
         title: "Write a draft",
         description: "Saves a new plain-text draft in Drafts for the user to review and send in \
 Flectar Mail. Pass reply_to_message_id to answer a message, and it goes in that conversation. \
-Pass attach to add files from the user's computer. Agents can't send. Only works when the user \
-lets agents write drafts.",
+Pass attach to add files from the user's computer, when the user also lets agents attach files. \
+Agents can't send. Only works when the user lets agents write drafts.",
         input_schema: create_draft,
         effect: Effect {
             read_only: false,
@@ -165,8 +168,8 @@ lets agents write drafts.",
         name: "update_draft",
         title: "Change a draft",
         description: "Changes a draft an agent wrote, while the user hasn't changed it. Only the \
-fields given change. attach adds files from the user's computer, and remove_attachments takes \
-attachments off.",
+fields given change. attach adds files from the user's computer, when the user lets agents attach \
+files, and remove_attachments takes attachments off.",
         input_schema: update_draft,
         effect: Effect {
             read_only: false,
@@ -375,8 +378,8 @@ fn create_draft() -> Value {
             "bcc": recipients("Like to."),
             "subject": { "type": "string", "maxLength": MAX_SUBJECT_CHARS },
             "text": { "type": "string", "maxLength": MAX_DRAFT_CHARS },
-            "attach": files("Absolute paths of files on the user's computer to attach, 25 MB in \
-    all at most."),
+            "attach": files(&format!("Absolute paths of files on the user's computer to \
+    attach, 25 MB in all at most. {ATTACH_RULES}")),
         },
         "required": ["subject", "text"],
         "additionalProperties": false,
@@ -393,8 +396,9 @@ fn update_draft() -> Value {
             "bcc": recipients("Replaces the draft's bcc."),
             "subject": { "type": "string", "maxLength": MAX_SUBJECT_CHARS },
             "text": { "type": "string", "maxLength": MAX_DRAFT_CHARS },
-            "attach": files("Absolute paths of files on the user's computer to attach, 25 MB in \
-    all at most with the files the draft has. A file replaces an attachment of the same name."),
+            "attach": files(&format!("Absolute paths of files on the user's computer to \
+    attach, 25 MB in all at most with the files the draft has. A file replaces an attachment of \
+    the same name. {ATTACH_RULES}")),
             "remove_attachments": files("File names of the draft's attachments to take off."),
         },
         "required": ["draft_id"],

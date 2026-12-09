@@ -588,9 +588,10 @@ pub struct AccountSettings {
     /// How often the account checks for new mail.
     #[serde(default)]
     pub check_interval: CheckInterval,
-    /// IMAP and JMAP accounts: the server tells of new mail as it arrives
-    /// (IMAP IDLE, JMAP's event source). Off, the account checks at its
-    /// interval instead. An account that checks only when asked doesn't
+    /// IMAP, JMAP and Gmail accounts: the server tells of new mail as it
+    /// arrives (IMAP IDLE, JMAP's event source; for Gmail, IMAP IDLE wakes
+    /// the sync through its API). Off, the account checks at its interval
+    /// instead. An account that checks only when asked doesn't
     /// listen either.
     #[serde(default = "push_default")]
     pub push: bool,
@@ -3869,6 +3870,9 @@ pub struct AgentAccess {
     pub shown_folders: Vec<i64>,
     /// Write drafts for the user to review and send. Agents never send them.
     pub can_write_drafts: bool,
+    /// Attach files from the user's computer to the drafts that agents
+    /// write. Settings saved before this switch existed read it as off.
+    pub can_attach_files: bool,
     /// Save the attachments of messages as new files on this computer.
     pub can_save_attachments: bool,
     /// Mark messages read or unread, flagged or not.

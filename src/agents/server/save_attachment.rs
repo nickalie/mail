@@ -338,6 +338,13 @@ fn share_hint(sandboxed: bool, app_id: &str, kind: ErrorKind, folder: &Path) -> 
 /// Tells if `file`, in a resolved folder, is hidden or in a folder where apps
 /// keep their settings.
 fn holds_settings(file: &Path) -> bool {
+    in_hidden_folder(file) || has_settings_name(file)
+}
+
+/// Tells if a folder of `file` has the hidden attribute of Windows. The check
+/// reads each folder by its path again. Thus a folder that changes to a
+/// junction after the caller resolved `file` can pass it.
+pub(super) fn in_hidden_folder(file: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -347,15 +354,23 @@ fn holds_settings(file: &Path) -> bool {
             .ancestors()
             .skip(1)
             .filter(|folder| folder.file_name().is_some());
-        if folders.any(|folder| {
+        folders.any(|folder| {
             folder.metadata().map_or(true, |folder| {
                 folder.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
             })
-        }) {
-            return true;
-        }
+        })
     }
-    let mut names = file
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// Tells if a name in `path` is hidden, or is a folder where apps keep their
+/// settings. The check reads only the text of `path`.
+pub(super) fn has_settings_name(path: &Path) -> bool {
+    let mut names = path
         .components()
         .filter_map(|component| match component {
             Component::Normal(name) => Some(name.to_string_lossy()),
