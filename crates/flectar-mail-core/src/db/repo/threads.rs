@@ -17,10 +17,7 @@ fn summary_from_row(row: &Row) -> rusqlite::Result<ThreadSummary> {
         message_count: row.get("message_count")?,
         unread_count: row.get("unread_count")?,
         is_starred: row.get::<_, i64>("starred_count")? > 0,
-        // The stored count can be older than the files of a draft, which the
-        // total reads live.
-        has_attachments: row.get::<_, i64>("attachment_count")? > 0
-            || row.get::<_, i64>("attachment_total")? > 0,
+        has_attachments: row.get::<_, i64>("has_attachments")? != 0,
         has_replied: row.get::<_, i64>("has_replied")? > 0,
         high_importance: row.get::<_, i64>("important_count")? > 0,
         snoozed_until: row.get("snoozed_until")?,
@@ -31,15 +28,16 @@ fn summary_from_row(row: &Row) -> rusqlite::Result<ThreadSummary> {
                 .unwrap_or_default(),
         ),
         verification_code: row.get("verification_code")?,
-        first_attachment: first_attachment(row, 16)?,
+        first_attachment: first_attachment(row)?,
         attachment_total: row.get("attachment_total")?,
     })
 }
 
 /// The `first_attachment` column of a list row. A file of a draft can have no
 /// type, thus it gets the type of its name, as the reader gives it.
-fn first_attachment(row: &Row, column: usize) -> rusqlite::Result<Option<AttachmentMeta>> {
-    let Some(json) = row.get::<_, Option<String>>("first_attachment")? else {
+fn first_attachment(row: &Row) -> rusqlite::Result<Option<AttachmentMeta>> {
+    let column = row.as_ref().column_index("first_attachment")?;
+    let Some(json) = row.get::<_, Option<String>>(column)? else {
         return Ok(None);
     };
     let (id, filename, mime_type, size) =
@@ -76,7 +74,12 @@ const SUMMARY_SELECT: &str = "
            (SELECT COALESCE(m.local_subject_prefix, '') || m.subject
               FROM messages m WHERE m.thread_id = t.id ORDER BY m.date DESC LIMIT 1) AS subject,
            t.snippet, t.participants_json, t.last_message_at, t.message_count,
-           t.unread_count, t.starred_count, t.attachment_count, t.important_count,
+           t.unread_count, t.starred_count, t.important_count,
+           -- The stored count can be older than the files of a draft, which
+           -- this reads live.
+           (t.attachment_count > 0 OR EXISTS (
+               SELECT 1 FROM messages fm JOIN draft_attachments d ON d.draft_id = fm.id
+               WHERE fm.thread_id = t.id)) AS has_attachments,
            EXISTS (
                SELECT 1 FROM messages reply
                JOIN message_refs mr ON mr.message_id = reply.id
@@ -698,7 +701,7 @@ fn message_summary_from_row(row: &Row) -> rusqlite::Result<MessageSummary> {
                 .unwrap_or_default(),
         ),
         verification_code: row.get("verification_code")?,
-        first_attachment: first_attachment(row, 20)?,
+        first_attachment: first_attachment(row)?,
         attachment_total: row.get("attachment_total")?,
     })
 }
@@ -1056,6 +1059,35 @@ mod tests {
         assert_eq!(file.id, receipt);
         assert_eq!(file.size, None);
         assert_eq!(summary().attachment_total, 3);
+
+        // The paperclip follows the flag of the messages, as the message row
+        // and `has:attachment` do, not the count of file rows.
+        assert!(!summary().has_attachments);
+
+        // A synced file keeps its stored type, also when it has none. Only a
+        // file of a draft gets the type of its name.
+        conn.execute(
+            "INSERT INTO messages (thread_id, account_id, folder_id, uid, message_id, subject,
+             from_addr, date)
+             VALUES (?1, 1, 1, 3, 'scan', 'Re: Invoice', 'billing@acme.test', 1200)",
+            [thread_id],
+        )
+        .unwrap();
+        let scan_message = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO attachments (message_id, filename, mime_type, is_inline)
+             VALUES (?1, 'scan.pdf', NULL, 0)",
+            [scan_message],
+        )
+        .unwrap();
+        let file = summary().first_attachment.unwrap();
+        assert_eq!(file.filename.as_deref(), Some("scan.pdf"));
+        assert_eq!(file.mime_type, None);
+        let [row] = get_message_summaries(&conn, &[scan_message])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(row.first_attachment.unwrap().mime_type, None);
     }
 
     #[test]
