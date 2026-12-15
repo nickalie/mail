@@ -363,7 +363,8 @@ fn file_kind(name: &str, media: &str) -> &'static str {
     }
 }
 
-/// How often an open session is checked against the message and profile shown.
+/// How often an open session, or a file that opens in another app, is checked
+/// against the message and profile shown.
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct Session {
@@ -409,6 +410,12 @@ fn end_opening(ui: &MailAttachments<'_>, opener: &FileOpener) {
     ui.set_opening("".into());
     ui.set_open_confirmation(false);
     ui.set_open_error("".into());
+}
+
+/// Tells if a file is on its way to another app, or if its question or its
+/// error shows.
+fn is_opening(ui: &MailAttachments<'_>) -> bool {
+    !ui.get_opening().is_empty() || !ui.get_open_error().is_empty()
 }
 
 /// Shows what came of opening a file: the question a program asks first, or
@@ -471,9 +478,10 @@ pub(crate) fn register(
     // Profile IDs are not globally unique: compare Core identity as well as
     // message identity before allowing an old session to remain actionable.
     let context = Rc::new(RefCell::new(None::<(Arc<flectar_mail_core::Core>, i32)>));
-    // Ends a session once its message or its profile is no longer the one
-    // shown. A session starts the watch, which stops when none is left, so a
-    // reader with nothing open doesn't wake the window ten times a second.
+    // Ends a session, and the opening of a file in another app, once its
+    // message or its profile is no longer the one shown. Each of them starts
+    // the watch, which stops when none is left, so a reader with nothing open
+    // doesn't wake the window ten times a second.
     let watch = Rc::new(slint::Timer::default());
     let state = inbox.clone();
     let observed = context.clone();
@@ -496,13 +504,14 @@ pub(crate) fn register(
             (None, None) => false,
             _ => true,
         };
+        let ui = reader.global::<MailAttachments>();
         if changed {
-            let ui = reader.global::<MailAttachments>();
             end_opening(&ui, &observed_opener);
             ui.invoke_command("close".into(), "".into());
             *observed.borrow_mut() = current;
         }
         if watched.borrow().is_over()
+            && !is_opening(&ui)
             && let Some(watch) = running.upgrade()
         {
             // Nothing is checked from here on, so the profile isn't held.
@@ -510,6 +519,14 @@ pub(crate) fn register(
             watch.stop();
         }
     });
+    let watched_context = context.clone();
+    let watch_message = move |core: &Arc<flectar_mail_core::Core>, message: i32| {
+        *watched_context.borrow_mut() = Some((core.clone(), message));
+        if !watch.running() {
+            let check = check.clone();
+            watch.start(slint::TimerMode::Repeated, WATCH_EVERY, move || check());
+        }
+    };
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<(
         u64,
         i32,
@@ -754,7 +771,7 @@ pub(crate) fn register(
                     return;
                 }
                 end_opening(&ui, &opener);
-                *context.borrow_mut() = Some((core.clone(), message));
+                watch_message(&core, message);
                 let name = file_name(&selected).into_owned();
                 ui.set_opening(selected.id.to_string().into());
                 ui.set_open_name(name.as_str().into());
@@ -802,11 +819,7 @@ pub(crate) fn register(
             let revision = generation.fetch_add(1, Ordering::SeqCst) + 1;
             let data = session.borrow().document.clone();
             session.borrow_mut().selected = Some(selected.clone());
-            *context.borrow_mut() = Some((core.clone(), message));
-            if !watch.running() {
-                let check = check.clone();
-                watch.start(slint::TimerMode::Repeated, WATCH_EVERY, move || check());
-            }
+            watch_message(&core, message);
             if action != "page" {
                 ui.set_name(
                     selected

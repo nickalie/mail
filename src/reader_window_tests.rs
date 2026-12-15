@@ -250,6 +250,17 @@ fn a_messages_files_open_in_the_system_app() {
     let command = |action: &str, value: &str| ui.invoke_command(action.into(), value.into());
     let count = || opened.lock().unwrap().len();
 
+    // Another message takes the question away, also when no preview was open
+    // before, and the program stays closed.
+    command("open", "2");
+    events.turn_until(&runtime, || ui.get_open_confirmation());
+    app.global::<EmailReader>().set_message_id(message + 1);
+    events.turn_until(&runtime, || !ui.get_open_confirmation());
+    assert!(ui.get_opening().is_empty());
+    command("open-confirmed", "");
+    assert_eq!(count(), 0);
+    app.global::<EmailReader>().set_message_id(message);
+
     command("open", "1");
     assert_eq!(ui.get_opening(), "1");
     events.turn_until(&runtime, || ui.get_opening().is_empty());
@@ -277,9 +288,14 @@ fn a_messages_files_open_in_the_system_app() {
     command("open-cancelled", "");
     assert!(ui.get_open_error().is_empty());
 
-    // Another message takes the question away, and the program stays closed.
+    // The same holds some time after a preview closed over the question.
     command("open", "2");
     events.turn_until(&runtime, || ui.get_open_confirmation());
+    command("preview", "1");
+    command("close", "");
+    let closed = std::time::Instant::now();
+    events.turn_until(&runtime, || closed.elapsed().as_millis() > 300);
+    assert!(ui.get_open_confirmation());
     app.global::<EmailReader>().set_message_id(message + 1);
     events.turn_until(&runtime, || !ui.get_open_confirmation());
     command("open-confirmed", "");
