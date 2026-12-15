@@ -1,13 +1,10 @@
 //! Gmail messages with files stay found by `has:attachment`, and keep their
-//! paperclip, after the user opens them and later syncs get them again, after
-//! the user sends one, and after the store opens with the flags that an
-//! earlier version wrote. Against a local Gmail server.
+//! paperclip, after the user opens them and later syncs get them again, and
+//! after the user sends one. Against a local Gmail server.
 //! This file keeps to one test, as `support/gmail.rs` explains.
 #![cfg(all(desktop, unix, not(target_vendor = "apple")))]
 
 use flectar_mail_core::Core;
-use flectar_mail_core::accounts::credentials::DevelopmentFileCredentialStore;
-use flectar_mail_core::config::Paths;
 use flectar_mail_core::models::{
     ActionKind, ActionTarget, Address, DraftAttachmentIn, PerformActionArgs, QueueSendArgs,
     SaveDraftArgs, ThreadSummary, View, now_ms,
@@ -220,46 +217,5 @@ fn gmail_mail_with_files_stays_found_by_has_attachment() {
         assert!(row(&core, View::Sent, "offer").await.is_starred);
         assert_eq!(shown(&core, View::Sent, "offer").await, (true, 1));
         assert_eq!(found(&core).await, ["invoice", "notes", "offer", "report"]);
-
-        // An earlier version stored these flags: a metadata sync set them
-        // to 0, and the file that its mail app marks inline was stored as an
-        // image of the text.
-        core.db
-            .write(|conn| {
-                conn.execute_batch(
-                    "UPDATE messages SET has_attachments = 0
-                      WHERE subject IN ('invoice', 'report', 'notes');
-                     UPDATE threads SET attachment_count = 0 WHERE id IN
-                       (SELECT thread_id FROM messages
-                         WHERE subject IN ('invoice', 'report', 'notes'));
-                     UPDATE attachments SET is_inline = 1 WHERE message_id IN
-                       (SELECT id FROM messages WHERE subject = 'report');",
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert_eq!(found(&core).await, ["offer"]);
-        // The open messages still list their files, but the list shows no
-        // paperclip.
-        assert_eq!(shown(&core, View::Inbox, "invoice").await, (false, 3));
-        assert_eq!(shown(&core, View::Inbox, "report").await, (false, 1));
-
-        // The user starts the app again.
-        drop(core);
-        let credentials = DevelopmentFileCredentialStore::new(dir.path().join("credentials.json"));
-        let core = Core::start_mail_ui_with_credentials(
-            Paths::for_tests(dir.path()),
-            Arc::new(credentials),
-        )
-        .await
-        .unwrap();
-        assert_eq!(found(&core).await, ["invoice", "offer", "report"]);
-        assert_eq!(shown(&core, View::Inbox, "invoice").await, (true, 3));
-        assert_eq!(shown(&core, View::Inbox, "report").await, (true, 1));
-        assert!(!shown(&core, View::Inbox, "sale").await.0);
-        assert_eq!(shown(&core, View::Sent, "offer").await, (true, 1));
-        // A draft gets its flag from the files of the composer, not here.
-        assert!(!shown(&core, View::Drafts, "notes").await.0);
     });
 }

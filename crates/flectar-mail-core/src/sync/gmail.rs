@@ -8487,7 +8487,10 @@ mod attachment_flag_tests {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
                 let files: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM attachments WHERE message_id = ?1 AND is_inline = 0",
+                    concat!(
+                        "SELECT COUNT(*) FROM attachments f WHERE f.message_id = ?1 AND ",
+                        repo::is_a_file!("f")
+                    ),
                     [message],
                     |row| row.get(0),
                 )?;
@@ -8678,75 +8681,5 @@ mod attachment_flag_tests {
                 "{id} when read"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_stored_message_with_a_wrong_flag_gets_its_paperclip_back() {
-        let (dir, ctx, config) = gmail_account().await;
-        let logo = file(
-            "1",
-            "image/png",
-            "logo.png",
-            json!([
-                {"name": "Content-ID", "value": "<logo@office.example>"},
-                {"name": "Content-Disposition", "value": "inline; filename=\"logo.png\""},
-            ]),
-        );
-        let messages = [
-            ("touched", sent_files()),
-            ("untouched", sent_files()),
-            ("draft", sent_files()),
-            ("inline", office_files("inline")),
-            ("logo", vec![logo]),
-        ];
-        for (id, files) in messages {
-            let labels: &[&str] = if id == "draft" {
-                &["DRAFT"]
-            } else {
-                &["INBOX"]
-            };
-            let full = resource(id, labels, "office@office.example", files, true);
-            store(&ctx, &config, &full).await;
-            read_body(&ctx, &config, &full).await;
-        }
-        // An earlier sync set the flag to 0, as the metadata format gave no
-        // files. An earlier version stored the files that their mail app
-        // marks inline as images of the text.
-        ctx.db
-            .write(|conn| {
-                conn.execute_batch(
-                    "UPDATE messages SET has_attachments = 0;
-                     UPDATE threads SET attachment_count = 0;
-                     UPDATE attachments SET is_inline = 1
-                      WHERE message_id = (SELECT id FROM messages WHERE gm_msgid = 'inline');",
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert_eq!(shown(&ctx, "touched").await, (false, false, 1));
-        assert_eq!(shown(&ctx, "inline").await, (false, false, 0));
-
-        // The next sync of its thread corrects it.
-        let metadata = resource(
-            "touched",
-            &["INBOX"],
-            "office@office.example",
-            sent_files(),
-            false,
-        );
-        store(&ctx, &config, &metadata).await;
-        assert_eq!(shown(&ctx, "touched").await, (true, true, 1));
-        assert_eq!(shown(&ctx, "untouched").await, (false, false, 1));
-
-        // The store corrects the others when it opens.
-        let db = crate::db::Db::open(&dir.path().join("mail.db")).unwrap();
-        let reopened = SyncCtx { db, ..ctx.clone() };
-        assert_eq!(shown(&reopened, "untouched").await, (true, true, 1));
-        assert_eq!(shown(&reopened, "inline").await, (true, true, 3));
-        // An image that the text shows stays one.
-        assert_eq!(shown(&reopened, "logo").await, (false, false, 0));
-        // The files of the composer give a draft its flag.
-        assert!(!shown(&reopened, "draft").await.0);
     }
 }

@@ -197,8 +197,8 @@ impl Gmail {
             ["drafts", "send"] => String::new(),
             // A draft that went out is a draft no more.
             ["drafts", id] if !self.drafts.get(*id).is_some_and(Draft::unsent) => return missing,
-            ["threads", id] if !self.drafts.contains_key(*id) => return missing,
-            ["threads" | "drafts", id] => (*id).to_owned(),
+            ["threads", id, ..] if !self.drafts.contains_key(*id) => return missing,
+            ["threads", id, ..] | ["drafts", id] => (*id).to_owned(),
             _ => String::new(),
         };
         let answer = match (method, parts.as_slice()) {
