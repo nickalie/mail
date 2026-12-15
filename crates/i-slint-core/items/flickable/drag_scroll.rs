@@ -83,9 +83,7 @@ impl FlickableDataInner {
 
     /// Stops scrolling for a drag, and leaves the content where it is.
     pub(super) fn stop_drag_scroll(&mut self, flick: Pin<&Flickable>) {
-        let Some(drag_scroll) = self.drag_scroll.take() else {
-            return;
-        };
+        let Some(drag_scroll) = self.drag_scroll.take() else { return };
         let mut scrolled = false;
         for (dimension, simulation) in
             [(Dimension::X, drag_scroll.x), (Dimension::Y, drag_scroll.y)]
@@ -103,9 +101,7 @@ impl FlickableDataInner {
     /// Starts, steers or stops the scroll on each axis for the drag's position.
     /// Returns whether the content scrolls.
     fn steer_drag_scroll(&mut self, flick: Pin<&Flickable>, flick_rc: &ItemRc) -> bool {
-        let Some(drag_scroll) = self.drag_scroll.as_mut() else {
-            return false;
-        };
+        let Some(drag_scroll) = self.drag_scroll.as_mut() else { return false };
         let size = Flickable::geometry_without_virtual_keyboard(flick_rc).size;
         let mut replaced = false;
         let mut steer = |dimension, running: &mut Weak<RefCell<ConstantVelocity>>| {
@@ -152,17 +148,11 @@ impl FlickableDataInner {
 /// Scrolls for the drag that the Flickable saw near an edge, after [`DELAY`],
 /// and dispatches the drag again so that the items under a still pointer see what scrolled under it.
 fn drag_scroll_tick(flick_weak: &ItemWeak) {
-    let Some(flick_rc) = flick_weak.upgrade() else {
-        return;
-    };
-    let Some(flick) = flick_rc.downcast::<Flickable>() else {
-        return;
-    };
+    let Some(flick_rc) = flick_weak.upgrade() else { return };
+    let Some(flick) = flick_rc.downcast::<Flickable>() else { return };
     let flick = flick.as_pin_ref();
     let window_adapter = flick_rc.window_adapter();
-    let window = window_adapter
-        .as_ref()
-        .map(|w| WindowInner::from_pub(w.window()));
+    let window = window_adapter.as_ref().map(|w| WindowInner::from_pub(w.window()));
 
     let has_drag = window.is_some_and(|w| w.has_drag());
     let scrolls = {
@@ -171,9 +161,7 @@ fn drag_scroll_tick(flick_weak: &ItemWeak) {
             inner.stop_drag_scroll(flick);
             return;
         }
-        let Some(drag_scroll) = inner.drag_scroll.as_mut() else {
-            return;
-        };
+        let Some(drag_scroll) = inner.drag_scroll.as_mut() else { return };
         if !drag_scroll.started {
             drag_scroll.started = true;
             drag_scroll.timer.set_interval(REPEAT_INTERVAL);
@@ -192,19 +180,14 @@ fn drag_scroll_tick(flick_weak: &ItemWeak) {
         window.dispatch_drag_again();
     }
     let mut inner = flick.data.inner.borrow_mut();
-    let Some(drag_scroll) = inner.drag_scroll.as_ref() else {
-        return;
-    };
+    let Some(drag_scroll) = inner.drag_scroll.as_ref() else { return };
     if !drag_scroll.seen {
         // The drag no longer reaches the Flickable, for example over an item above it.
         inner.stop_drag_scroll(flick);
         return;
     }
     drop(inner);
-    Flickable::FIELD_OFFSETS
-        .flicked()
-        .apply_pin(flick)
-        .call(&());
+    Flickable::FIELD_OFFSETS.flicked().apply_pin(flick).call(&());
 }
 
 /// Whether `position` is near an edge that the content overflows.
@@ -227,11 +210,7 @@ fn velocity(
     let (position, viewport, content) = axis(flick, size, position, dimension);
     let offset = flick.content(dimension).get().get() as f32;
     let speed = edge_speed(position, viewport);
-    let can_scroll = if speed > 0. {
-        offset < 0.
-    } else {
-        offset > viewport - content
-    };
+    let can_scroll = if speed > 0. { offset < 0. } else { offset > viewport - content };
     if can_scroll { speed } else { 0. }
 }
 
@@ -243,16 +222,10 @@ fn axis(
     dimension: Dimension,
 ) -> (f32, f32, f32) {
     match dimension {
-        Dimension::X => (
-            position.x as f32,
-            size.width as f32,
-            flick.content_width().get() as f32,
-        ),
-        Dimension::Y => (
-            position.y as f32,
-            size.height as f32,
-            flick.content_height().get() as f32,
-        ),
+        Dimension::X => (position.x as f32, size.width as f32, flick.content_width().get() as f32),
+        Dimension::Y => {
+            (position.y as f32, size.height as f32, flick.content_height().get() as f32)
+        }
     }
 }
 

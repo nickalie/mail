@@ -29,12 +29,7 @@ impl ConstantVelocity {
         limit_value: core::pin::Pin<alloc::boxed::Box<crate::Property<f32>>>,
         start_time: Instant,
     ) -> Self {
-        Self {
-            velocity,
-            limit_value,
-            last_tick: start_time,
-            finished: velocity == 0.,
-        }
+        Self { velocity, limit_value, last_tick: start_time, finished: velocity == 0. }
     }
 
     pub fn velocity(&self) -> f32 {
@@ -63,11 +58,7 @@ impl Simulation for ConstantVelocity {
         *current += self.velocity * dt;
 
         let limit = self.limit_value.as_ref().get();
-        self.finished = if self.velocity < 0. {
-            *current <= limit
-        } else {
-            *current >= limit
-        };
+        self.finished = if self.velocity < 0. { *current <= limit } else { *current >= limit };
         if self.finished {
             *current = limit;
         }
