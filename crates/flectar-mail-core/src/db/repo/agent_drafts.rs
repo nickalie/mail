@@ -1,7 +1,8 @@
 //! Drafts AI agents wrote through the local MCP server (#237), so an agent
 //! can change its own draft but never one the user wrote or edited since.
 //! `Core::save_draft_as` records and forgets them in its save transaction. The
-//! Gmail upload also forgets a draft that was changed or deleted in another app.
+//! Gmail upload also forgets a draft that was changed or thrown away in another
+//! app.
 //! `saved_at` is the date of the draft after the save of the agent, or after
 //! the last Gmail sync of the same Gmail message.
 use crate::error::Result;
@@ -20,14 +21,15 @@ pub fn record(conn: &Connection, draft_id: i64, agent: &str) -> Result<()> {
 }
 
 /// Keeps `draft_id` the agent's after sync gave the same message another
-/// date. The server dates a draft by its upload, not by the local save.
+/// date. The server dates a draft by its upload, not by the local save. Sync
+/// calls this for every draft it stores, so the statement stays prepared.
 pub fn redate(conn: &Connection, draft_id: i64) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE agent_drafts
          SET saved_at = (SELECT date FROM messages WHERE id = ?1)
          WHERE draft_id = ?1",
-        params![draft_id],
-    )?;
+    )?
+    .execute(params![draft_id])?;
     Ok(())
 }
 

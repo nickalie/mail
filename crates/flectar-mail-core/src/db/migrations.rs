@@ -101,6 +101,20 @@ const MIGRATIONS: &[Migration] = &[
         "migrations/079_gmail_label_list_visibility.sql"
     )),
     Migration::Plain(include_str!("migrations/080_server_rule_mirrors.sql")),
+    Migration::Plain(include_str!("migrations/081_starred_conversations.sql")),
+    Migration::Plain(include_str!(
+        "migrations/082_whole_bodies_to_read_again.sql"
+    )),
+    Migration::Plain(include_str!("migrations/083_files_by_their_headers.sql")),
+    Migration::Plain(include_str!("migrations/084_gmail_html_only_text.sql")),
+    Migration::Plain(include_str!("migrations/085_scheduled_mail_as_drafts.sql")),
+    Migration::Plain(include_str!("migrations/086_html_bodies_read_again.sql")),
+    Migration::Plain(include_str!("migrations/087_kept_contacts_by_account.sql")),
+    Migration::Plain(include_str!("migrations/088_reference_order.sql")),
+    Migration::Plain(include_str!("migrations/089_files_of_sent_mail.sql")),
+    Migration::Plain(include_str!("migrations/090_no_subject_threading.sql")),
+    Migration::Plain(include_str!("migrations/091_label_keywords.sql")),
+    Migration::TableRebuild(include_str!("migrations/092_exchange_accounts.sql")),
 ];
 pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -112,8 +126,209 @@ fn convert(conn: &Connection, version: i64) -> Result<()> {
         19 => clean_snippets(conn),
         21 => find_verification_codes(conn),
         55 => sync_existing_snoozes(conn),
+        82 => fetch_quoted_printable_bodies_now(conn),
+        83 => recount_files(conn),
+        89 => {
+            list_sent_files(conn)?;
+            recount_files(conn)
+        }
+        91 => rekey_labels(conn),
         _ => Ok(()),
     }
+}
+
+/// Of the IMAP bodies queued to be read again, those of a quoted-printable
+/// part that still read as quoted-printable are fetched again now instead of
+/// when next opened, so their previews read right too. A part that is all of
+/// its message's body could have been read with its own text as its header,
+/// which left it undecoded.
+fn fetch_quoted_printable_bodies_now(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("reads_as_quoted_printable", 1, flags, |ctx| {
+        Ok(ctx
+            .get::<Option<String>>(0)?
+            .as_deref()
+            .is_some_and(reads_as_quoted_printable))
+    })?;
+    let fetched = conn.execute_batch(
+        "CREATE TEMP TABLE fetch_now AS
+         SELECT m.id
+         FROM bodies_to_read_again again
+         JOIN messages m ON m.id = again.message_id
+         JOIN accounts a ON a.id = m.account_id
+         JOIN message_bodies body ON body.message_id = m.id
+         WHERE a.mail_protocol = 'imap'
+           AND m.body_state = 'cached'
+           AND m.is_draft = 0
+           AND m.raw_path IS NULL
+           AND EXISTS (
+             SELECT 1
+             FROM json_each(
+               CASE WHEN json_valid(m.mime_plan_json) THEN m.mime_plan_json END,
+               '$.text_sections') AS part
+             WHERE lower(json_extract(part.value, '$.transfer_encoding'))
+                   = 'quoted-printable')
+           AND (reads_as_quoted_printable(body.html_body)
+                OR reads_as_quoted_printable(body.text_body));
+         UPDATE messages SET body_state = 'none', mime_plan_json = NULL
+         WHERE id IN (SELECT id FROM fetch_now);
+         DELETE FROM bodies_to_read_again WHERE message_id IN (SELECT id FROM fetch_now);
+         DROP TABLE fetch_now;",
+    );
+    conn.remove_function("reads_as_quoted_printable", 1)?;
+    Ok(fetched?)
+}
+
+/// Whether text kept as decoded still reads as quoted-printable (RFC 2045
+/// section 6.7): it has the escapes
+/// [`crate::mime::looks_like_undecoded_quoted_printable`] looks for, or
+/// several lines that end in a lone `=`, a soft line break that decoding
+/// removes.
+fn reads_as_quoted_printable(text: &str) -> bool {
+    let soft_line_breaks = text
+        .split('\n')
+        .filter(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            line.ends_with('=') && !line.ends_with("==")
+        })
+        .count();
+    soft_line_breaks >= 4 || crate::mime::looks_like_undecoded_quoted_printable(text)
+}
+
+/// Recounts the paperclip of each message whose stored files describe it as
+/// it is, by the rule that leaves out only the images a body shows
+/// ([`super::repo::is_a_file!`]), and the conversations' file counts with
+/// it. A JMAP message's files can describe a version it no longer is until
+/// they're listed again, and a draft's files may be staged here instead.
+fn recount_files(conn: &Connection) -> Result<()> {
+    conn.execute_batch(concat!(
+        "UPDATE messages SET has_attachments = EXISTS (
+             SELECT 1 FROM attachments a WHERE a.message_id = messages.id AND ",
+        super::repo::is_a_file!("a"),
+        ")
+         WHERE is_draft = 0
+           AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id)
+           AND (jmap_blob_id IS NULL OR jmap_attachments_blob_id IS jmap_blob_id
+                OR body_state = 'cached')
+           AND has_attachments IS NOT EXISTS (
+               SELECT 1 FROM attachments a WHERE a.message_id = messages.id AND ",
+        super::repo::is_a_file!("a"),
+        ");
+         UPDATE threads SET attachment_count = (
+             SELECT COUNT(*) FROM messages m
+             WHERE m.thread_id = threads.id AND m.has_attachments = 1)
+         WHERE attachment_count IS NOT (
+             SELECT COUNT(*) FROM messages m
+             WHERE m.thread_id = threads.id AND m.has_attachments = 1);"
+    ))?;
+    Ok(())
+}
+
+/// Lists the files of each sent message without any, from the MIME snapshot
+/// sending kept of it ([`crate::mime::attachments_of`]), as sending stores
+/// them now. A message whose snapshot is gone or unreadable stays as it was.
+fn list_sent_files(conn: &Connection) -> Result<()> {
+    let sent: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT id, raw_path FROM messages m
+             WHERE is_draft = 0 AND raw_path LIKE '%.outgoing.eml'
+               AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut insert = conn.prepare(
+        "INSERT INTO attachments (
+           message_id, part_id, filename, mime_type, size, content_id, is_inline
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for (message_id, path) in sent {
+        let Some(files) = std::fs::read(&path)
+            .ok()
+            .and_then(|raw| crate::mime::attachments_of(&raw).ok())
+        else {
+            continue;
+        };
+        for file in files {
+            insert.execute(rusqlite::params![
+                message_id,
+                file.part_id,
+                file.filename,
+                file.mime_type,
+                file.size,
+                file.content_id,
+                file.is_inline,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives each label whose keyword its server refuses the keyword a new label
+/// of its name gets: one with letters beyond ASCII, which no server takes, or
+/// on JMAP one with `/` or `~`, which went into the JSON Pointer of the change
+/// unescaped, and which Cyrus refuses too. Its queued changes carry the new
+/// keyword, and mail of an IMAP or JMAP account that has the label here and a
+/// copy on the server is labelled there again, as the server's copy is
+/// without it.
+fn rekey_labels(conn: &Connection) -> Result<()> {
+    let mut labels = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT l.id, l.name, l.owner_account_id, l.keyword,
+                    a.mail_protocol IS 'jmap'
+             FROM labels l LEFT JOIN accounts a ON a.id = l.owner_account_id
+             WHERE l.is_auto = 0 ORDER BY l.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let keyword: String = row.get(3)?;
+            let jmap: bool = row.get(4)?;
+            if !super::repo::labels::is_atom(&keyword) || (jmap && keyword.contains(['/', '~'])) {
+                labels.push((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ));
+            }
+        }
+    }
+    let now = crate::models::now_ms();
+    for (id, name, owner_account_id) in labels {
+        let keyword = super::repo::labels::unused_keyword(conn, &name, owner_account_id)?;
+        conn.execute(
+            "UPDATE labels SET keyword = ?2 WHERE id = ?1",
+            rusqlite::params![id, keyword],
+        )?;
+        conn.execute(
+            "UPDATE pending_actions SET payload = json_set(payload, '$.keyword', ?2)
+             WHERE kind IN ('add_label', 'remove_label')
+               AND json_extract(payload, '$.labelId') = ?1",
+            rusqlite::params![id, keyword],
+        )?;
+        conn.execute(
+            "INSERT INTO pending_actions (
+               account_id, kind, message_id, thread_id, payload, created_at
+             )
+             SELECT m.account_id, 'add_label', m.id, m.thread_id,
+                    json_object('labelId', ?1, 'keyword', ?2), ?4
+             FROM message_labels ml
+             JOIN messages m ON m.id = ml.message_id
+             JOIN accounts a ON a.id = m.account_id
+             WHERE ml.label_id = ?1 AND m.account_id IS ?3
+               AND ((a.mail_protocol = 'imap' AND m.uid IS NOT NULL)
+                    OR (a.mail_protocol = 'jmap' AND m.jmap_id IS NOT NULL))
+               AND NOT EXISTS (
+                 SELECT 1 FROM pending_actions queued
+                 WHERE queued.message_id = m.id AND queued.kind = 'add_label'
+                   AND queued.state IN ('pending', 'inflight')
+                   AND json_extract(queued.payload, '$.labelId') = ?1
+               )
+             ORDER BY m.id",
+            rusqlite::params![id, keyword, owner_account_id, now],
+        )?;
+    }
+    Ok(())
 }
 
 /// Conversations snoozed before Flectar Mail Sync reach the user's other
@@ -443,6 +658,7 @@ mod tests {
             "folders",
             "gmail_labels",
             "gmail_sync_state",
+            "html_bodies_to_read_again",
             "jmap_full_sync_stored",
             "jmap_sync_state",
             "labels",
@@ -775,6 +991,51 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[test]
+    fn html_bodies_upgrade_notes_where_their_reading_starts() {
+        let mut conn = staged(85);
+        seed_mail_graph(&conn);
+        conn.execute_batch(
+            "INSERT INTO messages (
+               id, account_id, thread_id, folder_id, subject, from_addr, to_json, cc_json,
+               date, body_state
+             ) VALUES
+               (2, 1, 1, 1, 'html only', 'a@test.dev', '[]', '[]', 2, 'cached'),
+               (3, 1, 1, 1, 'plain', 'a@test.dev', '[]', '[]', 3, 'cached');
+             INSERT INTO message_bodies (message_id, text_body, html_body) VALUES
+               (2, NULL, '<p>Hi</p>'),
+               (3, 'Hi' || char(13, 10), NULL);",
+        )
+        .unwrap();
+
+        upgrade_to(&mut conn, 86).unwrap();
+
+        // Above every body kept, which the app reads, not the upgrade.
+        let below: i64 = conn
+            .query_row("SELECT below FROM html_bodies_to_read_again", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(below, 4);
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT text_body FROM message_bodies WHERE message_id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(text, None);
+        // Without mail, there is nothing to read.
+        let fresh_notes: i64 = fresh()
+            .query_row(
+                "SELECT COUNT(*) FROM html_bodies_to_read_again",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fresh_notes, 0);
     }
 
     #[test]
@@ -1810,6 +2071,111 @@ mod tests {
     }
 
     #[test]
+    fn exchange_accounts_keep_their_web_services_address() {
+        let mut conn = staged(91);
+        seed_mail_graph(&conn);
+        conn.execute(
+            "INSERT INTO accounts (
+               id, email, provider, auth_kind, mail_protocol, username, jmap_url,
+               incoming_host, incoming_port, smtp_host, smtp_port, created_at, settings_json
+             ) VALUES (2, 'jmap@example.test', 'generic', 'password', 'jmap', 'jmap',
+                       'https://jmap.example.test', '', 0, '', 0, 2, '{}')",
+            [],
+        )
+        .unwrap();
+        let dependents = account_dependents(&conn);
+        let before: Vec<(i64, Option<String>, String)> = conn
+            .prepare("SELECT id, sync_id, jmap_url FROM accounts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        upgrade_to(&mut conn, 92).unwrap();
+
+        assert_eq!(account_dependents(&conn), dependents);
+        let after: Vec<(i64, Option<String>, String, String)> = conn
+            .prepare("SELECT id, sync_id, jmap_url, ews_url FROM accounts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            after,
+            before
+                .into_iter()
+                .map(|(id, sync_id, jmap_url)| (id, sync_id, jmap_url, String::new()))
+                .collect::<Vec<_>>()
+        );
+
+        let insert = |id: i64, provider: &str, protocol: &str, ews_url: &str| {
+            conn.execute(
+                "INSERT INTO accounts (
+                   id, email, provider, auth_kind, mail_protocol, username, ews_url,
+                   incoming_host, incoming_port, smtp_host, smtp_port, created_at,
+                   settings_json
+                 ) VALUES (?1, ?1 || '@example.test', ?2, 'password', ?3, 'me', ?4, '', 0,
+                           '', 0, 0, '{}')",
+                params![id, provider, protocol, ews_url],
+            )
+        };
+        let ews = "https://mail.example.test/EWS/Exchange.asmx";
+        insert(3, "generic", "exchange", ews).unwrap();
+        for (id, provider, protocol, ews_url) in [
+            (10, "generic", "exchange", ""),
+            (11, "generic", "imap", ews),
+            (12, "microsoft", "exchange", ews),
+            (13, "gmail", "exchange", ews),
+        ] {
+            assert!(
+                insert(id, provider, protocol, ews_url).is_err(),
+                "{provider}/{protocol} with {ews_url:?} must be rejected"
+            );
+        }
+        let (sync_id, learning): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT sync_id, (SELECT COUNT(*) FROM contact_learning_state
+                                  WHERE account_id = 3)
+                 FROM accounts WHERE id = 3",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(sync_id.is_some(), "the sync id trigger is recreated");
+        assert_eq!(learning, 1, "the contact learning trigger is recreated");
+        conn.execute(
+            "INSERT INTO contact_entries (
+               id, document, name, email, phone, company, job_title, website, birthday,
+               postal_address, notes, tags, folded
+             ) VALUES (1, '{}', 'Ana', 'ana@example.test', '', '', '', '', '', '', '', '',
+                       'ana')",
+            [],
+        )
+        .unwrap();
+        let directory: Vec<i64> = conn
+            .prepare("SELECT account_id FROM directory_accounts ORDER BY account_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            directory,
+            [1, 2, 3],
+            "the directory view reads the new table"
+        );
+        let enforced: bool = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(enforced);
+        assert_eq!(foreign_key_violations(&conn).unwrap(), 0);
+    }
+
+    #[test]
     fn upgrade_drops_search_entries_of_removed_mail() {
         let mut conn = staged(21);
         seed_mail_graph(&conn);
@@ -1940,6 +2306,259 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(again, [1, 2, 7]);
+    }
+
+    #[test]
+    fn upgrade_reads_again_parts_that_are_all_of_a_body() {
+        use serde_json::{Value, json};
+        let text = |section: &str, inside: Option<u16>, encoding: &str| {
+            let mut part = json!({
+                "section": section, "kind": "html", "mime_type": "text/html",
+                "charset": "utf-8", "transfer_encoding": encoding, "size": 10,
+            });
+            if let Some(inside) = inside {
+                part["message"] = json!(inside);
+            }
+            part
+        };
+        let file = |section: &str, inside: Option<u16>| {
+            let mut part = json!({
+                "section": section, "filename": "a.pdf", "mime_type": "application/pdf",
+                "size": 10, "content_id": null, "is_inline": false,
+                "transfer_encoding": "base64",
+            });
+            if let Some(inside) = inside {
+                part["message"] = json!(inside);
+            }
+            part
+        };
+        let shown = |section: &str| {
+            json!({
+                "section": section, "parent": null,
+                "headers": {"from": [], "to": [], "cc": [], "subject": "Original",
+                            "date": null, "date_iso": null},
+            })
+        };
+        let plan = |version: u8, texts: Vec<Value>, files: Vec<Value>, messages: Vec<Value>| {
+            Some(
+                json!({
+                    "version": version, "text_sections": texts, "attachments": files,
+                    "messages": messages,
+                })
+                .to_string(),
+            )
+        };
+        let qp = "quoted-printable";
+        let one_part = |version| plan(version, vec![text("1", None, qp)], vec![], vec![]);
+        // (message, account, body state, draft, plan)
+        let messages = [
+            (1, 1, "cached", 0, one_part(4)),
+            // multipart/alternative.
+            (
+                2,
+                1,
+                "cached",
+                0,
+                plan(
+                    4,
+                    vec![text("1", None, qp), text("2", None, qp)],
+                    vec![],
+                    vec![],
+                ),
+            ),
+            // One part in Base64.
+            (
+                3,
+                1,
+                "cached",
+                0,
+                plan(4, vec![text("1", None, "base64")], vec![], vec![]),
+            ),
+            // Text and a file.
+            (
+                4,
+                1,
+                "cached",
+                0,
+                plan(4, vec![text("1", None, qp)], vec![file("2", None)], vec![]),
+            ),
+            // A file alone, its body never read.
+            (
+                5,
+                1,
+                "none",
+                0,
+                plan(4, vec![], vec![file("1", None)], vec![]),
+            ),
+            // Text and a forwarded message of one part.
+            (
+                6,
+                1,
+                "cached",
+                0,
+                plan(
+                    4,
+                    vec![text("1", None, qp), text("2.1", Some(0), qp)],
+                    vec![file("2", None)],
+                    vec![shown("2")],
+                ),
+            ),
+            // All a forwarded message, its parts numbered as its own.
+            (
+                7,
+                1,
+                "cached",
+                0,
+                plan(
+                    4,
+                    vec![text("1", Some(0), qp)],
+                    vec![file("1", None), file("2", Some(0))],
+                    vec![shown("1")],
+                ),
+            ),
+            // A draft, Gmail read through its API, a plan under the current
+            // rule, and no plan.
+            (8, 1, "cached", 1, one_part(4)),
+            (9, 2, "cached", 0, one_part(4)),
+            (10, 1, "cached", 0, one_part(5)),
+            (11, 1, "cached", 0, None),
+            // A multipart of one forwarded message, numbered right.
+            (
+                12,
+                1,
+                "cached",
+                0,
+                plan(
+                    4,
+                    vec![text("1.1", Some(0), qp)],
+                    vec![file("1", None), file("1.2", Some(0))],
+                    vec![shown("1")],
+                ),
+            ),
+            // Two more of one part, with only text kept.
+            (13, 1, "cached", 0, one_part(4)),
+            (14, 1, "cached", 0, one_part(4)),
+        ];
+        let mut conn = staged(81);
+        conn.execute_batch(
+            "INSERT INTO accounts (
+               id, email, provider, auth_kind, mail_protocol, username, incoming_host,
+               incoming_port, smtp_host, smtp_port, created_at, settings_json
+             ) VALUES (1, 'me@imap.example', 'generic', 'password', 'imap', 'me', 'h', 993,
+                       'h', 587, 0, '{}'),
+                      (2, 'me@gmail.example', 'gmail', 'oauth2', 'gmail', 'me', 'h', 993,
+                       'h', 587, 0, '{}');
+             INSERT INTO folders (id, account_id, path, role)
+               VALUES (1, 1, 'INBOX', 'inbox'), (2, 2, 'INBOX', 'inbox');
+             INSERT INTO threads (id, account_id, subject_norm) VALUES (1, 1, 's'), (2, 2, 's');",
+        )
+        .unwrap();
+        for (id, account, state, draft, plan) in messages {
+            conn.execute(
+                "INSERT INTO messages (
+                   id, account_id, thread_id, folder_id, uid, subject, from_addr, date,
+                   body_state, is_draft, mime_plan_json
+                 ) VALUES (?1, ?2, ?2, ?2, ?1, 's', 'a@mail.example', ?1, ?3, ?4, ?5)",
+                params![id, account, state, draft, plan],
+            )
+            .unwrap();
+        }
+        // Text that still reads as quoted-printable, by its escapes or by its
+        // soft line breaks, and text read right.
+        let undecoded = Some("<p class=3D\"note\">Caf=C3=A9 =E2=80=94 the =E2=80=94 plan</p>");
+        let soft_breaks = Some(
+            "If you did=\r\n not ask for this, ignore this=\r\n email. The link=\r\n works for \
+             an hour=\r\n and only once.",
+        );
+        let fine = Some("<p>Fine</p>");
+        for (message, text, html) in [
+            (1, None, undecoded),
+            (2, None, undecoded),
+            // Its part is Base64, so it waits to be opened.
+            (3, None, undecoded),
+            (6, None, fine),
+            (7, None, fine),
+            (13, soft_breaks, None),
+            // A rule and Base64 padding end lines in `=` too.
+            (14, Some("Signed\r\n=====\r\nQUJD=\r\nkey =\r\nend"), None),
+        ] {
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, text_body, html_body)
+                 VALUES (?1, ?2, ?3)",
+                params![message, text, html],
+            )
+            .unwrap();
+        }
+        // (attachment, message, section, downloaded)
+        for (id, message, section, downloaded) in [
+            (1, 4, "2", true),
+            (2, 5, "1", true),
+            (3, 6, "2", true),
+            (4, 7, "1", true),
+            (5, 7, "2", false),
+            (6, 12, "1", true),
+            (7, 12, "1.2", true),
+        ] {
+            conn.execute(
+                "INSERT INTO attachments (id, message_id, filename, mime_type, imap_section, file_path)
+                 VALUES (?1, ?2, 'a.pdf', 'application/pdf', ?3, ?4)",
+                params![id, message, section, downloaded.then(|| format!("/kept/{id}"))],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachment_text_fts (rowid, content) VALUES (?1, 'found text')",
+                [id],
+            )
+            .unwrap();
+        }
+
+        upgrade_to(&mut conn, 82).unwrap();
+
+        let ids = |sql: &str| -> Vec<i64> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        // Those still quoted-printable are fetched again now, the others
+        // when next opened.
+        assert_eq!(
+            ids("SELECT message_id FROM bodies_to_read_again ORDER BY message_id"),
+            [3, 6, 7, 14]
+        );
+        assert_eq!(
+            ids("SELECT id FROM messages WHERE body_state = 'none' ORDER BY id"),
+            [1, 5, 13]
+        );
+        assert_eq!(
+            ids("SELECT id FROM messages WHERE mime_plan_json IS NULL ORDER BY id"),
+            [1, 11, 13]
+        );
+        assert_eq!(
+            ids("SELECT id FROM attachments ORDER BY id"),
+            [1, 2, 3, 6, 7]
+        );
+        assert_eq!(
+            ids("SELECT id FROM attachments WHERE file_path IS NOT NULL ORDER BY id"),
+            [1, 3, 7]
+        );
+        assert_eq!(
+            ids("SELECT rowid FROM attachment_text_fts ORDER BY rowid"),
+            [1, 3, 7]
+        );
+        // The bodies kept show until they are read again.
+        assert_eq!(
+            ids("SELECT message_id FROM message_bodies ORDER BY message_id"),
+            [1, 2, 3, 6, 7, 13, 14]
+        );
+        let temporary: i64 = conn
+            .query_row("SELECT COUNT(*) FROM temp.sqlite_master", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(temporary, 0);
     }
 
     #[test]
@@ -2175,6 +2794,301 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn file_recount_leaves_out_only_the_images_a_body_shows() {
+        let mut conn = staged(82);
+        seed_mail_graph(&conn);
+        conn.execute_batch(
+            "INSERT INTO threads (id, account_id, subject_norm, attachment_count)
+             VALUES (2, 1, 'logo', 1);
+             UPDATE threads SET attachment_count = 1 WHERE id = 1;
+             INSERT INTO messages (id, account_id, thread_id, folder_id, subject, date,
+                                   has_attachments, is_draft, jmap_id, jmap_blob_id,
+                                   jmap_attachments_blob_id)
+             VALUES (2, 1, 1, 1, 'Inline file', 2, 0, 0, NULL, NULL, NULL),
+                    (3, 1, 2, 1, 'Logo on a JMAP server', 3, 1, 0, 'e3', 'b3', 'b3'),
+                    (4, 1, 1, 1, 'Files of an older version', 4, 1, 0, 'e4', 'b4', 'old'),
+                    (5, 1, 1, 1, 'Draft', 5, 0, 1, NULL, NULL, NULL);
+             INSERT INTO attachments (message_id, filename, mime_type, content_id, is_inline)
+             VALUES (1, 'image001.png', 'image/png', 'image001.png@01DA', 1),
+                    (2, 'notes.pdf', 'application/pdf', NULL, 1),
+                    (3, 'logo.png', 'IMAGE/PNG', 'logo', 1),
+                    (4, 'logo.png', 'image/png', 'logo', 1),
+                    (5, 'photo.jpg', 'image/jpeg', NULL, 1);",
+        )
+        .unwrap();
+        upgrade_to(&mut conn, 83).unwrap();
+        let flags: Vec<(i64, bool)> = conn
+            .prepare("SELECT id, has_attachments FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // A signature's logo stays no file, an inline file no body shows
+        // becomes one, and a JMAP server's count gives way to the files
+        // listed, unless they describe another version. Drafts keep theirs.
+        assert_eq!(
+            flags,
+            [(1, false), (2, true), (3, false), (4, true), (5, false)]
+        );
+        let counts: Vec<(i64, i64)> = conn
+            .prepare("SELECT id, attachment_count FROM threads ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(counts, [(1, 2), (2, 0)]);
+    }
+
+    #[test]
+    fn sent_mail_lists_its_files_from_the_snapshot_sending_kept() {
+        const SENT: &str = "From: me@test.dev\r\nTo: you@test.dev\r\nSubject: Report\r\n\
+            MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+            --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe report.\r\n\
+            --b\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=\"report.pdf\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = |id: i64| {
+            dir.path()
+                .join(format!("{id}.outgoing.eml"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        for id in [2, 3, 5] {
+            std::fs::write(snapshot(id), SENT).unwrap();
+        }
+        let mut conn = staged(88);
+        seed_mail_graph(&conn);
+        conn.execute_batch(
+            "INSERT INTO folders (id, account_id, path, role) VALUES (3, 1, 'Sent', 'sent');
+             INSERT INTO threads (id, account_id, subject_norm) VALUES (2, 1, 'report');",
+        )
+        .unwrap();
+        for (id, is_draft) in [(2, false), (3, false), (4, false), (5, true)] {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, thread_id, folder_id, subject, date,
+                                       has_attachments, is_draft, is_outgoing, raw_path)
+                 VALUES (?1, 1, 2, 3, 'Report', ?1, 0, ?2, 1, ?3)",
+                params![id, is_draft, snapshot(id)],
+            )
+            .unwrap();
+        }
+        // What an IMAP server's copy of message 3 listed.
+        conn.execute(
+            "INSERT INTO attachments (message_id, part_id, filename, mime_type, is_inline)
+             VALUES (3, '1', 'report.pdf', 'application/pdf', 0)",
+            [],
+        )
+        .unwrap();
+        upgrade_to(&mut conn, 89).unwrap();
+        let files: Vec<(i64, String, String, Option<i64>)> = conn
+            .prepare(
+                "SELECT message_id, part_id, filename, size FROM attachments
+                 ORDER BY message_id, id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // Listed from its snapshot as sending lists them, unless the server's
+        // copy listed them already. A snapshot that is gone lists nothing,
+        // and a draft still being sent keeps what the composer staged.
+        assert_eq!(
+            files,
+            [
+                (2, "0".to_owned(), "report.pdf".to_owned(), Some(9)),
+                (3, "1".to_owned(), "report.pdf".to_owned(), None),
+            ]
+        );
+        let flags: Vec<(i64, bool)> = conn
+            .prepare("SELECT id, has_attachments FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            flags,
+            [(1, false), (2, true), (3, true), (4, false), (5, false)]
+        );
+        let counts: Vec<(i64, i64)> = conn
+            .prepare("SELECT id, attachment_count FROM threads ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(counts, [(1, 0), (2, 2)]);
+    }
+
+    #[test]
+    fn labels_whose_keywords_no_server_takes_get_new_ones() {
+        let mut conn = staged(90);
+        seed_mail_graph(&conn);
+        conn.execute_batch(
+            "INSERT INTO accounts (
+               id, email, provider, auth_kind, mail_protocol, username, incoming_host,
+               incoming_port, smtp_host, smtp_port, created_at, settings_json
+             ) VALUES
+               (2, 'g@test.dev', 'gmail', 'oauth2', 'gmail', 'g', 'h', 993, 'h', 587, 0, '{}'),
+               (3, 'j@test.dev', 'generic', 'password', 'jmap', 'j', 'h', 443, 'h', 587, 0, '{}');
+             INSERT INTO folders (id, account_id, path, role) VALUES
+               (3, 2, 'INBOX', 'inbox'), (4, 3, 'Inbox', 'inbox');
+             INSERT INTO threads (id, account_id, subject_norm) VALUES
+               (2, 2, 'gmail'), (3, 3, 'jmap');
+             INSERT INTO messages (id, account_id, thread_id, folder_id, uid, jmap_id,
+                                   subject, date) VALUES
+               (2, 1, 1, 1, 8, NULL, 'On the server', 2),
+               (3, 1, 1, 1, NULL, NULL, 'Only here', 3),
+               (4, 2, 2, 3, NULL, NULL, 'Gmail', 4),
+               (5, 3, 3, 4, NULL, 'M5', 'On the server', 5),
+               (6, 3, 3, 4, NULL, NULL, 'Only here', 6);
+             INSERT INTO labels (id, name, keyword, scope, owner_account_id) VALUES
+               (10, '仕事', '仕事', 'account', 1),
+               (11, 'Work', 'Work', 'account', 1),
+               (12, 'Déjà', 'Déjà', 'account', 2),
+               (13, 'Privé', 'Privé', 'global', NULL),
+               (14, 'Ärger', 'Ärger', 'account', 3),
+               (15, 'Work/Home', 'Work/Home', 'account', 3),
+               (16, 'Home/Garden', 'Home/Garden', 'account', 1);
+             INSERT INTO message_labels (message_id, label_id) VALUES
+               (1, 10), (1, 11), (1, 13), (1, 16), (2, 10), (3, 10), (4, 12),
+               (5, 14), (5, 15), (6, 14);
+             INSERT INTO pending_actions (
+               id, account_id, kind, message_id, thread_id, payload, state, created_at
+             ) VALUES
+               (1, 1, 'add_label', 2, 1, '{\"labelId\":10,\"keyword\":\"仕事\"}', 'pending', 0),
+               (2, 1, 'remove_label', 1, 1, '{\"labelId\":11,\"keyword\":\"Work\"}', 'pending', 0),
+               (3, 1, 'add_label', 1, 1, '{\"labelId\":10,\"keyword\":\"仕事\"}', 'failed', 0);",
+        )
+        .unwrap();
+        upgrade_to(&mut conn, 91).unwrap();
+
+        let keywords: Vec<(i64, String)> = conn
+            .prepare("SELECT id, keyword FROM labels WHERE id >= 10 ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            keywords,
+            [
+                (10, "=e4=bb=95=e4=ba=8b".to_owned()),
+                (11, "Work".to_owned()),
+                (12, "d=c3=a9j=c3=a0".to_owned()),
+                (13, "priv=c3=a9".to_owned()),
+                (14, "=c3=84rger".to_owned()),
+                // On JMAP, but not on IMAP, which takes a slash.
+                (15, "work=2fhome".to_owned()),
+                (16, "Home/Garden".to_owned()),
+            ]
+        );
+        let actions: Vec<(i64, i64, String, i64, String, String)> = conn
+            .prepare(
+                "SELECT id, account_id, kind, message_id, payload, state
+                 FROM pending_actions ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let work = r#"{"labelId":10,"keyword":"=e4=bb=95=e4=ba=8b"}"#;
+        // The mail the servers have with a label here, but not the copy only
+        // this device has, nor a Gmail or global label, which no server keeps
+        // as a keyword. Mail already on its way there isn't queued twice.
+        assert_eq!(
+            actions,
+            [
+                (1, 1, "add_label".into(), 2, work.into(), "pending".into()),
+                (
+                    2,
+                    1,
+                    "remove_label".into(),
+                    1,
+                    r#"{"labelId":11,"keyword":"Work"}"#.into(),
+                    "pending".into()
+                ),
+                (3, 1, "add_label".into(), 1, work.into(), "failed".into()),
+                (4, 1, "add_label".into(), 1, work.into(), "pending".into()),
+                (
+                    5,
+                    3,
+                    "add_label".into(),
+                    5,
+                    r#"{"labelId":14,"keyword":"=c3=84rger"}"#.into(),
+                    "pending".into()
+                ),
+                (
+                    6,
+                    3,
+                    "add_label".into(),
+                    5,
+                    r#"{"labelId":15,"keyword":"work=2fhome"}"#.into(),
+                    "pending".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn mail_in_scheduled_becomes_a_draft_at_home_there() {
+        let mut conn = staged(84);
+        seed_mail_graph(&conn);
+        conn.execute_batch(
+            "INSERT INTO folders (id, account_id, path, role)
+             VALUES (3, 1, 'Scheduled', 'scheduled'), (4, 1, 'Projects', NULL);
+             INSERT INTO threads (id, account_id, subject_norm, unread_count)
+             VALUES (2, 1, 'later', 2);
+             UPDATE threads SET unread_count = 1 WHERE id = 1;
+             INSERT INTO messages (id, account_id, thread_id, folder_id, subject, date,
+                                   is_read, is_draft)
+             VALUES (2, 1, 2, 3, 'Waiting', 2, 0, 0),
+                    (3, 1, 2, 4, 'Waiting with a label', 3, 0, 0),
+                    (4, 1, 1, 1, 'Waiting in the inbox too', 4, 1, 0);
+             INSERT INTO message_folders (message_id, folder_id)
+             VALUES (2, 3), (3, 3), (3, 4), (4, 1), (4, 3);",
+        )
+        .unwrap();
+        upgrade_to(&mut conn, 85).unwrap();
+        let messages: Vec<(i64, i64, bool)> = conn
+            .prepare("SELECT id, folder_id, is_draft FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // A label leaves it at home in Scheduled, the inbox doesn't.
+        assert_eq!(
+            messages,
+            [(1, 1, false), (2, 3, true), (3, 3, true), (4, 1, false)]
+        );
+        let counts: Vec<(i64, i64)> = conn
+            .prepare("SELECT id, unread_count FROM threads ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(counts, [(1, 1), (2, 0)]);
     }
 
     #[test]

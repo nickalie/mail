@@ -6,7 +6,7 @@
 //! reconciliation, which is correct on every server.
 
 use crate::error::{CoreError, LimitKind, Result};
-use crate::mime::{self, MimePlan};
+use crate::mime::{self, MimePlan, PartLocation};
 use crate::net::{self, MailStream};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use futures::StreamExt;
@@ -49,6 +49,16 @@ where
 pub enum ImapCredentials {
     Password { user: String, password: String },
     XOAuth2 { user: String, access_token: String },
+}
+
+impl ImapCredentials {
+    /// The OAuth access token these credentials sign in with.
+    pub fn access_token(&self) -> Option<&str> {
+        match self {
+            Self::Password { .. } => None,
+            Self::XOAuth2 { access_token, .. } => Some(access_token),
+        }
+    }
 }
 
 struct XOAuth2Authenticator {
@@ -1453,9 +1463,13 @@ pub async fn fetch_mime_plans_batch(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedSection {
     pub section: String,
-    /// The bytes returned for `BODY.PEEK[<section>.MIME]`.
+    /// The part's MIME header, returned for `BODY.PEEK[<section>.MIME]`. For
+    /// a part that is all of its message's body, it is the Content-Type and
+    /// Content-Transfer-Encoding fields of that message's header.
     pub mime_header: Vec<u8>,
-    /// The still-transfer-encoded bytes returned for `BODY.PEEK[<section>]`.
+    /// The part's still-transfer-encoded content, returned for
+    /// `BODY.PEEK[<section>]`, or as its message's TEXT for a part that is
+    /// all of the body.
     pub body: Vec<u8>,
 }
 
@@ -1466,6 +1480,13 @@ pub struct FetchedMessageSections {
     pub sections: Vec<FetchedSection>,
 }
 
+/// The fields of a message's header that say how its body is written, the
+/// MIME header of a part that is all of the body (RFC 2045 section 3).
+const BODY_HEADER_FIELDS: &str = "HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)";
+
+/// The numbers of a section such as `2.1`. Each is a positive number written
+/// with digits alone, without a sign or a leading zero, so the section goes
+/// into a command as written and as a server names it back.
 fn section_numbers(section: &str) -> Result<Vec<u32>> {
     if section.is_empty() {
         return Err(CoreError::Imap("empty IMAP body section".into()));
@@ -1473,32 +1494,88 @@ fn section_numbers(section: &str) -> Result<Vec<u32>> {
     section
         .split('.')
         .map(|part| {
-            part.parse::<u32>()
-                .ok()
-                .filter(|value| *value > 0)
+            Some(part)
+                .filter(|part| {
+                    part.bytes().all(|byte| byte.is_ascii_digit()) && !part.starts_with('0')
+                })
+                .and_then(|part| part.parse::<u32>().ok())
                 .ok_or_else(|| CoreError::Imap(format!("invalid IMAP body section: {section}")))
         })
         .collect()
 }
 
-fn section_paths(sections: &[String]) -> Result<Vec<(String, Vec<u32>)>> {
-    sections
-        .iter()
-        .map(|section| Ok((section.clone(), section_numbers(section)?)))
-        .collect()
+/// How one planned part is asked for, and found in the reply.
+struct PartRequest {
+    /// The part's section in its plan.
+    section: String,
+    /// The FETCH items for its MIME header and for its content.
+    items: [String; 2],
+    /// The sections a reply names those by.
+    header: async_imap::imap_proto::SectionPath,
+    body: async_imap::imap_proto::SectionPath,
 }
 
-fn section_fetch_query(paths: &[(String, Vec<u32>)]) -> String {
-    format!(
-        "(UID {})",
-        paths
-            .iter()
-            .flat_map(|(section, _)| {
-                [
+impl PartRequest {
+    /// The section is checked before it can go into a command.
+    fn new(part: &PartLocation) -> Result<Self> {
+        use async_imap::imap_proto::{MessageSection, SectionPath};
+        let section = &part.section;
+        let numbers = section_numbers(section)?;
+        if !part.whole_body {
+            return Ok(Self {
+                section: section.clone(),
+                items: [
                     format!("BODY.PEEK[{section}.MIME]"),
                     format!("BODY.PEEK[{section}]"),
-                ]
-            })
+                ],
+                header: SectionPath::Part(numbers.clone(), Some(MessageSection::Mime)),
+                body: SectionPath::Part(numbers, None),
+            });
+        }
+        // All of a message's body is its part 1 (RFC 3501 section 6.4.5),
+        // `1` for the message fetched and `N.1` for the message part at N,
+        // and is read through that message.
+        let Some((1, message)) = numbers.split_last() else {
+            return Err(CoreError::Imap(format!(
+                "invalid IMAP body section for a whole body: {section}"
+            )));
+        };
+        let (items, header, body) = match message {
+            [] => (
+                [
+                    format!("BODY.PEEK[{BODY_HEADER_FIELDS}]"),
+                    "BODY.PEEK[TEXT]".to_owned(),
+                ],
+                SectionPath::Full(MessageSection::Header),
+                SectionPath::Full(MessageSection::Text),
+            ),
+            message => {
+                let at = &section[..section.len() - ".1".len()];
+                (
+                    [
+                        format!("BODY.PEEK[{at}.{BODY_HEADER_FIELDS}]"),
+                        format!("BODY.PEEK[{at}.TEXT]"),
+                    ],
+                    SectionPath::Part(message.to_vec(), Some(MessageSection::Header)),
+                    SectionPath::Part(message.to_vec(), Some(MessageSection::Text)),
+                )
+            }
+        };
+        Ok(Self {
+            section: section.clone(),
+            items,
+            header,
+            body,
+        })
+    }
+}
+
+fn section_fetch_query(requests: &[PartRequest]) -> String {
+    format!(
+        "(UID {})",
+        requests
+            .iter()
+            .flat_map(|request| request.items.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ")
     )
@@ -1518,19 +1595,20 @@ pub(crate) fn normalized_uid_set(uids: &[u32]) -> Result<String> {
 async fn fetch_sections_batch_inner(
     session: &mut Session,
     uids: &[u32],
-    sections: &[String],
+    parts: &[PartLocation],
 ) -> Result<Vec<FetchedMessageSections>> {
-    use async_imap::imap_proto::{MessageSection, SectionPath};
-
     // Validate both interpolated command components before touching the
     // session. UIDs are numeric, sorted, and de-duplicated; sections accept
     // only positive dot-separated integers.
-    let paths = section_paths(sections)?;
+    let requests = parts
+        .iter()
+        .map(PartRequest::new)
+        .collect::<Result<Vec<_>>>()?;
     let uid_set = normalized_uid_set(uids)?;
-    if paths.is_empty() || uid_set.is_empty() {
+    if requests.is_empty() || uid_set.is_empty() {
         return Ok(Vec::new());
     }
-    let query = section_fetch_query(&paths);
+    let query = section_fetch_query(&requests);
     let requested: std::collections::HashSet<u32> = uids.iter().copied().collect();
 
     let mut result = std::collections::BTreeMap::<u32, Vec<FetchedSection>>::new();
@@ -1538,7 +1616,7 @@ async fn fetch_sections_batch_inner(
         if !requested.contains(&uid) {
             return;
         }
-        let section_bytes = |path: &SectionPath| {
+        let section_bytes = |path: &async_imap::imap_proto::SectionPath| {
             attributes.iter().find_map(|attribute| match attribute {
                 async_imap::imap_proto::AttributeValue::BodySection {
                     section: Some(section),
@@ -1549,16 +1627,14 @@ async fn fetch_sections_batch_inner(
             })
         };
         let fetched = result.entry(uid).or_default();
-        for (section, numbers) in &paths {
-            let body_path = SectionPath::Part(numbers.clone(), None);
-            let mime_path = SectionPath::Part(numbers.clone(), Some(MessageSection::Mime));
-            if let Some(body) = section_bytes(&body_path) {
-                if fetched.iter().any(|item| item.section == *section) {
+        for request in &requests {
+            if let Some(body) = section_bytes(&request.body) {
+                if fetched.iter().any(|item| item.section == request.section) {
                     continue;
                 }
                 fetched.push(FetchedSection {
-                    section: section.clone(),
-                    mime_header: section_bytes(&mime_path).unwrap_or_default(),
+                    section: request.section.clone(),
+                    mime_header: section_bytes(&request.header).unwrap_or_default(),
                     body,
                 });
             }
@@ -1576,25 +1652,25 @@ async fn fetch_sections_batch_inner(
 pub async fn fetch_content_sections_batch(
     session: &mut Session,
     uids: &[u32],
-    sections: &[String],
+    parts: &[PartLocation],
 ) -> Result<Vec<FetchedMessageSections>> {
     with_deadline(
         "UID FETCH content sections batch",
         CONTENT_TIMEOUT,
-        fetch_sections_batch_inner(session, uids, sections),
+        fetch_sections_batch_inner(session, uids, parts),
     )
     .await
 }
 
 /// Fetch only the planned readable MIME sections for one message. Callers
-/// should pass `MimePlan::text_section_ids()`; non-text attachment sections
-/// are never added implicitly.
+/// should pass `MimePlan::text_parts()`; non-text attachment sections are
+/// never added implicitly.
 pub async fn fetch_content_sections(
     session: &mut Session,
     uid: u32,
-    sections: &[String],
+    parts: &[PartLocation],
 ) -> Result<Vec<FetchedSection>> {
-    let mut messages = fetch_content_sections_batch(session, &[uid], sections).await?;
+    let mut messages = fetch_content_sections_batch(session, &[uid], parts).await?;
     Ok(messages
         .pop()
         .map(|message| message.sections)
@@ -1606,13 +1682,13 @@ pub async fn fetch_content_sections(
 pub async fn fetch_attachment_section(
     session: &mut Session,
     uid: u32,
-    section: &str,
+    part: &PartLocation,
 ) -> Result<Option<FetchedSection>> {
-    let sections = [section.to_owned()];
+    let parts = [part.clone()];
     let mut messages = with_deadline(
         "UID FETCH attachment section",
         ATTACHMENT_TIMEOUT,
-        fetch_sections_batch_inner(session, &[uid], &sections),
+        fetch_sections_batch_inner(session, &[uid], &parts),
     )
     .await?;
     Ok(messages
@@ -1672,6 +1748,14 @@ pub async fn fetch_internal_dates(
         Ok(out)
     })
     .await
+}
+
+/// Whether a message the server says is `size` bytes, its RFC822.SIZE at
+/// header sync, is larger than this app keeps (`MAX_CACHED_MESSAGE_BYTES`).
+/// [`fetch_full`] has the whole message in memory before its length can be
+/// checked, so such a message isn't fetched.
+pub(crate) fn too_large_to_fetch(size: i64) -> bool {
+    usize::try_from(size).map_or(true, |size| size > crate::MAX_CACHED_MESSAGE_BYTES)
 }
 
 /// Full raw RFC 5322 bytes of one message.
@@ -1752,16 +1836,186 @@ async fn uid_search_all_inner(session: &mut Session) -> Result<Vec<u32>> {
 
 /// UIDs of the selected folder's messages that `criteria` match, newest
 /// first. The criteria come from a search's translation, with any
-/// `CHARSET` in front.
-pub async fn uid_search_matching(session: &mut Session, criteria: &str) -> Result<Vec<u32>> {
+/// `CHARSET` in front. Their literals go as `literals` says the server
+/// takes them.
+pub async fn uid_search_matching(
+    session: &mut Session,
+    criteria: &str,
+    literals: Literals,
+) -> Result<Vec<u32>> {
     with_deadline("UID SEARCH", METADATA_TIMEOUT, async {
-        let set = session.uid_search(criteria).await.map_err(command_error)?;
-        let mut uids: Vec<u32> = set.into_iter().collect();
+        let mut uids = uid_search_with_literals(session, criteria, literals).await?;
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.dedup();
         Ok(uids)
     })
     .await
+}
+
+/// How a server takes the literals a client sends (RFC 7888): each only
+/// once the server asks for it, or some or all without waiting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Literals {
+    /// Each literal waits for the server's continuation request.
+    #[default]
+    Synchronizing,
+    /// LITERAL-, or IMAP4rev2: literals of up to 4096 bytes don't wait.
+    UpTo4096,
+    /// LITERAL+: no literal waits.
+    Any,
+}
+
+impl Literals {
+    fn offered(caps: &async_imap::types::Capabilities) -> Self {
+        // IMAP4rev2 takes LITERAL-'s literals (RFC 9051, section 4.3), but
+        // a server that also speaks IMAP4rev1 speaks only that until ENABLE
+        // IMAP4rev2, so it must name the extension.
+        if caps.has_str("LITERAL+") {
+            Literals::Any
+        } else if caps.has_str("LITERAL-")
+            || (caps.has_str("IMAP4rev2") && !caps.has_str("IMAP4rev1"))
+        {
+            Literals::UpTo4096
+        } else {
+            Literals::Synchronizing
+        }
+    }
+
+    fn waits(self, size: usize) -> bool {
+        match self {
+            Literals::Synchronizing => true,
+            Literals::UpTo4096 => size > 4096,
+            Literals::Any => false,
+        }
+    }
+}
+
+/// The pieces `command` goes in, each followed by a CRLF, and whether a
+/// literal goes without waiting. A literal waits for the server's
+/// continuation request before its bytes go (RFC 3501, section 4.3), so a
+/// piece ends with its `{N}`. One the server takes without waiting, as
+/// `literals` says, is marked `{N+}` instead and its piece goes on (RFC
+/// 7888). `None` if a line break in `command` doesn't end a literal's `{N}`.
+fn literal_pieces(command: &str, literals: Literals) -> Option<(Vec<String>, bool)> {
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    let mut unwaited = false;
+    let mut rest = command;
+    while let Some((line, after)) = rest.split_once("\r\n") {
+        let (head, size) = line.strip_suffix('}')?.rsplit_once('{')?;
+        if line.contains(['\r', '\n'])
+            || size.is_empty()
+            || !size.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let length = size.parse::<usize>().ok()?;
+        if !after.is_char_boundary(length) {
+            return None;
+        }
+        let (bytes, tail) = after.split_at(length);
+        if literals.waits(length) {
+            piece.push_str(line);
+            pieces.push(std::mem::take(&mut piece));
+        } else {
+            piece.push_str(&format!("{head}{{{size}+}}\r\n"));
+            unwaited = true;
+        }
+        piece.push_str(bytes);
+        rest = tail;
+    }
+    if rest.contains(['\r', '\n']) {
+        return None;
+    }
+    piece.push_str(rest);
+    pieces.push(piece);
+    Some((pieces, unwaited))
+}
+
+/// The UIDs `UID SEARCH {criteria}` finds, its literals sent as `literals`
+/// says. Read here rather than through async-imap's `uid_search`, which
+/// sends a command as one line and so can't wait for a continuation.
+async fn uid_search_with_literals<T>(
+    session: &mut async_imap::Session<T>,
+    criteria: &str,
+    literals: Literals,
+) -> Result<Vec<u32>>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    use async_imap::imap_proto::{MailboxDatum, Response, Status};
+    use tokio::io::AsyncWriteExt;
+
+    let lost =
+        |error: std::io::Error| CoreError::Imap(format!("UID SEARCH connection failed: {error}"));
+    let (pieces, unwaited) = literal_pieces(&format!("UID SEARCH {criteria}"), literals)
+        .ok_or_else(|| CoreError::Imap("invalid search criteria".into()))?;
+    let mut pieces = pieces.into_iter();
+    let first = pieces.next().unwrap_or_default();
+    let tag = session.run_command(first).await.map_err(command_error)?;
+    let mut uids = Vec::new();
+    loop {
+        let response = session
+            .read_response()
+            .await
+            .map_err(lost)?
+            .ok_or_else(|| CoreError::Imap("connection closed during UID SEARCH".into()))?;
+        match response.parsed() {
+            Response::Continue(_) => {
+                let Some(piece) = pieces.next() else {
+                    return Err(CoreError::Imap(
+                        "unexpected UID SEARCH continuation; connection must close".into(),
+                    ));
+                };
+                let stream = session.as_mut();
+                stream.write_all(piece.as_bytes()).await.map_err(lost)?;
+                stream.write_all(b"\r\n").await.map_err(lost)?;
+                stream.flush().await.map_err(lost)?;
+            }
+            Response::Done {
+                tag: done,
+                status,
+                outcome,
+            } if *done == tag => {
+                // A refusal ends the command where it is: the pieces left
+                // must not go, or the server would read them as commands.
+                if *status != Status::Ok {
+                    let reply = ServerReply::from_outcome(*status == Status::Bad, outcome);
+                    // A BAD means the server couldn't parse the command,
+                    // and one that stops short of a literal sent without
+                    // waiting reads that literal as a command of its own,
+                    // out of step from there on. A NO means it understood
+                    // the command.
+                    if reply.bad && unwaited {
+                        return Err(CoreError::Imap(format!(
+                            "UID SEARCH refused ({reply}); connection must close"
+                        )));
+                    }
+                    return Err(refusal(reply));
+                }
+                if pieces.next().is_some() {
+                    return Err(CoreError::Imap(
+                        "UID SEARCH completed before its literals were sent".into(),
+                    ));
+                }
+                return Ok(uids);
+            }
+            Response::MailboxData(MailboxDatum::Search(found)) => uids.extend_from_slice(found),
+            Response::Done { .. } => {
+                return Err(CoreError::Imap(
+                    "unexpected UID SEARCH response; connection must close".into(),
+                ));
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => {
+                return Err(CoreError::Imap("server closed UID SEARCH session".into()));
+            }
+            // Flags and expunges are reconciled by the sync actor.
+            _ => {}
+        }
+    }
 }
 
 /// UIDs visible in the selected folder, excluding messages awaiting expunge.
@@ -2253,6 +2507,8 @@ pub struct ServerCapabilities {
     /// The STATUS return option of LIST (RFC 5819): one command reports the
     /// STATUS of every mailbox.
     pub list_status: bool,
+    /// Which literals the server takes without waiting (RFC 7888).
+    pub literals: Literals,
 }
 
 pub async fn capabilities(session: &mut Session) -> Result<ServerCapabilities> {
@@ -2268,6 +2524,7 @@ async fn capabilities_inner(session: &mut Session) -> Result<ServerCapabilities>
         // (RFC 9051, section 6.1.1), so it must name the extension.
         list_status: caps.has_str("LIST-STATUS")
             || (caps.has_str("IMAP4rev2") && !caps.has_str("IMAP4rev1")),
+        literals: Literals::offered(&caps),
     })
 }
 
@@ -2580,9 +2837,9 @@ mod start_tls_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        MIME_PLAN_QUERY, PLAIN_UNUSABLE, ServerReply, SignInCapabilities, SignInFailure,
-        SignInTarget, command_error, normalized_uid_set, plain_unusable_key, section_fetch_query,
-        section_paths, suggested_backoff,
+        MIME_PLAN_QUERY, PLAIN_UNUSABLE, PartLocation, PartRequest, ServerReply,
+        SignInCapabilities, SignInFailure, SignInTarget, command_error, normalized_uid_set,
+        plain_unusable_key, section_fetch_query, suggested_backoff,
     };
     use crate::error::{CoreError, LimitKind};
     use base64::Engine as _;
@@ -3443,20 +3700,78 @@ mod tests {
         assert!(normalized_uid_set(&[1, 0, 2]).is_err());
     }
 
+    fn part(section: &str, whole_body: bool) -> PartLocation {
+        PartLocation {
+            section: section.into(),
+            whole_body,
+        }
+    }
+
+    fn requests(parts: &[PartLocation]) -> crate::error::Result<Vec<PartRequest>> {
+        parts.iter().map(PartRequest::new).collect()
+    }
+
     #[test]
     fn selective_section_query_accepts_only_numeric_paths() {
-        let sections = vec!["1".to_string(), "2.3".to_string()];
-        let paths = section_paths(&sections).unwrap();
+        let parts = requests(&[part("1", false), part("2.3", false)]).unwrap();
         assert_eq!(
-            section_fetch_query(&paths),
+            section_fetch_query(&parts),
             "(UID BODY.PEEK[1.MIME] BODY.PEEK[1] BODY.PEEK[2.3.MIME] BODY.PEEK[2.3])"
         );
 
-        for invalid in ["", "0", "1.0", "1..2", "1] BODY.PEEK[]", "-1", "1.a"] {
-            assert!(
-                section_paths(&[invalid.to_string()]).is_err(),
-                "accepted invalid section {invalid:?}"
-            );
+        for invalid in [
+            "",
+            "0",
+            "1.0",
+            "1..2",
+            "1] BODY.PEEK[]",
+            "-1",
+            "+1",
+            "01",
+            "1.a",
+        ] {
+            for whole_body in [false, true] {
+                assert!(
+                    PartRequest::new(&part(invalid, whole_body)).is_err(),
+                    "accepted invalid section {invalid:?}"
+                );
+            }
+        }
+    }
+
+    /// RFC 3501 section 6.4.5 gives a message that isn't multipart only a
+    /// part 1, and servers differ on what `1.MIME` holds for it.
+    #[test]
+    fn a_whole_body_is_read_through_its_message() {
+        use async_imap::imap_proto::{MessageSection, SectionPath};
+
+        let parts = requests(&[part("1", true)]).unwrap();
+        assert_eq!(
+            section_fetch_query(&parts),
+            "(UID BODY.PEEK[HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT])"
+        );
+        assert_eq!(parts[0].header, SectionPath::Full(MessageSection::Header));
+        assert_eq!(parts[0].body, SectionPath::Full(MessageSection::Text));
+
+        // The body of the message part at 2.3, beside a part of a multipart.
+        let parts = requests(&[part("1", false), part("2.3.1", true)]).unwrap();
+        assert_eq!(
+            section_fetch_query(&parts),
+            "(UID BODY.PEEK[1.MIME] BODY.PEEK[1] BODY.PEEK[2.3.HEADER.FIELDS (CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[2.3.TEXT])"
+        );
+        assert_eq!(
+            parts[1].header,
+            SectionPath::Part(vec![2, 3], Some(MessageSection::Header))
+        );
+        assert_eq!(
+            parts[1].body,
+            SectionPath::Part(vec![2, 3], Some(MessageSection::Text))
+        );
+        assert_eq!(parts[1].section, "2.3.1");
+
+        // A whole body is always part 1 of its message.
+        for invalid in ["2", "2.3", "1.2"] {
+            assert!(PartRequest::new(&part(invalid, true)).is_err(), "{invalid}");
         }
     }
 
@@ -3497,5 +3812,195 @@ mod tests {
             .flat_map(|command| command.trim_matches(['(', ')']).split("\" \""))
             .count();
         assert_eq!(asked, names.len());
+    }
+
+    #[test]
+    fn a_literal_waits_unless_the_server_takes_it_without() {
+        use super::{Literals, literal_pieces};
+        let command = "UID SEARCH CHARSET UTF-8 OR SUBJECT {6}\r\n仕事 FROM {6}\r\nDéjà";
+        let pieces = |command: &str, literals| literal_pieces(command, literals).unwrap();
+        assert_eq!(
+            pieces(command, Literals::Synchronizing),
+            (
+                vec![
+                    "UID SEARCH CHARSET UTF-8 OR SUBJECT {6}".to_owned(),
+                    "仕事 FROM {6}".to_owned(),
+                    "Déjà".to_owned()
+                ],
+                false
+            )
+        );
+        assert_eq!(
+            pieces(command, Literals::Any),
+            (
+                vec![
+                    "UID SEARCH CHARSET UTF-8 OR SUBJECT {6+}\r\n仕事 FROM {6+}\r\nDéjà".to_owned()
+                ],
+                true
+            )
+        );
+        // LITERAL- takes up to 4096 bytes without waiting.
+        let long = "é".repeat(2049);
+        let command =
+            format!("UID SEARCH CHARSET UTF-8 TEXT {{6}}\r\n仕事 BODY {{4098}}\r\n{long}");
+        assert_eq!(
+            pieces(&command, Literals::UpTo4096),
+            (
+                vec![
+                    "UID SEARCH CHARSET UTF-8 TEXT {6+}\r\n仕事 BODY {4098}".to_owned(),
+                    long
+                ],
+                true
+            )
+        );
+        assert_eq!(
+            pieces("UID SEARCH TEXT \"a\"", Literals::Any),
+            (vec!["UID SEARCH TEXT \"a\"".to_owned()], false)
+        );
+        // A literal's bytes are counted, never read as text.
+        assert_eq!(
+            pieces("UID SEARCH TEXT {7}\r\n{3}\r\nab", Literals::Synchronizing),
+            (
+                vec!["UID SEARCH TEXT {7}".to_owned(), "{3}\r\nab".to_owned()],
+                false
+            )
+        );
+        // A line break anywhere else would end the command early.
+        for broken in [
+            "UID SEARCH TEXT \"a\r\nb\"",
+            "UID SEARCH TEXT \"a\nb\"",
+            "UID SEARCH TEXT \"a\n\" {2}\r\nab",
+            "UID SEARCH TEXT {9}\r\nshort",
+            "UID SEARCH TEXT {+2}\r\nab",
+            "UID SEARCH TEXT {1}\r\né",
+        ] {
+            assert_eq!(literal_pieces(broken, Literals::Any), None, "{broken:?}");
+        }
+    }
+
+    /// A session signed in to a scripted server.
+    async fn scripted_session() -> (async_imap::Session<tokio::io::DuplexStream>, ScriptedServer) {
+        let (client, mut server) = ScriptedServer::start();
+        let script = tokio::spawn(async move {
+            let tag = server.expect("LOGIN").await;
+            server.send(&format!("{tag} OK signed in")).await;
+            server
+        });
+        let Ok(session) = async_imap::Client::new(client)
+            .login("user", "password")
+            .await
+        else {
+            panic!("the server refused the sign-in");
+        };
+        (session, script.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_search_sends_each_literal_when_the_server_asks_for_it() {
+        use super::{Literals, uid_search_with_literals};
+        let (mut session, mut server) = scripted_session().await;
+        let script = tokio::spawn(async move {
+            let tag = server
+                .expect("UID SEARCH CHARSET UTF-8 OR SUBJECT {6}\r\n")
+                .await;
+            server.send("+ go ahead").await;
+            assert_eq!(server.next_line().await.unwrap(), "仕事 FROM {6}\r\n");
+            server.send("+ go ahead").await;
+            assert_eq!(server.next_line().await.unwrap(), "Déjà\r\n");
+            server.send("* 4 EXISTS").await;
+            server.send("* SEARCH 3 7").await;
+            server.send(&format!("{tag} OK done")).await;
+        });
+        let uids = uid_search_with_literals(
+            &mut session,
+            "CHARSET UTF-8 OR SUBJECT {6}\r\n仕事 FROM {6}\r\nDéjà",
+            Literals::Synchronizing,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uids, [3, 7]);
+        script.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_search_sends_literals_at_once_where_the_server_takes_them() {
+        use super::{Literals, uid_search_with_literals};
+        let (mut session, mut server) = scripted_session().await;
+        let script = tokio::spawn(async move {
+            let tag = server
+                .expect("UID SEARCH CHARSET UTF-8 TEXT {6+}\r\n")
+                .await;
+            assert_eq!(server.next_line().await.unwrap(), "仕事\r\n");
+            server.send("* SEARCH 2").await;
+            server.send(&format!("{tag} OK done")).await;
+        });
+        let uids = uid_search_with_literals(
+            &mut session,
+            "CHARSET UTF-8 TEXT {6}\r\n仕事",
+            Literals::Any,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uids, [2]);
+        script.await.unwrap();
+    }
+
+    /// A refusal instead of the go-ahead ends the search there: its literal
+    /// never goes, so the server doesn't read it as the next command.
+    #[tokio::test]
+    async fn a_search_refused_before_its_literal_sends_no_more_of_it() {
+        use super::{Literals, uid_search_with_literals};
+        let (mut session, mut server) = scripted_session().await;
+        let script = tokio::spawn(async move {
+            let tag = server.expect("UID SEARCH CHARSET UTF-8 TEXT {6}\r\n").await;
+            server
+                .send(&format!("{tag} NO [BADCHARSET (US-ASCII)] Unknown charset"))
+                .await;
+            let tag = server.expect("NOOP").await;
+            server.send(&format!("{tag} OK")).await;
+        });
+        let error = uid_search_with_literals(
+            &mut session,
+            "CHARSET UTF-8 TEXT {6}\r\n仕事",
+            Literals::Synchronizing,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, CoreError::ImapRefused(reply) if reply.contains("[BADCHARSET]")),
+            "{error:?}"
+        );
+        session.noop().await.unwrap();
+        script.await.unwrap();
+    }
+
+    /// A BAD to a search whose literal went without waiting may leave the
+    /// server reading that literal as a command, so the connection goes.
+    #[tokio::test]
+    async fn a_search_refused_after_its_literal_went_closes_the_connection() {
+        use super::{Literals, uid_search_with_literals};
+        let (mut session, mut server) = scripted_session().await;
+        let script = tokio::spawn(async move {
+            let tag = server
+                .expect("UID SEARCH CHARSET utf-8 TEXT {6+}\r\n")
+                .await;
+            server
+                .send(&format!("{tag} BAD [CLIENTBUG] Unknown charset"))
+                .await;
+        });
+        let error = uid_search_with_literals(
+            &mut session,
+            "CHARSET utf-8 TEXT {6}\r\n仕事",
+            Literals::Any,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, CoreError::Imap(message)
+                if message.contains("BAD [CLIENTBUG] Unknown charset")
+                    && message.ends_with("connection must close")),
+            "{error:?}"
+        );
+        script.await.unwrap();
     }
 }

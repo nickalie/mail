@@ -96,7 +96,7 @@ pub fn html() -> Option<String> {
         slot.as_mut()?.get().html().ok()
     });
     #[cfg(mobile)]
-    None
+    crate::platform::clipboard_html()
 }
 
 /// A picture on the clipboard, such as a screenshot, as a PNG file.
@@ -120,7 +120,7 @@ pub fn image_png() -> Option<Vec<u8>> {
         Some(png)
     });
     #[cfg(mobile)]
-    None
+    crate::platform::clipboard_image_png()
 }
 
 pub fn set_primary(text: &str) {

@@ -52,6 +52,7 @@ impl Core {
                     filename: Some(crate::mime::shown_attachment_name(&file.filename)),
                     size,
                     is_inline: false,
+                    in_body: false,
                 });
             }
         }

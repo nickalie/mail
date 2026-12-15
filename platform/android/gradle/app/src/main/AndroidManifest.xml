@@ -3,8 +3,17 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Keeps the periodic check for new mail across restarts (MailChecks). -->
+    <!-- Keeps the periodic check for new mail across restarts (MailChecks),
+         and sets the alarm for the next reminder again (ReminderReceiver). -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Reminders before events come on time, as calendars' do (Reminders).
+         Android grants calendars USE_EXACT_ALARM from version 13 on; 12 and
+         12L know only SCHEDULE_EXACT_ALARM, which they grant until the user
+         takes it back. Earlier versions need neither. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission
+        android:name="android.permission.SCHEDULE_EXACT_ALARM"
+        android:maxSdkVersion="32" />
 
     <application
         android:allowBackup="false"
@@ -15,10 +24,16 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:networkSecurityConfig="@xml/network_security_config">
+        <!-- Back comes as a key on every version, which the Android backend
+             takes once. With OnBackInvokedCallback on, Android 16 hands Back
+             to the callback and then the key to the backend as well, so one
+             press went back twice, and Back that hid the keyboard also closed
+             the app (patches/slint-android-activity/README.md). -->
         <activity
             android:name=".FlectarActivity"
             android:alwaysRetainTaskState="true"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize|density|uiMode|locale|layoutDirection|fontScale|keyboard|navigation|touchscreen"
+            android:enableOnBackInvokedCallback="false"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="unspecified">
@@ -39,6 +54,29 @@
         <receiver
             android:name=".NotificationActionReceiver"
             android:exported="false" />
+        <!-- A reminder's Join button, which opens the meeting and shows
+             nothing itself. -->
+        <activity
+            android:name=".JoinActivity"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize|density|uiMode|locale|layoutDirection|fontScale|keyboard|navigation|touchscreen"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <!-- The alarm for the next reminder, and what cancels or moves it.
+             Only the app and the system send these. -->
+        <receiver
+            android:name=".ReminderReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
         <!-- Checks for new mail in the background (MailChecks). -->
         <service
             android:name=".MailCheckJob"

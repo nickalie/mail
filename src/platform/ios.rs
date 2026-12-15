@@ -279,6 +279,23 @@ pub(crate) fn email_fonts() -> Option<&'static super::EmailFonts> {
     None
 }
 
+/// Google sign-in here names its OAuth client by client ID, whatever key
+/// signed the app.
+pub(crate) fn app_signing() -> Option<&'static super::AppSigning> {
+    None
+}
+
+/// The host does not read the clipboard's HTML yet, so pastes are plain text.
+pub(crate) fn clipboard_html() -> Option<String> {
+    None
+}
+
+/// The host does not read a picture from the clipboard; pictures paste as
+/// files picked through the document picker.
+pub(crate) fn clipboard_image_png() -> Option<Vec<u8>> {
+    None
+}
+
 /// Whether this build may send people to the web checkout for Flectar Mail Sync.
 /// Sideloaded builds may; an App Store build would need Apple's in-app
 /// purchases.

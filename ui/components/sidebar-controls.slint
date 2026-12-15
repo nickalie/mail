@@ -1,6 +1,7 @@
 import { SavedSearchUi } from "../saved-searches.slint";
+import { SidebarViewsUi } from "../sidebar-views.slint";
 import { SidebarRowSurface, SidebarStyle } from "sidebar-row.slint";
-import { AccountProblem, AccountStatus, MailDragApi } from "../models.slint";
+import { AccountProblem, AccountStatus, MailboxRole, MailDragApi, SidebarViewChoice, SidebarVisibility } from "../models.slint";
 import { AccountStatusPanel, AccountStatusText } from "account-status.slint";
 import { ActivitySpinner } from "activity-spinner.slint";
 import { Avatar } from "avatar.slint";
@@ -82,16 +83,78 @@ component SidebarRowHit inherits TouchArea {
     }
 }
 
+// Where dragged mail lands on a sidebar row. Mail held over a closed row,
+// such as More, a folder with folders in it or an account, opens the row
+// after a moment, so the mail can reach the mailboxes inside it, as in file
+// managers and other mail apps.
+component MailDropTarget inherits DropArea {
+    // Mail can land on the row's mailbox, folder or label.
+    in property <bool> takes-mail: false;
+    // Mail that lands here is copied, not moved, as with labels and Starred.
+    in property <bool> copies: false;
+    in property <string> scope;
+    in property <int> account-id: -1;
+    in property <int> folder-id: -1;
+    // The row is closed, and mail held over it opens it.
+    in property <bool> opens: false;
+    // Mail let go now would land on the row, which shows that.
+    out property <bool> targeted: self.has-drag && self.lands;
+    // Mail is held over a closed row, which opens soon.
+    out property <bool> opening: self.has-drag && !self.lands && self.opens;
+    callback open();
+
+    private property <bool> lands: false;
+
+    can-drop(event) => {
+        self.lands = self.takes-mail && MailDragApi.can-drop-on-mailbox(event.data, self.scope, self.account-id, self.folder-id);
+        if self.lands {
+            return self.copies ? DragAction.copy : DragAction.move;
+        }
+        // Slint tells a drop area that a drag left only while it takes the
+        // drag, so a closed row takes the mail to time the wait. Letting go
+        // there does nothing.
+        return self.opens && MailDragApi.carries-mail(event.data) ? event.proposed-action : DragAction.none;
+    }
+    dropped(event) => {
+        if self.lands && MailDragApi.drop-on-mailbox(event.data, self.scope, self.account-id, self.folder-id) {
+            return self.copies ? DragAction.copy : DragAction.move;
+        }
+        return DragAction.none;
+    }
+    changed has-drag => {
+        if !self.has-drag {
+            self.lands = false;
+        }
+    }
+
+    Timer {
+        interval: SidebarStyle.open-on-drag-delay;
+        running: root.opens && root.has-drag;
+        // A frame can run the timer before it stops for a drag that just left.
+        triggered => {
+            if root.opens && root.has-drag {
+                root.open();
+            }
+        }
+    }
+}
+
 // A folder row is shared by unified and account sections so indentation,
 // selection, hover, and counts remain consistent throughout the tree.
 export component SidebarItem inherits SidebarRowSurface {
     in property <bool> interactive: true;
     in property <string> label;
     in property <string> accessible-name: root.label;
+    // What screen readers say after the name.
+    in property <string> row-description;
     in property <string> count;
     in property <string> scope;
     in property <image> icon;
     in property <bool> selected: false;
+    // A row that shows the rows below it or hides them again, such as More,
+    // and whether they show.
+    in property <bool> disclosure: false;
+    in property <bool> disclosure-open: false;
     in property <bool> label-has-emoji: false;
     in property <string> label-path: root.label;
     in property <length> row-height: SidebarStyle.row-height;
@@ -121,9 +184,15 @@ export component SidebarItem inherits SidebarRowSurface {
     in property <string> label-account-name: "";
     in property <bool> mail-drop-enabled: false;
     in property <bool> mail-drop-copies: false;
+    // Mail held over the row while it's closed opens it: a folder or label
+    // with others in it, or More.
+    in property <bool> opens-on-drag: false;
     // A saved search, whose menu edits, moves and deletes it (#243). Its id
     // is `label-id`.
     in property <bool> saved-search: false;
+    // The built-in mailbox the row is, whose menu chooses when the sidebar
+    // shows it (#665). Other rows have none.
+    in property <SidebarViewChoice> view;
     in property <color> sidebar-background;
     in property <color> selection-background;
     in property <color> accent-color;
@@ -149,9 +218,9 @@ export component SidebarItem inherits SidebarRowSurface {
     height: root.visible ? root.row-height : 0px;
     idle-background: root.sidebar-background;
     active-background: root.selection-background;
-    hovered: row-hit.has-hover;
-    active: root.selected || mail-drop-target.has-drag;
-    face-border-width: mail-drop-target.has-drag ? 2px : 0px;
+    hovered: row-hit.has-hover || mail-drop-target.opening;
+    active: root.selected || mail-drop-target.targeted;
+    face-border-width: mail-drop-target.targeted ? 2px : 0px;
     face-border-color: root.accent-color;
 
     SidebarIcon {
@@ -200,7 +269,7 @@ export component SidebarItem inherits SidebarRowSurface {
     }
 
     // Folder and label actions. Rows without any keep the area disabled.
-    private property <bool> row-menu-enabled: root.interactive && (root.can-mark-all-read || root.folder-menu-enabled || root.can-hide || root.can-empty-trash || root.label-manageable || root.saved-search);
+    private property <bool> row-menu-enabled: root.interactive && (root.can-mark-all-read || root.folder-menu-enabled || root.can-hide || root.can-empty-trash || root.label-manageable || root.saved-search || root.view.role != MailboxRole.none);
 
     Rectangle {
         width: parent.width;
@@ -233,6 +302,30 @@ export component SidebarItem inherits SidebarRowSurface {
                 { id: "search-up", title: @tr("Move up"), group: 1, hidden: !root.saved-search },
                 { id: "search-down", title: @tr("Move down"), group: 1, hidden: !root.saved-search },
                 { id: "delete-search", title: @tr("Delete saved search…"), group: 1, hidden: !root.saved-search },
+                // When the sidebar shows the mailbox, in every account (#665).
+                { title: @tr("Show in sidebar"), group: 2, hidden: root.view.role == MailboxRole.none, submenu: "sidebar-view" },
+                {
+                    id: "view-always",
+                    title: @tr("Always"),
+                    checkable: true,
+                    checked: root.view.visibility == SidebarVisibility.always,
+                    parent: "sidebar-view",
+                },
+                {
+                    id: "view-if-not-empty",
+                    title: @tr("If not empty"),
+                    checkable: true,
+                    checked: root.view.visibility == SidebarVisibility.if-not-empty,
+                    hidden: !root.view.offers_if_not_empty,
+                    parent: "sidebar-view",
+                },
+                {
+                    id: "view-under-more",
+                    title: @tr("Under More"),
+                    checkable: true,
+                    checked: root.view.visibility == SidebarVisibility.under-more,
+                    parent: "sidebar-view",
+                },
             ];
             activated(id, index) => {
                 if id == "mark-all-read" {
@@ -265,6 +358,12 @@ export component SidebarItem inherits SidebarRowSurface {
                     SavedSearchUi.move(root.label-id, 1);
                 } else if id == "delete-search" {
                     SavedSearchUi.start-delete(root.label-id);
+                } else if id == "view-always" {
+                    SidebarViewsUi.choose(root.view.role, SidebarVisibility.always);
+                } else if id == "view-if-not-empty" {
+                    SidebarViewsUi.choose(root.view.role, SidebarVisibility.if-not-empty);
+                } else if id == "view-under-more" {
+                    SidebarViewsUi.choose(root.view.role, SidebarVisibility.under-more);
                 }
             }
         }
@@ -274,7 +373,10 @@ export component SidebarItem inherits SidebarRowSurface {
             menu-enabled: root.row-menu-enabled;
             accessible-role: button;
             accessible-label: root.accessible-name;
+            accessible-description: root.row-description;
             accessible-checked: root.selected;
+            accessible-expandable: root.disclosure;
+            accessible-expanded: root.disclosure-open;
             accessible-action-default => { root.clicked(root.scope); }
             activated => { root.clicked(root.scope); }
             open-menu(position) => { row-menu.open-at(self.absolute-position.x + position.x, self.absolute-position.y + position.y, false); }
@@ -292,6 +394,7 @@ export component SidebarItem inherits SidebarRowSurface {
         accessible-label: root.label-tree-node
             ? (root.expanded ? @tr("Collapse label") : @tr("Expand label"))
             : (root.expanded ? @tr("Collapse folder") : @tr("Expand folder"));
+        accessible-expandable: true;
         accessible-expanded: root.expanded;
         accessible-action-default => {
             root.toggled(root.folder-id, !root.expanded);
@@ -300,28 +403,23 @@ export component SidebarItem inherits SidebarRowSurface {
         mouse-cursor: pointer;
     }
 
-    mail-drop-target := DropArea {
+    mail-drop-target := MailDropTarget {
         width: parent.width;
         height: parent.height;
-        enabled: root.interactive && root.mail-drop-enabled;
-        can-drop(event) => {
-            MailDragApi.can-drop-on-mailbox(
-                event.data,
-                root.scope,
-                root.account-id,
-                root.folder-id,
-            ) ? (root.mail-drop-copies ? DragAction.copy : DragAction.move) : DragAction.none
-        }
-        dropped(event) => {
-            if MailDragApi.drop-on-mailbox(
-                event.data,
-                root.scope,
-                root.account-id,
-                root.folder-id,
-            ) {
-                return root.mail-drop-copies ? DragAction.copy : DragAction.move;
+        enabled: root.interactive && (root.mail-drop-enabled || root.opens-on-drag);
+        takes-mail: root.mail-drop-enabled;
+        copies: root.mail-drop-copies;
+        scope: root.scope;
+        account-id: root.account-id;
+        folder-id: root.folder-id;
+        opens: root.opens-on-drag && (root.has-children ? !root.expanded : root.disclosure && !root.disclosure-open);
+        open => {
+            if root.has-children {
+                root.toggled(root.folder-id, true);
+            } else {
+                // More opens on a click.
+                root.clicked(root.scope);
             }
-            return DragAction.none;
         }
     }
 }
@@ -353,10 +451,15 @@ export component SidebarSectionHeader inherits SidebarRowSurface {
     // An account's heading offers that account's actions on right-click.
     in property <bool> account-menu: false;
     in property <bool> can-check-mail: true;
+    // A work or school Outlook account's menu adds shared mailboxes.
+    in property <bool> can-add-shared-mailbox: false;
     // An account's checks: a spinner while one runs, and a button that
     // explains a problem that stops them.
     in property <AccountStatus> status;
     in property <bool> touch-mode: false;
+    // Mail held over the heading while it's closed opens it, when mail can
+    // land somewhere inside.
+    in property <bool> opens-on-drag: false;
     // Headers and children share the same icon and text columns. The leading
     // gutter belongs to disclosure controls, not to an extra icon indent.
     private property <length> icon-left: root.left-padding + SidebarStyle.icon-left - 4px;
@@ -376,11 +479,12 @@ export component SidebarSectionHeader inherits SidebarRowSurface {
     callback toggled(bool);
     callback check-mail();
     callback account-settings();
+    callback add-shared-mailbox();
     callback sign-in();
 
     height: root.folder-row-style || root.detail == "" ? root.row-height : 7px + max(20px, header-label.preferred-height) + header-detail.height;
     idle-background: root.sidebar-background;
-    hovered: header-hit.has-hover;
+    hovered: header-hit.has-hover || header-drop.opening;
 
     Image {
         x: root.left-padding;
@@ -473,11 +577,14 @@ export component SidebarSectionHeader inherits SidebarRowSurface {
                     disabled: true,
                 },
                 { id: "check-mail", title: @tr("Check for new mail"), group: 1, disabled: !root.can-check-mail },
+                { id: "add-shared-mailbox", title: @tr("Add shared mailbox…"), group: 1, hidden: !root.can-add-shared-mailbox },
                 { id: "account-settings", title: @tr("Account settings"), group: 1 },
             ];
             activated(id, index) => {
                 if id == "check-mail" {
                     root.check-mail();
+                } else if id == "add-shared-mailbox" {
+                    root.add-shared-mailbox();
                 } else if id == "account-settings" {
                     root.account-settings();
                 }
@@ -490,6 +597,7 @@ export component SidebarSectionHeader inherits SidebarRowSurface {
             accessible-role: button;
             accessible-label: root.label;
             accessible-description: root.status-line;
+            accessible-expandable: true;
             accessible-expanded: root.open;
             accessible-action-default => {
                 root.toggled(!root.open);
@@ -571,6 +679,14 @@ export component SidebarSectionHeader inherits SidebarRowSurface {
             }
         }
     }
+
+    header-drop := MailDropTarget {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.interactive && root.opens-on-drag;
+        opens: root.opens-on-drag && !root.open;
+        open => { root.toggled(true); }
+    }
 }
 
 // A group's label over its rows, in small capitals. A group after
@@ -638,23 +754,11 @@ export component SidebarSearch inherits Rectangle {
         show-leading-icon: true;
         leading-icon: @image-url("../icons/lucide/outline/search.svg");
         leading-icon-color: root.muted-color;
-        trailing-content-width: root.query == "" ? 0px : 32px;
+        clearable: true;
+        clear-label: root.clear-tooltip;
+        clear-icon-size: 14px;
+        clear-hover-background: root.hover-background;
         edited(value) => { root.edited(value); }
-    }
-
-    if root.query != "" : IconButton {
-        x: parent.width - 32px;
-        width: 32px;
-        height: parent.height;
-        icon: @image-url("../icons/lucide/outline/x.svg");
-        icon-size: 14px;
-        icon-color: root.muted-color;
-        hover-background: root.hover-background;
-        tooltip-text: root.clear-tooltip;
-        clicked => {
-            root.query = "";
-            root.edited("");
-        }
     }
 }
 

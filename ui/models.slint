@@ -25,6 +25,12 @@ export struct StorageUsageRow {
 // lets the list and every responsive sidebar use the same DnD contract.
 export global MailDragApi {
     pure callback make-transfer(int, int) -> data-transfer;
+    // The drag holds mail from the list, which can open closed sidebar rows.
+    pure callback carries-mail(data-transfer) -> bool;
+    // Mail from the list starts being dragged, then the drag finishes,
+    // dropped or not.
+    callback drag-started();
+    callback drag-finished(bool);
     pure callback can-drop-on-mailbox(data-transfer, string, int, int) -> bool;
     callback drop-on-mailbox(data-transfer, string, int, int) -> bool;
 }
@@ -110,6 +116,9 @@ export struct MailboxRow {
     has_custom_color: bool,
     // Account rows only.
     status: AccountStatus,
+    // Account rows only: a work or school Outlook account, whose menu adds
+    // shared mailboxes.
+    opens_shared_mailboxes: bool,
 }
 
 // How Gmail's label list shows a Gmail label, Gmail's "Show in label list"
@@ -145,6 +154,21 @@ export struct MailLabelRow {
     listing: LabelListing,
 }
 
+// When the sidebar shows a built-in mailbox (#665): always, only while it
+// holds mail, or below the More row of its part of the sidebar. The open
+// mailbox keeps its row whatever the choice.
+export enum SidebarVisibility { always, if-not-empty, under-more }
+
+// The choice for one built-in mailbox, which its rows and Settings offer.
+export struct SidebarViewChoice {
+    // Starred to Drafts, Snoozed and Scheduled; none for rows without a
+    // choice, such as the Inbox and folders.
+    role: MailboxRole,
+    visibility: SidebarVisibility,
+    // Sent and Archive always hold mail, so they offer no "If not empty".
+    offers_if_not_empty: bool,
+}
+
 // One visible navigation entry per list row; stable keys also identify sections.
 export enum SidebarRowKind {
     unified-heading, unified-section, unified-inbox, unified-mailbox,
@@ -155,6 +179,9 @@ export enum SidebarRowKind {
     // Shows a Gmail account's labels that its label list hides, or hides
     // them again.
     account-labels-more,
+    // Shows the built-in mailboxes chosen to go under More, of every
+    // account or of one, or hides them again (#665).
+    mailboxes-more,
     new-folder, new-label,
 }
 
@@ -163,6 +190,8 @@ export struct SidebarRow {
     kind: SidebarRowKind,
     mailbox: MailboxRow,
     label: MailLabelRow,
+    // The choice for the built-in mailbox the row is, which its menu offers.
+    view: SidebarViewChoice,
     open: bool,
     show_row: bool,
     reveal_row: bool,
@@ -226,16 +255,15 @@ export struct EmailRow {
     checked: bool,
 }
 
-// Section controls and messages share a virtualized ListView. Closing rows
-// stay in the model briefly at zero height so the accordion can settle.
+// Section controls and messages share a virtualized ListView. A closed
+// section's messages are not in the model, so the list builds only the rows
+// it shows.
 export struct MailListEntry {
     is_header: bool,
     group_key: string,
     group_kind: string,
     group_count: int,
     expanded: bool,
-    show_row: bool,
-    reveal_row: bool,
     email_index: int,
     email: EmailRow,
 }
@@ -393,6 +421,8 @@ export struct AccountRow {
     has_account_color: bool,
     username: string,
     jmap_url: string,
+    // An Exchange account's Exchange Web Services address.
+    ews_url: string,
     incoming_security: string,
     smtp_security: string,
     trusted_certificate_pem: string,
@@ -442,6 +472,14 @@ export struct AccountRow {
     carddav_status: string,
     carddav_url: string,
     carddav_username: string,
+    // A Microsoft 365 shared mailbox: the address of the Outlook account it
+    // was added from, whose sign-in opens it. Empty for other accounts.
+    opened_with: string,
+    // A work or school Outlook account, which can add shared mailboxes.
+    opens_shared_mailboxes: bool,
+    // The shared mailboxes that open with this account's sign-in, which go
+    // when it's removed.
+    shared_mailbox_count: int,
 }
 
 export struct EmailLink {
@@ -450,7 +488,10 @@ export struct EmailLink {
     width: float,
     height: float,
     url: string,
-    name: string
+    name: string,
+    // What the link shows, which `name` can differ from, as a label only
+    // screen readers say.
+    text: string,
 }
 
 // The composer uses the same bounded-tile strategy as the message renderer,
@@ -488,6 +529,11 @@ export struct CalendarEventRow {
     description: string,
     attendees: string,
     join_url: string,
+    // The event's web page, when it has one.
+    url: string,
+    // The email the event was made from, as a mid: address (RFC 2392),
+    // when it links to one. Its url is empty then.
+    message_link: string,
     rsvp_status: string,
     recurrence: string,
     status: string,
@@ -498,6 +544,8 @@ export struct CalendarEventRow {
     // A cancelled event from someone else, which the user can take out of
     // their calendar.
     removable: bool,
+    // An event of the user's own made here, which they can delete.
+    deletable: bool,
     // For one occurrence of a repeating event, its RECURRENCE-ID (ms since
     // the epoch, as text), else empty.
     recurrence_id: string,
@@ -695,11 +743,13 @@ export struct ContactSidebarRow {
 export struct ReaderItem { name: string, url: string, kind: string, y: float, section: int, open: bool }
 export struct ReaderImage { x: float, y: float, width: float, height: float, alt: string, state: string }
 export struct ReaderCaret { x: float, y: float, height: float, valid: bool }
+export struct ReaderRect { x: float, y: float, width: float, height: float }
 export global EmailReader {
     in-out property <bool> available: false;
     in-out property <bool> body-pending: false;
     in-out property <ReaderCaret> selection-start;
     in-out property <ReaderCaret> selection-end;
+    in-out property <[ReaderRect]> selection-rects;
     in-out property <[ReaderImage]> images;
     in-out property <int> revision: -1;
     in-out property <int> message-id: -1;
@@ -707,6 +757,18 @@ export global EmailReader {
     callback retry-images();
     in-out property <int> failed-images;
     pure callback link-at(float, float) -> string;
+    // What the link at a point shows.
+    pure callback link-text-at(float, float) -> string;
+    // A link's address as its tooltip and menus show it, which is how to
+    // read it: its site last whole, a site's name that could pass for
+    // another in ASCII, and no user name or password (#257).
+    pure callback shown-address(string) -> string;
+    // Opens a link of the message, asking first when it may not lead where
+    // its text says (#257). `text` is what the link shows.
+    callback open-link(url: string, text: string);
+    // The attachment the image at a point shows, as its id, or "" when no
+    // image of the message's own is there.
+    pure callback image-at(float, float) -> string;
     // A name and address as one mailbox, quoted as a header would quote it.
     pure callback mailbox-text(string, string) -> string;
     callback command(string);
@@ -716,12 +778,18 @@ export global EmailReader {
     callback find-closed();
     // Opens or closes the section that a "section" row of `items` stands for.
     callback toggle-section(int);
+    // Native touch selection magnifier (Android API 28+), in window logical pixels.
+    callback show-magnifier(float, float);
+    callback dismiss-magnifier();
     in-out property <bool> auto-fit: true;
     in-out property <float> zoom: 1;
     in-out property <int> zoom-revision: 0;
     in-out property <float> width-ratio: 1;
     in-out property <string> destination;
     in-out property <string> context-link;
+    in-out property <string> context-link-text;
+    // The attachment the image under the body's menu shows.
+    in-out property <string> context-image;
     in-out property <string> query;
     in-out property <string> find-status;
     in-out property <string> notice;
@@ -758,6 +826,10 @@ export global MailAttachments {
     in-out property <[MailAttachment]> rows;
     // The rows' names, for the reader's attachments menu.
     in-out property <[string]> names;
+    // The body shows as the message draws it, so the rows leave out the
+    // images it shows. Views that show it as text list every file.
+    in-out property <bool> body-drawn: true;
+    callback view-changed();
     in-out property <bool> open: false;
     in-out property <bool> busy: false;
     in-out property <string> name;

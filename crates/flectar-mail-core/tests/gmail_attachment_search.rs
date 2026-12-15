@@ -83,7 +83,7 @@ async fn shown(core: &Core, view: View, subject: &str) -> (bool, usize) {
     let row = row(core, view, subject).await;
     let thread = core.get_thread(row.id).await.unwrap();
     let files = thread.messages.iter().flat_map(|m| &m.attachments);
-    (row.has_attachments, files.filter(|f| f.is_file()).count())
+    (row.has_attachments, files.filter(|f| !f.in_body).count())
 }
 
 #[test]

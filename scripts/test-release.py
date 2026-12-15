@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -316,7 +317,8 @@ class ReleaseTests(unittest.TestCase):
                     names.add(line.split(":")[0].strip())
 
         # Both build the same modules the same way, PDFium included; Flathub
-        # only leaves out the GitHub update check.
+        # only leaves out the GitHub update check and the sign-in registrations
+        # that the release job passes to the bundle.
         def modules(text):
             return [line for line in text.split("\nmodules:\n")[1].splitlines() if line.startswith("  - ")]
 
@@ -354,6 +356,26 @@ class ReleaseTests(unittest.TestCase):
                     (Path(directory) / name).read_bytes(),
                     (SCRIPTS.parent / "packaging/flatpak" / name).read_bytes(),
                 )
+
+    def test_flatpak_bundle_takes_the_desktop_sign_in_registrations(self):
+        # flatpak-builder runs the build in a sandbox that sees only the host
+        # variables the manifest names, so the bundle must name every
+        # registration the core bundles, and its release job must provide each.
+        build_rs = (SCRIPTS.parent / "crates/flectar-mail-core/build.rs").read_text()
+        names = re.findall(r'"(FLECTAR_\w+)"', build_rs.split("const DESKTOP_OAUTH_ENV")[1].split("];")[0])
+        self.assertIn("FLECTAR_MICROSOFT_DESKTOP_CLIENT_ID", names)
+        bundle = (SCRIPTS.parent / "packaging/flatpak/com.flectar.mail.yml").read_text()
+        passed = bundle.split("      secret-env:\n")[1].split("    build-commands:\n")[0]
+        self.assertEqual(re.findall(r"^        - (\S+)$", passed, re.MULTILINE), names)
+        workflow = (SCRIPTS.parent / ".github/workflows/native-platforms.yml").read_text()
+        job = workflow.split("\n  flatpak:\n")[1].split("\n  flathub:\n")[0]
+        checked = job.split("for name in ")[1].split("; do\n")[0].split()
+        self.assertEqual(checked, names)
+        for name in names:
+            with self.subTest(name=name):
+                # Once for the build and once for the check that it reached
+                # the binary.
+                self.assertEqual(job.count(f"{name}: ${{{{ secrets.{name} }}}}"), 2)
 
     def test_flatpak_cargo_sources_match_lockfile(self):
         project = SCRIPTS.parent
@@ -1035,7 +1057,7 @@ output.write_text(json.dumps({
             root = Path(directory)
             layout = root / "package/windows"
             (layout / "LICENSES").mkdir(parents=True)
-            for name in ("flectar-mail.exe", "pdfium.dll", "LICENSE", "LICENSES/MIT.txt"):
+            for name in ("flectar-mail.exe", "pdfium.dll", "dxcompiler.dll", "LICENSE", "LICENSES/MIT.txt"):
                 (layout / name).write_text(name)
             # Stand-ins for the Windows SDK tools record their arguments and
             # keep what they would have packaged.
@@ -1090,6 +1112,7 @@ else:
                 self.assertIn("placeholder identity", result.stdout)
                 packaged = keep / f"flectar-mail-{arch}.msix"
                 self.assertEqual((packaged / "flectar-mail.exe").read_text(), "flectar-mail.exe")
+                self.assertEqual((packaged / "dxcompiler.dll").read_text(), "dxcompiler.dll")
                 self.assertTrue((packaged / "LICENSES/MIT.txt").is_file())
                 manifest = ET.parse(packaged / "AppxManifest.xml").getroot()
                 ns = {
@@ -1160,14 +1183,55 @@ else:
                     )
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("Major.Minor.Build.0", result.stderr)
-            (layout / "pdfium.dll").unlink()
-            result = subprocess.run(
-                [*build, "pack", "--arch", "x64", "--version", "1.100.8.0", str(layout),
-                 str(root / "out/incomplete.msix")],
-                env=environment, capture_output=True, text=True,
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("pdfium.dll is missing", result.stderr)
+            for name in ("pdfium.dll", "dxcompiler.dll"):
+                with self.subTest(missing=name):
+                    (layout / name).unlink()
+                    result = subprocess.run(
+                        [*build, "pack", "--arch", "x64", "--version", "1.100.8.0", str(layout),
+                         str(root / "out/incomplete.msix")],
+                        env=environment, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{name} is missing", result.stderr)
+                    (layout / name).write_text(name)
+
+    def test_windows_packages_stage_the_pinned_shader_compiler(self):
+        stage_dxc = load_script("stage-dxc")
+        package = io.BytesIO()
+        with zipfile.ZipFile(package, "w") as archive:
+            for arch in ("x64", "arm64"):
+                archive.writestr(f"build/native/bin/{arch}/dxcompiler.dll", f"compiler {arch}")
+                archive.writestr(f"build/native/bin/{arch}/dxil.dll", f"validator {arch}")
+            archive.writestr("LICENSE-LLVM.txt", "NCSA")
+            archive.writestr("LICENSE-MS.txt", "Microsoft terms")
+        data = package.getvalue()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "dxc.nupkg").write_bytes(data)
+            with patch.object(stage_dxc, "CHECKSUM", hashlib.sha256(data).hexdigest()):
+                for arch in ("x64", "arm64"):
+                    with self.subTest(arch=arch):
+                        layout = root / arch
+                        stage_dxc.stage(arch, layout, root / "dxc.nupkg")
+                        notices = layout / "LICENSES/DirectX Shader Compiler"
+                        self.assertEqual(
+                            sorted(str(path.relative_to(layout)) for path in layout.rglob("*") if path.is_file()),
+                            sorted(["dxcompiler.dll", str(notices.relative_to(layout) / "LICENSE-LLVM.txt"),
+                                    str(notices.relative_to(layout) / "build.json")]),
+                        )
+                        self.assertEqual((layout / "dxcompiler.dll").read_text(), f"compiler {arch}")
+                        self.assertEqual((notices / "LICENSE-LLVM.txt").read_text(), "NCSA")
+                        self.assertEqual(json.loads((notices / "build.json").read_text())["url"], stage_dxc.URL)
+            # The pinned digest guards the download as well as a local copy.
+            with patch.object(stage_dxc.urllib.request, "urlopen", return_value=io.BytesIO(data)):
+                with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                    stage_dxc.stage("x64", root / "rejected")
+            self.assertFalse((root / "rejected").exists())
+        self.assertIn(stage_dxc.VERSION, stage_dxc.URL)
+        workflow = (SCRIPTS.parent / ".github/workflows/native-platforms.yml").read_text()
+        self.assertIn("python scripts/stage-dxc.py $env:ARCH target/package/windows", workflow)
+        notices = (SCRIPTS.parent / "THIRD_PARTY_NOTICES.md").read_text()
+        self.assertIn(f"Microsoft.Direct3D.DXC {stage_dxc.VERSION}", notices)
 
     def test_ios_app_packages_into_an_unsigned_ipa(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1425,6 +1489,14 @@ for name in ("FlectarMail", "Frameworks/PDFium.framework/PDFium"):
             self.assertIn("not signed with the hardened runtime", result.stderr)
             self.assertNotIn("test-pdf-preview", calls.read_text())
 
+    def test_macos_app_quarantines_the_files_it_creates(self):
+        # Gatekeeper only checks files that carry the quarantine attribute, so
+        # macOS has to quarantine what the app saves: attachments, files from
+        # the server and exports. Read the plist as package-macos.sh writes it.
+        template = (SCRIPTS.parent / "platform/macos/Info.plist.in").read_text()
+        info = plistlib.loads(template.replace("@VERSION@", "0.1.0").encode())
+        self.assertIs(info.get("LSFileQuarantineEnabled"), True)
+
     @staticmethod
     def write_ios_ipa(path, version, **changes):
         """A minimal IPA of `version`, as scripts/package-ios.sh stamps it."""
@@ -1544,14 +1616,13 @@ for name in ("FlectarMail", "Frameworks/PDFium.framework/PDFium"):
             # Each download comes from its own architecture's artifact.
             for download, name in (
                 ("flectar-mail-0.1.0-beta.1-linux-x64.AppImage", names[0]),
+                ("flectar-mail-0.1.0-beta.1-linux-x64.deb", names[1]),
                 ("flectar-mail-0.1.0-beta.1-linux-arm64.AppImage", names[2]),
+                ("flectar-mail-0.1.0-beta.1-linux-arm64.deb", names[3]),
                 ("flectar-mail-0.1.0-beta.1-linux-x64.rpm", names[4]),
                 ("flectar-mail-0.1.0-beta.1-linux-arm64.rpm", names[5]),
                 ("flectar-mail-0.1.0-beta.1-linux-x64.flatpak", names[6]),
                 ("flectar-mail-0.1.0-beta.1-linux-arm64.flatpak", names[7]),
-                # GitHub must not rewrite a download name after we checksum it.
-                ("flectar-mail_0.1.0.beta.1_amd64.deb", names[1]),
-                ("flectar-mail_0.1.0.beta.1_arm64.deb", names[3]),
                 ("flectar-mail-0.1.0-beta.1-windows-arm64.zip", names[10]),
                 ("flectar-mail-0.1.0-beta.1-windows-arm64-setup.exe", names[11]),
             ):
@@ -1600,8 +1671,8 @@ for name in ("FlectarMail", "Frameworks/PDFium.framework/PDFium"):
             stable_dist = root / "stable"
             prepare(source, stable_dist, "0.1.0", "flectar/mail", "2026-11-20T10:00:00Z")
             self.assertEqual(len(list(stable_dist.iterdir())), 20)
-            self.assertTrue((stable_dist / "flectar-mail_0.1.0_amd64.deb").is_file())
-            self.assertTrue((stable_dist / "flectar-mail_0.1.0_arm64.deb").is_file())
+            self.assertTrue((stable_dist / "flectar-mail-0.1.0-linux-x64.deb").is_file())
+            self.assertTrue((stable_dist / "flectar-mail-0.1.0-linux-arm64.deb").is_file())
             self.assertTrue((stable_dist / "flectar-mail-0.1.0-android-arm64.apk").is_file())
             missing.unlink()
             with self.assertRaises(ValueError):
@@ -1615,6 +1686,7 @@ for name in ("FlectarMail", "Frameworks/PDFium.framework/PDFium"):
         self.assertIn("Apple silicon and Intel", release_assets.release_notes("0.1.0-beta.1"))
         self.assertIn("Linux and Windows on x64 and arm64", release_assets.release_notes("0.1.0-beta.1"))
         self.assertIn("-linux-arm64.rpm", release_assets.release_notes("0.1.0-beta.1"))
+        self.assertIn("sudo apt install ./flectar-mail-0.1.0-beta.1-linux-x64.deb", release_assets.release_notes("0.1.0-beta.1"))
         self.assertIn("Sideload it with AltStore", release_assets.release_notes("0.1.0-beta.1"))
         self.assertIn(ios_release.source_address("flectar/mail"), release_assets.release_notes("0.1.0-beta.1"))
 

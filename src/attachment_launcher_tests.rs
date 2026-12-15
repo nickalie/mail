@@ -260,6 +260,7 @@ fn a_click_on_a_messages_file_starts_the_default_app() {
             mime_type: None,
             size: Some(content(name).len() as i64),
             is_inline: false,
+            in_body: false,
         });
     }
     attachment_controller::register(

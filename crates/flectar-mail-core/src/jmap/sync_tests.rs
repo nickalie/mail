@@ -141,6 +141,15 @@ struct MockJmap {
     refuse_updates: bool,
     /// EmailSubmission/set sends at once what it was asked to hold.
     ignore_holds: bool,
+    /// Emails Email/set no longer finds to destroy, as another app destroyed
+    /// them since Email/get read them.
+    gone: Vec<&'static str>,
+    /// Where the server keeps these Emails: the `mailboxIds` and `keywords`
+    /// of each, as Email/get reports them and Email/set changes them.
+    places: Arc<std::sync::Mutex<HashMap<String, Value>>>,
+    /// Like Cyrus, only a submission's `onSuccessUpdateEmail` moves an Email
+    /// into or out of the Scheduled mailbox: Email/set refuses to.
+    guard_scheduled: bool,
 }
 
 impl Default for MockJmap {
@@ -163,6 +172,9 @@ impl Default for MockJmap {
             no_header_search: false,
             refuse_updates: false,
             ignore_holds: false,
+            gone: Vec::new(),
+            places: Arc::default(),
+            guard_scheduled: false,
         }
     }
 }
@@ -177,6 +189,8 @@ struct Mock {
     submissions: Arc<std::sync::Mutex<Vec<Value>>>,
     /// The blobs downloaded, in order.
     downloads: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Where the server keeps the Emails it tracks.
+    places: Arc<std::sync::Mutex<HashMap<String, Value>>>,
 }
 
 impl Mock {
@@ -236,6 +250,7 @@ impl MockJmap {
         let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let downloads = Arc::new(std::sync::Mutex::new(Vec::new()));
         let submissions = self.submissions.clone();
+        let places = self.places.clone();
         let server = Arc::new((self, session));
         let task = tokio::spawn({
             let calls = calls.clone();
@@ -271,6 +286,7 @@ impl MockJmap {
             connections,
             submissions,
             downloads,
+            places,
         }
     }
 
@@ -368,15 +384,18 @@ impl MockJmap {
                         }
                         match self.answer(method, &call[1]) {
                             Ok(payload) => {
-                                let implicit = implicit_email_set(method, &call[1], &payload);
+                                let implicit = implicit_email_set(
+                                    method,
+                                    &call[1],
+                                    &payload,
+                                    &self.submissions.lock().unwrap(),
+                                );
                                 responses.push(json!([method, payload, call_id]));
                                 // Its answer follows the submission's, under
                                 // the same call id (RFC 8621 section 7.5).
                                 if let Some(arguments) = implicit {
-                                    responses.push(match self.answer("Email/set", &arguments) {
-                                        Ok(payload) => json!(["Email/set", payload, call_id]),
-                                        Err(error) => json!(["error", error, call_id]),
-                                    });
+                                    let payload = self.email_set(&arguments, true);
+                                    responses.push(json!(["Email/set", payload, call_id]));
                                 }
                             }
                             Err(error) => responses.push(json!(["error", error, call_id])),
@@ -487,29 +506,7 @@ impl MockJmap {
                     "total": matching.len(), "ids": ids
                 })
             }
-            "Email/set" => {
-                let mut updated = serde_json::Map::new();
-                let mut not_updated = serde_json::Map::new();
-                for (id, patch) in args["update"].as_object().into_iter().flatten() {
-                    if self.refuse_updates {
-                        not_updated.insert(
-                            id.clone(),
-                            json!({"type": "invalidProperties", "properties": ["mailboxIds"]}),
-                        );
-                        continue;
-                    }
-                    if patch["keywords/$seen"] == true && !self.forget_seen {
-                        self.seen.lock().unwrap().push(id.clone());
-                    }
-                    updated.insert(id.clone(), Value::Null);
-                }
-                let destroyed = args["destroy"].as_array().cloned().unwrap_or_default();
-                json!({
-                    "accountId": "mail-account", "oldState": "state-0", "newState": "state-1",
-                    "created": {}, "updated": updated, "destroyed": destroyed,
-                    "notCreated": {}, "notUpdated": not_updated, "notDestroyed": {}
-                })
-            }
+            "Email/set" => self.email_set(args, false),
             // Each import is a new Email, named after its blob.
             "Email/import" => {
                 let mut created = serde_json::Map::new();
@@ -535,14 +532,26 @@ impl MockJmap {
                 }) {
                     return Err(json!({"type": "serverFail"}));
                 }
+                let places = self.places.lock().unwrap();
                 let mut list = Vec::new();
                 let mut not_found = Vec::new();
                 for id in ids {
-                    match self.emails.iter().find(|email| &email["id"] == id) {
-                        Some(email) if !self.missing.iter().any(|missing| id == missing) => {
-                            list.push(email)
+                    let known = self.emails.iter().find(|email| &email["id"] == id);
+                    let place = id.as_str().and_then(|id| places.get(id));
+                    // As Email/set last left it.
+                    let email = match (known, place) {
+                        _ if self.missing.iter().any(|missing| id == missing) => None,
+                        (known, Some(place)) => {
+                            let mut email = known.cloned().unwrap_or_else(|| json!({"id": id}));
+                            email["mailboxIds"] = place["mailboxIds"].clone();
+                            email["keywords"] = place["keywords"].clone();
+                            Some(email)
                         }
-                        _ => not_found.push(id),
+                        (known, None) => known.cloned(),
+                    };
+                    match email {
+                        Some(email) => list.push(email),
+                        None => not_found.push(id),
                     }
                 }
                 let state = if self.changes.is_some() {
@@ -687,22 +696,164 @@ impl MockJmap {
             other => panic!("unexpected method {other}"),
         })
     }
+
+    /// Email/set, as a client asks it, or as a submission's
+    /// `onSuccessUpdateEmail` and `onSuccessDestroyEmail` make it (RFC 8621
+    /// section 7.5).
+    fn email_set(&self, args: &Value, by_submission: bool) -> Value {
+        let scheduled = self
+            .mailboxes
+            .iter()
+            .find(|mailbox| mailbox["role"] == "scheduled")
+            .and_then(|mailbox| mailbox["id"].as_str());
+        let mut places = self.places.lock().unwrap();
+        let mut updated = serde_json::Map::new();
+        let mut not_updated = serde_json::Map::new();
+        for (id, patch) in args["update"].as_object().into_iter().flatten() {
+            if self.refuse_updates {
+                not_updated.insert(
+                    id.clone(),
+                    json!({"type": "invalidProperties", "properties": ["mailboxIds"]}),
+                );
+                continue;
+            }
+            // Like Cyrus: a keyword or mailbox is only ever true (RFC 8621),
+            // and a patch takes one away with null (RFC 8620 section 5.3).
+            let invalid = patch
+                .as_object()
+                .into_iter()
+                .flatten()
+                .find(|(path, value)| match path.split_once('/') {
+                    Some(("keywords" | "mailboxIds", _)) => {
+                        *value != &json!(true) && !value.is_null()
+                    }
+                    None if *path == "keywords" || *path == "mailboxIds" => !value
+                        .as_object()
+                        .is_some_and(|set| set.values().all(|value| value == &json!(true))),
+                    _ => false,
+                });
+            if let Some((path, _)) = invalid {
+                not_updated.insert(
+                    id.clone(),
+                    json!({"type": "invalidProperties", "properties": [path]}),
+                );
+                continue;
+            }
+            if let Some(place) = places.get_mut(id) {
+                // Into or out of Scheduled, by name or by a whole new set
+                // of mailboxes.
+                let moves_scheduled = scheduled.is_some_and(|scheduled| {
+                    patch.get(format!("mailboxIds/{scheduled}")).is_some()
+                        || patch["mailboxIds"].get(scheduled).is_some()
+                        || (patch.get("mailboxIds").is_some()
+                            && place["mailboxIds"].get(scheduled).is_some())
+                });
+                if self.guard_scheduled && !by_submission && moves_scheduled {
+                    not_updated.insert(id.clone(), json!({"type": "forbidden"}));
+                    continue;
+                }
+                apply_patch(place, patch);
+            }
+            if patch["keywords/$seen"] == true && !self.forget_seen {
+                self.seen.lock().unwrap().push(id.clone());
+            }
+            updated.insert(id.clone(), Value::Null);
+        }
+        let mut destroyed = Vec::new();
+        let mut not_destroyed = serde_json::Map::new();
+        for id in args["destroy"].as_array().into_iter().flatten() {
+            let id = id.as_str().unwrap();
+            // Like Cyrus, nothing destroys mail in Scheduled.
+            let held = scheduled.is_some_and(|scheduled| {
+                places
+                    .get(id)
+                    .is_some_and(|place| place["mailboxIds"].get(scheduled).is_some())
+            });
+            if self.gone.contains(&id) {
+                not_destroyed.insert(id.to_owned(), json!({"type": "notFound"}));
+            } else if self.guard_scheduled && held {
+                not_destroyed.insert(id.to_owned(), json!({"type": "forbidden"}));
+            } else {
+                destroyed.push(id.to_owned());
+            }
+        }
+        json!({
+            "accountId": "mail-account", "oldState": "state-0", "newState": "state-1",
+            "created": {}, "updated": updated, "destroyed": destroyed,
+            "notCreated": {}, "notUpdated": not_updated, "notDestroyed": not_destroyed
+        })
+    }
+}
+
+/// Apply an Email/set patch (RFC 8620 section 5.3) to where an Email is: a
+/// whole `mailboxIds` or `keywords`, or one of them by its path. Keywords
+/// are case-insensitive, and a server reports them in lowercase.
+fn apply_patch(place: &mut Value, patch: &Value) {
+    let key = |property: &str, key: &str| match property {
+        "keywords" => key.to_lowercase(),
+        _ => key.to_owned(),
+    };
+    for (path, value) in patch.as_object().into_iter().flatten() {
+        let (property, item) = match path.split_once('/') {
+            Some((property, item)) => (property, Some(item)),
+            None => (path.as_str(), None),
+        };
+        if property != "mailboxIds" && property != "keywords" {
+            continue;
+        }
+        match item {
+            Some(item) => {
+                if !place[property].is_object() {
+                    place[property] = json!({});
+                }
+                let set = place[property].as_object_mut().unwrap();
+                if value == &json!(true) {
+                    set.insert(key(property, item), json!(true));
+                } else {
+                    set.remove(&key(property, item));
+                }
+            }
+            None => {
+                place[property] = value
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(item, set)| (key(property, item), set.clone()))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
+        }
+    }
 }
 
 /// The Email/set a server makes after an EmailSubmission/set (RFC 8621
 /// section 7.5), for the `onSuccessUpdateEmail` and `onSuccessDestroyEmail`
-/// of submissions `answer` reports created. Each names one as `#` and its
-/// creation id.
-fn implicit_email_set(method: &str, arguments: &Value, answer: &Value) -> Option<Value> {
+/// of the submissions `answer` reports created or updated. Each names one by
+/// its id, or as `#` and its creation id.
+fn implicit_email_set(
+    method: &str,
+    arguments: &Value,
+    answer: &Value,
+    submissions: &[Value],
+) -> Option<Value> {
     if method != "EmailSubmission/set" {
         return None;
     }
-    let email_of = |reference: &str| {
-        let create_id = reference.strip_prefix('#')?;
-        answer["created"].get(create_id)?;
-        arguments["create"][create_id]["emailId"]
-            .as_str()
-            .map(str::to_owned)
+    let email_of = |reference: &str| match reference.strip_prefix('#') {
+        Some(create_id) => {
+            answer["created"].get(create_id)?;
+            arguments["create"][create_id]["emailId"]
+                .as_str()
+                .map(str::to_owned)
+        }
+        None => {
+            answer["updated"].get(reference)?;
+            submissions
+                .iter()
+                .find(|submission| submission["id"] == reference)?["emailId"]
+                .as_str()
+                .map(str::to_owned)
+        }
     };
     let update = arguments["onSuccessUpdateEmail"]
         .as_object()
@@ -760,6 +911,64 @@ async fn run_live_sync(
     )
     .await
     .expect("sync timed out")
+}
+
+/// Mail another app scheduled waits in the server's Scheduled mailbox with
+/// no `$draft`, as Fastmail schedules it: a draft here, at home in Scheduled
+/// even with a label, and never unread mail.
+#[tokio::test]
+async fn mail_in_scheduled_is_a_draft_at_home_there() {
+    let (_dir, ctx, config) = fixture().await;
+    ctx.db
+        .write(|conn| {
+            conn.execute_batch(
+                "INSERT INTO jmap_sync_state(account_id,email_state) VALUES(1,'state-0');
+                 INSERT INTO folders (id, account_id, path, role, jmap_id)
+                   VALUES (2, 1, 'Projects', NULL, 'projects-remote'),
+                          (3, 1, 'Scheduled', 'scheduled', 'scheduled-remote');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut waiting = email("waiting", "conversation-waiting");
+    waiting["mailboxIds"] = json!({"scheduled-remote": true});
+    waiting["keywords"] = json!({"$seen": true});
+    let mut labelled = email("labelled", "conversation-labelled");
+    labelled["mailboxIds"] = json!({"projects-remote": true, "scheduled-remote": true});
+    let changes = json!({"created": ["waiting", "labelled"], "updated": [], "destroyed": []});
+    let (connected, task) = server(vec![waiting, labelled], Some(changes), None).await;
+    run_sync(&ctx, &config, &connected).await.unwrap();
+    task.abort();
+
+    let stored = ctx
+        .db
+        .read(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT m.jmap_id, m.folder_id, m.is_draft, t.unread_count
+                     FROM messages m JOIN threads t ON t.id = m.thread_id
+                     WHERE m.jmap_id IS NOT NULL ORDER BY m.jmap_id",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        [
+            ("labelled".to_owned(), 3, true, 0),
+            ("waiting".to_owned(), 3, true, 0)
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1243,6 +1452,38 @@ async fn previews_are_stored_on_one_line() {
         .await
         .unwrap();
     assert_eq!(snippet, "Dear Partner, As previously reported");
+}
+
+#[tokio::test]
+async fn references_are_kept_in_the_order_a_reply_passes_them_on() {
+    let (_dir, ctx, config) = fixture().await;
+    let mut message = email("answer", "remote-conversation");
+    message["references"] = json!(["root@mail.example", "alpha@mail.example"]);
+    message["inReplyTo"] = json!(["other@mail.example"]);
+    let (connected, task) = server(vec![message], None, None).await;
+    run_sync(&ctx, &config, &connected).await.unwrap();
+    task.abort();
+    let (references, _) = ctx
+        .db
+        .read(|conn| {
+            let id: i64 = conn.query_row(
+                "SELECT id FROM messages WHERE jmap_id = 'answer'",
+                [],
+                |row| row.get(0),
+            )?;
+            repo::messages::reply_headers(conn, id)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        references,
+        [
+            "root@mail.example",
+            "alpha@mail.example",
+            "other@mail.example",
+            "answer@mail.example"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -2216,14 +2457,35 @@ async fn counts_are_asked_only_for_mailboxes_that_changed() {
 }
 
 /// A JMAP account with Drafts, Scheduled and Sent, on a server that holds
-/// submissions up to `max_delayed_send` seconds, and a draft to Alice that
+/// submissions up to `max_delayed_send` seconds and, like Cyrus, lets only a
+/// submission move mail into or out of Scheduled, and a draft to Alice that
 /// is the server's Email `E1`.
 async fn holding(max_delayed_send: u64) -> (tempfile::TempDir, SyncCtx, AccountConfig, Mock, i64) {
     with_draft(MockJmap {
         max_delayed_send,
+        guard_scheduled: true,
+        places: draft_e1(),
         ..MockJmap::default()
     })
     .await
+}
+
+/// The server's Email `E1`, a draft in Drafts.
+fn draft_e1() -> Arc<std::sync::Mutex<HashMap<String, Value>>> {
+    Arc::new(std::sync::Mutex::new(HashMap::from([(
+        "E1".to_owned(),
+        draft_in("drafts-remote"),
+    )])))
+}
+
+/// Where a draft in `mailbox` is.
+fn draft_in(mailbox: &str) -> Value {
+    json!({"mailboxIds": {mailbox: true}, "keywords": {"$draft": true}})
+}
+
+/// Where a message a server holds is: in Scheduled, no longer a draft.
+fn waiting() -> Value {
+    json!({"mailboxIds": {"scheduled-remote": true}, "keywords": {}})
 }
 
 /// A JMAP account with Drafts, Scheduled and Sent on `server`, and a draft
@@ -2371,7 +2633,8 @@ async fn a_server_that_holds_mail_keeps_a_scheduled_message_until_its_time() {
         json!([{"email": "alice@mail.example", "parameters": null},
                {"email": "boss@mail.example", "parameters": null}])
     );
-    // It waits in Scheduled, still a draft.
+    // It waits in Scheduled, no longer a draft there, as in Fastmail's own
+    // Scheduled Send, and a draft still here.
     let moved = submitted[0]["onSuccessUpdateEmail"]
         .as_object()
         .unwrap()
@@ -2379,7 +2642,11 @@ async fn a_server_that_holds_mail_keeps_a_scheduled_message_until_its_time() {
         .next()
         .unwrap()
         .clone();
-    assert_eq!(moved, json!({"mailboxIds": {"scheduled-remote": true}}));
+    assert_eq!(
+        moved,
+        json!({"mailboxIds": {"scheduled-remote": true}, "keywords/$draft": null})
+    );
+    assert_eq!(mock.places.lock().unwrap()["E1"], waiting());
     let (state, not_before, payload) = action(&ctx, send).await;
     assert_eq!(state, "pending");
     assert_eq!(not_before, Some(repo::actions::HELD));
@@ -2394,7 +2661,9 @@ async fn a_server_that_holds_mail_keeps_a_scheduled_message_until_its_time() {
         Some(roles::SCHEDULED)
     );
 
-    // Cancelled: the server stops it, and the message is a draft in Drafts.
+    // Cancelled: the server stops it, and the cancel makes the message a
+    // draft in Drafts again, as only it may.
+    let moves = mock.calls("Email/set").len();
     ctx.db
         .write(move |conn| repo::actions::request_unsend(conn, send, now_ms()))
         .await
@@ -2406,11 +2675,14 @@ async fn a_server_that_holds_mail_keeps_a_scheduled_message_until_its_time() {
         mock.submissions.lock().unwrap()[0]["undoStatus"],
         "canceled"
     );
-    let moved_back = mock.calls("Email/set");
+    let cancel = mock.calls("EmailSubmission/set").pop().unwrap();
+    assert_eq!(cancel["update"]["S1"], json!({"undoStatus": "canceled"}));
     assert_eq!(
-        moved_back.last().unwrap()["update"]["E1"]["mailboxIds"],
-        json!({"drafts-remote": true})
+        cancel["onSuccessUpdateEmail"]["S1"],
+        json!({"mailboxIds": {"drafts-remote": true}, "keywords/$draft": true})
     );
+    assert_eq!(mock.places.lock().unwrap()["E1"], draft_in("drafts-remote"));
+    assert_eq!(mock.calls("Email/set").len(), moves);
     assert_eq!(action(&ctx, send).await.0, "cancelled");
     assert_eq!(
         folder_role_of(&ctx, draft).await.as_deref(),
@@ -2435,6 +2707,181 @@ async fn a_server_that_holds_mail_for_less_time_leaves_it_to_the_device() {
         "this device sends it at its time"
     );
     assert!(payload.get("serverHold").is_none());
+}
+
+#[tokio::test]
+async fn a_hold_cancelled_elsewhere_leaves_its_message_where_the_server_keeps_it() {
+    for guarded in [false, true] {
+        let (_dir, ctx, config, mock, draft) = with_draft(MockJmap {
+            max_delayed_send: 30 * 86_400,
+            guard_scheduled: guarded,
+            places: draft_e1(),
+            ..MockJmap::default()
+        })
+        .await;
+        let send = scheduled_on_server(&ctx, draft, now_ms() + 3_600_000).await;
+        execute_actions(&ctx, &config, &mock.connected)
+            .await
+            .unwrap();
+        // Another app cancelled it and moved nothing.
+        mock.submissions.lock().unwrap()[0]["undoStatus"] = json!("canceled");
+        super::super::held::reconcile(&ctx, &config, &mock.connected)
+            .await
+            .unwrap();
+        assert_eq!(action(&ctx, send).await.0, "cancelled");
+        // Moved to Drafts, unless the server keeps it in Scheduled as Cyrus
+        // does: then it shows there.
+        let (place, role) = if guarded {
+            (waiting(), roles::SCHEDULED)
+        } else {
+            (draft_in("drafts-remote"), roles::DRAFTS)
+        };
+        assert_eq!(mock.places.lock().unwrap()["E1"], place);
+        assert_eq!(
+            folder_role_of(&ctx, draft).await.as_deref(),
+            Some(role),
+            "guarded: {guarded}"
+        );
+    }
+}
+
+/// A draft the server holds on a server that guards its Scheduled mailbox
+/// as Cyrus does, or not, and the send that waits for it.
+async fn held_draft(guarded: bool) -> (tempfile::TempDir, SyncCtx, AccountConfig, Mock, i64, i64) {
+    let (dir, ctx, config, mock, draft) = with_draft(MockJmap {
+        max_delayed_send: 30 * 86_400,
+        guard_scheduled: guarded,
+        places: draft_e1(),
+        ..MockJmap::default()
+    })
+    .await;
+    let send = scheduled_on_server(&ctx, draft, now_ms() + 3_600_000).await;
+    execute_actions(&ctx, &config, &mock.connected)
+        .await
+        .unwrap();
+    assert_eq!(action(&ctx, send).await.0, "pending");
+    (dir, ctx, config, mock, draft, send)
+}
+
+#[tokio::test]
+async fn a_hold_the_server_forgot_ends_as_its_message_shows() {
+    let sent = json!({"mailboxIds": {"sent-remote": true}, "keywords": {"$seen": true}});
+    // On a server that guards Scheduled or not, where the message is,
+    // whether its time came, and how its send ended.
+    let cases = [
+        // Sent and filed, its submission deleted, as Cyrus does.
+        (true, Some(sent), false, "done", roles::SENT),
+        // Cancelled by another app, or failed, as a draft in Drafts again.
+        (
+            true,
+            Some(draft_in("drafts-remote")),
+            true,
+            "cancelled",
+            roles::DRAFTS,
+        ),
+        // Cancelled and left in Scheduled, which Cyrus lets nothing but a
+        // submission take it out of: it never went out, a draft or not.
+        (
+            true,
+            Some(draft_in("scheduled-remote")),
+            true,
+            "cancelled",
+            roles::SCHEDULED,
+        ),
+        (true, Some(waiting()), true, "cancelled", roles::SCHEDULED),
+        // Sent and left in Scheduled, as Stalwart does, which purged the
+        // submission since, also as an older version held it, a draft.
+        (false, Some(waiting()), true, "done", roles::SENT),
+        (
+            false,
+            Some(draft_in("scheduled-remote")),
+            true,
+            "done",
+            roles::SENT,
+        ),
+        // Before its time nothing sent it.
+        (false, Some(waiting()), false, "cancelled", roles::DRAFTS),
+        // Gone from the server: its time says.
+        (true, None, true, "done", roles::SENT),
+        (true, None, false, "cancelled", roles::DRAFTS),
+    ];
+    for (guarded, place, time_came, state, role) in cases {
+        let (_dir, ctx, config, mock, draft, send) = held_draft(guarded).await;
+        mock.submissions.lock().unwrap().clear();
+        match place.clone() {
+            Some(place) => mock.places.lock().unwrap().insert("E1".into(), place),
+            None => mock.places.lock().unwrap().remove("E1"),
+        };
+        if time_came {
+            ctx.db
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE pending_actions SET payload = json_set(payload, '$.sendAt', ?2)
+                         WHERE id = ?1",
+                        params![send, now_ms() - 60_000],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        super::super::held::reconcile(&ctx, &config, &mock.connected)
+            .await
+            .unwrap();
+        let case = format!("{place:?}, time came: {time_came}");
+        assert_eq!(action(&ctx, send).await.0, state, "{case}");
+        assert_eq!(
+            folder_role_of(&ctx, draft).await.as_deref(),
+            Some(role),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hold_cancelled_to_send_now_elsewhere_stays_sent() {
+    let (_dir, ctx, config, mock, draft, send) = held_draft(true).await;
+    // Another device took the hold back and sent the message now.
+    mock.submissions.lock().unwrap()[0]["undoStatus"] = json!("canceled");
+    let sent = json!({"mailboxIds": {"sent-remote": true}, "keywords": {"$seen": true}});
+    mock.places
+        .lock()
+        .unwrap()
+        .insert("E1".into(), sent.clone());
+    super::super::held::reconcile(&ctx, &config, &mock.connected)
+        .await
+        .unwrap();
+    assert_eq!(action(&ctx, send).await.0, "done");
+    assert_eq!(
+        folder_role_of(&ctx, draft).await.as_deref(),
+        Some(roles::SENT)
+    );
+    // Never a draft again.
+    assert_eq!(mock.places.lock().unwrap()["E1"], sent);
+}
+
+#[tokio::test]
+async fn cancelling_a_send_the_server_sent_and_forgot_says_it_went_out() {
+    let (_dir, ctx, config, mock, draft, send) = held_draft(true).await;
+    mock.submissions.lock().unwrap().clear();
+    let sent = json!({"mailboxIds": {"sent-remote": true}, "keywords": {"$seen": true}});
+    mock.places
+        .lock()
+        .unwrap()
+        .insert("E1".into(), sent.clone());
+    ctx.db
+        .write(move |conn| repo::actions::request_unsend(conn, send, now_ms()))
+        .await
+        .unwrap();
+    execute_actions(&ctx, &config, &mock.connected)
+        .await
+        .unwrap();
+    assert_eq!(action(&ctx, send).await.0, "done");
+    assert_eq!(
+        folder_role_of(&ctx, draft).await.as_deref(),
+        Some(roles::SENT)
+    );
+    assert_eq!(mock.places.lock().unwrap()["E1"], sent);
 }
 
 #[tokio::test]
@@ -3004,6 +3451,136 @@ async fn a_draft_moved_before_its_first_upload_stays_moved() {
     );
 }
 
+/// Cyrus keeps a message in Scheduled once no submission sends it, as an
+/// older version's cancel left it there, and lets nothing destroy it: its
+/// send goes out as a new Email, and a discard leaves it where the server
+/// keeps it.
+#[tokio::test]
+async fn mail_the_server_keeps_in_scheduled_is_sent_and_discarded_around_it() {
+    // A draft still, as an older version held it, or not, as another app.
+    for keywords in [json!({"$draft": true}), json!({})] {
+        let stuck = json!({"mailboxIds": {"scheduled-remote": true}, "keywords": keywords});
+        let (_dir, ctx, config, mock, draft) = with_draft(MockJmap {
+            guard_scheduled: true,
+            places: Arc::new(std::sync::Mutex::new(HashMap::from([(
+                "E1".to_owned(),
+                stuck.clone(),
+            )]))),
+            ..MockJmap::default()
+        })
+        .await;
+        reader_identity(&ctx, &config).await;
+        ctx.db
+            .write(move |conn| {
+                let scheduled = repo::folders::by_jmap_role(conn, 1, roles::SCHEDULED)?.unwrap();
+                conn.execute(
+                    "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
+                    params![draft, scheduled.id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let send = send_of(&ctx, draft, json!({})).await;
+        execute_actions(&ctx, &config, &mock.connected)
+            .await
+            .unwrap();
+        assert_eq!(action(&ctx, send).await.0, "done", "{keywords}");
+        let submitted = mock.calls("EmailSubmission/set");
+        assert_eq!(submitted.len(), 1, "{keywords}");
+        let created = submitted[0]["create"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        assert_ne!(created["emailId"], "E1", "{keywords}");
+        assert_eq!(destroyed(&mock), vec![json!("E1")], "{keywords}");
+        assert_eq!(mock.places.lock().unwrap()["E1"], stuck);
+
+        let discard = ctx
+            .db
+            .write(|conn| {
+                repo::actions::enqueue(
+                    conn,
+                    1,
+                    "delete_draft",
+                    None,
+                    None,
+                    &json!({"jmapEmailId": "E1"}),
+                    Some(now_ms()),
+                )
+            })
+            .await
+            .unwrap();
+        execute_actions(&ctx, &config, &mock.connected)
+            .await
+            .unwrap();
+        assert_eq!(action(&ctx, discard).await.0, "done", "{keywords}");
+        assert_eq!(mock.places.lock().unwrap()["E1"], stuck);
+    }
+}
+
+#[tokio::test]
+async fn taking_a_keyword_off_sends_null() {
+    let (_dir, ctx, config, mock, draft) = with_draft(MockJmap {
+        places: draft_e1(),
+        ..MockJmap::default()
+    })
+    .await;
+    mock.places.lock().unwrap().insert(
+        "E1".into(),
+        json!({
+            "mailboxIds": {"drafts-remote": true},
+            "keywords": {"$draft": true, "$seen": true, "$flagged": true, "work": true}
+        }),
+    );
+    for (kind, payload) in [
+        ("mark_unread", json!({})),
+        ("unstar", json!({})),
+        ("remove_label", json!({"keyword": "work"})),
+    ] {
+        ctx.db
+            .write(move |conn| {
+                repo::actions::enqueue(
+                    conn,
+                    1,
+                    kind,
+                    Some(draft),
+                    Some(40),
+                    &payload,
+                    Some(now_ms()),
+                )
+            })
+            .await
+            .unwrap();
+    }
+    execute_actions(&ctx, &config, &mock.connected)
+        .await
+        .unwrap();
+    let mut removals = mock
+        .calls("Email/set")
+        .into_iter()
+        .map(|call| call["update"]["E1"].to_string())
+        .collect::<Vec<_>>();
+    removals.sort();
+    assert_eq!(
+        removals,
+        [
+            r#"{"keywords/$flagged":null}"#,
+            r#"{"keywords/$seen":null}"#,
+            r#"{"keywords/work":null}"#
+        ]
+    );
+    // A server that allows only true took each off.
+    assert_eq!(
+        mock.places.lock().unwrap()["E1"]["keywords"],
+        json!({"$draft": true})
+    );
+}
+
 /// Inbox mail: a1 unread before the request, a2 already read, a3 unread
 /// but newer than it; elsewhere b1 unread.
 fn marking_mock() -> MockJmap {
@@ -3537,6 +4114,54 @@ async fn an_invitation_downloads_its_calendar() {
     mock.task.abort();
 }
 
+const TICKET: &str = concat!(
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Tickets//EN\r\n",
+    "BEGIN:VEVENT\r\nUID:ticket@tickets.example\r\nDTSTAMP:20261008T120000Z\r\n",
+    "DTSTART:20261010T190000Z\r\nSUMMARY:Concert\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+);
+
+/// A ticket attached as a file of a type that says nothing downloads for
+/// the card too. Other files, and calendar files too large to read for
+/// their events, download only when they're opened.
+#[tokio::test]
+async fn a_ticket_downloads_its_calendar_and_other_files_wait() {
+    let (_dir, ctx, config) = fixture().await;
+    let mut order = with_bodies(email("email-a", "thread-a"), "Your tickets", None);
+    order["attachments"] = json!([
+        {
+            "partId": "2", "blobId": "ticket-a", "size": TICKET.len(),
+            "type": "application/octet-stream", "name": "Ticket.ics"
+        },
+        {
+            "partId": "3", "blobId": "pdf-a", "size": 10,
+            "type": "application/pdf", "name": "ticket.pdf"
+        },
+        {
+            "partId": "4", "blobId": "season-a", "size": 2 * 1024 * 1024,
+            "type": "application/ics", "name": "season.ics"
+        }
+    ]);
+    let mock = MockJmap {
+        emails: vec![order],
+        blobs: vec![("ticket-a", TICKET)],
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    run_sync(&ctx, &config, &mock.connected).await.unwrap();
+    assert!(download_once(&ctx, &config, &mock.connected).await);
+    assert_eq!(*mock.downloads.lock().unwrap(), ["ticket-a"]);
+    let message = message_with(&ctx, "email-a").await;
+    assert_eq!(message.body_state, "cached");
+    let calendar = ctx
+        .calendar_db
+        .read(move |conn| repo::calendar::message_calendar(conn, message.id))
+        .await
+        .unwrap();
+    assert_eq!(calendar.as_deref(), Some(TICKET));
+    mock.task.abort();
+}
+
 #[tokio::test]
 async fn body_downloads_bound_the_message_bytes_of_each_request() {
     let (_dir, ctx, config) = fixture().await;
@@ -3702,6 +4327,30 @@ fn flowed_text_parts_read_back_into_paragraphs() {
     assert_eq!(plain.as_deref(), Some("A paragraph that \r\ngoes on.\r\n"));
 }
 
+#[test]
+fn html_only_mail_reads_its_text_from_its_html() {
+    // Without a plain part, the HTML part is the text body too (RFC 8621
+    // section 4.1.4).
+    let part = json!({"partId": "11", "blobId": "html-blob", "size": 44, "type": "text/html"});
+    let email: Email = serde_json::from_value(json!({
+        "id": "html-only",
+        "textBody": [part],
+        "htmlBody": [part],
+        "bodyValues": {"11": {
+            "value": "<div>Your order</div><div>has shipped</div>",
+            "isEncodingProblem": false, "isTruncated": false
+        }}
+    }))
+    .unwrap();
+    let (plain, html) = body_text(&email).unwrap();
+    // Search reads all of it, not just the preview.
+    assert_eq!(plain.as_deref(), Some("Your order\nhas shipped\n"));
+    assert_eq!(
+        html.as_deref(),
+        Some("<div>Your order</div><div>has shipped</div>")
+    );
+}
+
 /// Lists, folder 10, which this device leaves out of the account's sync
 /// (#253).
 async fn leave_out_lists(ctx: &SyncCtx, config: &mut AccountConfig) {
@@ -3834,5 +4483,155 @@ async fn a_full_sync_leaves_left_out_folders_out_and_keeps_their_mail() {
             json!({"inMailboxOtherThan": ["lists-remote"]})
         );
     }
+    mock.task.abort();
+}
+
+/// The server dates a draft by its upload, some time after an agent saved
+/// it here. Sync takes that date, and the draft stays the agent's.
+#[tokio::test]
+async fn an_agents_draft_stays_its_own_after_a_sync() {
+    let uploaded = json!({
+        "id": "E1", "blobId": "blob-E1", "threadId": "T1",
+        "mailboxIds": {"drafts-remote": true}, "keywords": {"$draft": true, "$seen": true},
+        "size": 100, "receivedAt": "2026-10-08T12:00:00Z",
+        "messageId": ["plans@mail.example"],
+        "from": [{"name": "Reader", "email": "reader@mail.example"}],
+        "to": [{"name": "Alice", "email": "alice@mail.example"}],
+        "subject": "Plans", "hasAttachment": false, "attachments": [], "preview": "Plans"
+    });
+    let (_dir, ctx, config, mock, draft) = with_draft(MockJmap {
+        emails: vec![uploaded],
+        ..MockJmap::default()
+    })
+    .await;
+    ctx.db
+        .write(move |conn| repo::agent_drafts::record(conn, draft, "Test agent"))
+        .await
+        .unwrap();
+    run_sync(&ctx, &config, &mock.connected).await.unwrap();
+    let (date, unchanged) = ctx
+        .db
+        .read(move |conn| {
+            let date: i64 =
+                conn.query_row("SELECT date FROM messages WHERE id = ?1", [draft], |row| {
+                    row.get(0)
+                })?;
+            Ok((date, repo::agent_drafts::unchanged(conn, draft)?))
+        })
+        .await
+        .unwrap();
+    assert_eq!(date, 1_791_460_800_000);
+    assert!(unchanged);
+    mock.task.abort();
+}
+
+/// An agent's draft, `E1` on the server, and a save of the agent that waits
+/// to upload, with its id.
+async fn agents_draft(
+    server: MockJmap,
+) -> (tempfile::TempDir, SyncCtx, AccountConfig, Mock, i64, i64) {
+    let (dir, ctx, config, mock, draft) = with_draft(server).await;
+    let save = ctx
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, text_body) VALUES (?1, 'Second')",
+                [draft],
+            )?;
+            conn.execute(
+                "UPDATE messages SET body_state = 'cached' WHERE id = ?1",
+                [draft],
+            )?;
+            repo::agent_drafts::record(conn, draft, "Test agent")?;
+            let payload = json!({ "draftId": draft });
+            repo::actions::enqueue(conn, 1, "save_draft", Some(draft), Some(40), &payload, None)
+        })
+        .await
+        .unwrap();
+    (dir, ctx, config, mock, draft, save)
+}
+
+/// Whether draft `draft` is still the agent's, and the state of its body.
+async fn agents(ctx: &SyncCtx, draft: i64) -> (bool, String) {
+    ctx.db
+        .read(move |conn| {
+            let body = conn.query_row(
+                "SELECT body_state FROM messages WHERE id = ?1",
+                [draft],
+                |row| row.get(0),
+            )?;
+            Ok((repo::agent_drafts::unchanged(conn, draft)?, body))
+        })
+        .await
+        .unwrap()
+}
+
+/// The user changed an agent's draft in another app, as a new Email with its
+/// Message-ID or another one, or sent it, discarded it or moved it out of
+/// Drafts. The agent's save waiting here gives way, and its text goes too.
+#[tokio::test]
+async fn an_agents_save_gives_way_to_a_change_in_another_app() {
+    let mut renamed = plans_draft("E2");
+    renamed["messageId"] = json!(["plans-2@mail.example"]);
+    let moved = plans("E1", "inbox-remote", json!({"$draft": true}));
+    for emails in [
+        vec![plans_draft("E2")],
+        vec![renamed],
+        vec![plans_sent("E1")],
+        vec![],
+        vec![moved],
+    ] {
+        let (_dir, ctx, config, mock, draft, save) = agents_draft(MockJmap {
+            emails,
+            ..MockJmap::default()
+        })
+        .await;
+        execute_actions(&ctx, &config, &mock.connected)
+            .await
+            .unwrap();
+        assert!(mock.calls("upload").is_empty());
+        assert!(mock.calls("Email/import").is_empty());
+        assert!(destroyed(&mock).is_empty());
+        assert_eq!(action(&ctx, save).await.0, "done");
+        assert_eq!(agents(&ctx, draft).await, (false, "none".into()));
+        mock.task.abort();
+    }
+}
+
+/// While its Email is still in Drafts, an agent's save replaces it, and the
+/// draft stays the agent's.
+#[tokio::test]
+async fn an_agents_save_replaces_its_draft_while_it_is_there() {
+    let (_dir, ctx, config, mock, draft, save) = agents_draft(MockJmap {
+        emails: vec![plans_draft("E1")],
+        ..MockJmap::default()
+    })
+    .await;
+    execute_actions(&ctx, &config, &mock.connected)
+        .await
+        .unwrap();
+    assert_eq!(destroyed(&mock), vec![json!("E1")]);
+    assert_eq!(mock.calls("Email/import").len(), 1);
+    assert_eq!(action(&ctx, save).await.0, "done");
+    assert_eq!(agents(&ctx, draft).await, (true, "cached".into()));
+    mock.task.abort();
+}
+
+/// The user sends or discards an agent's draft in another app just as the
+/// agent's save goes out. It stays sent or discarded.
+#[tokio::test]
+async fn an_agents_save_leaves_a_draft_gone_meanwhile_gone() {
+    let (_dir, ctx, config, mock, draft, save) = agents_draft(MockJmap {
+        emails: vec![plans_draft("E1")],
+        gone: vec!["E1"],
+        ..MockJmap::default()
+    })
+    .await;
+    execute_actions(&ctx, &config, &mock.connected)
+        .await
+        .unwrap();
+    assert!(mock.calls("Email/import").is_empty());
+    assert_eq!(action(&ctx, save).await.0, "done");
+    assert_eq!(agents(&ctx, draft).await, (false, "none".into()));
     mock.task.abort();
 }

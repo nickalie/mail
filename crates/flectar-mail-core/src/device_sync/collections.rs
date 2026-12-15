@@ -55,6 +55,34 @@ pub(crate) fn schema(collection: &str) -> Option<u32> {
     }
 }
 
+/// The schema of a Microsoft 365 shared mailbox's account record. It opens
+/// with another account's sign-in, which versions before it don't know of:
+/// they would add it as an account that signs in itself and never can, so
+/// they leave its record alone.
+const SHARED_MAILBOX_SCHEMA: u32 = 2;
+
+/// The newest schema of `collection` this version reads, which for accounts
+/// is that of shared mailboxes.
+fn newest_schema(collection: &str) -> Option<u32> {
+    match collection {
+        ACCOUNT => Some(SHARED_MAILBOX_SCHEMA),
+        _ => schema(collection),
+    }
+}
+
+/// An account's record, of the schema its kind needs.
+fn account_entry(config: &crate::models::AccountConfig, body: Value) -> Entry {
+    Entry {
+        collection: ACCOUNT.to_owned(),
+        schema: if config.is_shared_mailbox() {
+            SHARED_MAILBOX_SCHEMA
+        } else {
+            1
+        },
+        body,
+    }
+}
+
 /// Preferences that follow the user to every device: how the app looks and
 /// reads, and how mail and contacts behave. Window, notification, sound,
 /// battery and storage choices stay per device, as do AI and OAuth app
@@ -73,12 +101,14 @@ pub(crate) const SYNCED_PREFERENCES: &[&str] = &[
     "keepMessagesOpen",
     "workspaceLayout",
     "monochromeSidebarIcons",
+    "sidebarViews",
     "corners",
     "language",
     "timeFormat",
-    "calendarWeekStart",
+    "firstWeekday",
     "undoSendSeconds",
     "loadRemoteImages",
+    "removeLinkTracking",
     "markRead",
     "messageView",
     "readReceipts",
@@ -352,7 +382,7 @@ pub(crate) fn snapshot(
         let sort_order = sort_orders.get(&config.id).copied().unwrap_or_default();
         records.insert(
             id,
-            entry(ACCOUNT, account_body(&config, &settings, sort_order)?),
+            account_entry(&config, account_body(&config, &settings, sort_order)?),
         );
     }
 
@@ -650,7 +680,7 @@ pub(crate) struct Applied {
 }
 
 fn readable(entry: &Entry) -> bool {
-    schema(&entry.collection).is_some_and(|known| entry.schema <= known)
+    newest_schema(&entry.collection).is_some_and(|known| entry.schema <= known)
 }
 
 /// Collections that other records refer to come first, and within one,
@@ -1014,6 +1044,7 @@ fn apply_account(
             let settings_json = merged_account_settings(&current.settings, &config.settings);
             let reconnect = current.username != config.username
                 || current.jmap_url != config.jmap_url
+                || current.ews_url != config.ews_url
                 || current.incoming_host != config.incoming_host
                 || current.incoming_port != config.incoming_port
                 || current.smtp_host != config.smtp_host
@@ -1021,13 +1052,14 @@ fn apply_account(
                 || current.settings.connection != config.settings.connection;
             conn.execute(
                 "UPDATE accounts SET display_name = ?1, username = ?2, jmap_url = ?3,
-                        incoming_host = ?4, incoming_port = ?5, smtp_host = ?6, smtp_port = ?7,
-                        settings_json = ?8, name = ?9
-                 WHERE id = ?10",
+                        ews_url = ?4, incoming_host = ?5, incoming_port = ?6, smtp_host = ?7,
+                        smtp_port = ?8, settings_json = ?9, name = ?10
+                 WHERE id = ?11",
                 params![
                     config.display_name,
                     config.username.trim(),
                     config.jmap_url.trim(),
+                    config.ews_url.trim(),
                     config.incoming_host.trim(),
                     config.incoming_port,
                     config.smtp_host.trim(),
@@ -1073,6 +1105,7 @@ fn apply_account(
                     username: config.username.trim(),
                     jmap_url: config.jmap_url.trim(),
                     jmap_account_id: None,
+                    ews_url: config.ews_url.trim(),
                     incoming_host: config.incoming_host.trim(),
                     incoming_port: config.incoming_port,
                     smtp_host: config.smtp_host.trim(),
@@ -1700,6 +1733,7 @@ mod tests {
                 username: email,
                 jmap_url: "",
                 jmap_account_id: None,
+                ews_url: "",
                 incoming_host: "imap.example.com",
                 incoming_port: 993,
                 smtp_host: "smtp.example.com",
@@ -1819,6 +1853,32 @@ mod tests {
         );
         let records = snapshot(&conn, &names, &mirror, ([1; 16], json!({}))).unwrap();
         assert_eq!(records[&profile].body["accounts"], json!([missing, known]));
+    }
+
+    /// Versions before shared mailboxes leave their records alone, and
+    /// others' records stay readable to them.
+    #[test]
+    fn shared_mailboxes_sync_under_a_schema_of_their_own() {
+        let conn = testutil::conn();
+        let sync_id = "cd".repeat(16);
+        let local = account(&conn, "sales@contoso.test", &sync_id);
+        let id = sync_id_bytes(&sync_id).unwrap();
+        assert_eq!(own_record(&conn, id, None).schema, 1);
+
+        let mut config = repo::accounts::get_config(&conn, local).unwrap().unwrap();
+        config.settings.connection.oauth_login_email = Some("megan@contoso.test".into());
+        repo::accounts::set_settings(&conn, local, &config.settings).unwrap();
+        let record = own_record(&conn, id, None);
+        assert_eq!(record.schema, SHARED_MAILBOX_SCHEMA);
+        assert_eq!(
+            record.body["settings"]["connection"]["oauthLoginEmail"],
+            "megan@contoso.test"
+        );
+        assert!(readable(&record));
+        assert!(!readable(&Entry {
+            schema: SHARED_MAILBOX_SCHEMA + 1,
+            ..record
+        }));
     }
 
     #[test]

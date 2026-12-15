@@ -7,6 +7,8 @@ mod account_status;
 #[cfg(desktop)]
 pub mod agents;
 mod ai_features;
+#[cfg(any(test, all(glibc, target_arch = "aarch64")))]
+pub mod allocator_restart;
 mod app_icon;
 mod app_runtime;
 mod attachment_controller;
@@ -29,6 +31,9 @@ mod block_sender;
 mod browser;
 pub use browser::ExternalUrlOpener;
 mod calendar;
+mod calendar_editor;
+mod calendar_editor_times;
+mod calendar_form;
 mod calendar_layout;
 mod compose_controller;
 mod compose_editor;
@@ -39,6 +44,8 @@ mod contact_import;
 mod contacts;
 mod corners;
 mod data_controller;
+mod date_fields;
+mod date_fields_ui;
 mod date_format;
 mod dav_discovery;
 #[cfg(desktop)]
@@ -46,6 +53,9 @@ mod default_email_app;
 mod document_preview;
 pub mod documents;
 mod email_document;
+mod event_from_message;
+mod event_reminder_choice;
+mod exchange_setup;
 pub mod favicon;
 mod files_controller;
 #[cfg(all(linux_desktop, feature = "flatpak"))]
@@ -54,11 +64,14 @@ mod folder_roles;
 mod folder_visibility;
 mod han_fallback;
 mod import_controller;
+mod installed_fonts;
 mod invitation;
 mod kept_messages;
 mod keyboard_keys;
 mod latest_load;
+mod link_cleaning;
 mod link_services;
+mod link_warning;
 mod mail;
 #[cfg(test)]
 mod mail_drop_tests;
@@ -83,12 +96,13 @@ mod notifications;
 /// What Android asks of the app without its window.
 #[cfg(background_engine)]
 pub use notifications::engine::{
-    EngineServices, check_for_mail, respond_in_background, stop_check, window_ended,
-    window_starting,
+    EngineServices, check_for_mail, join_meeting, remind, respond_in_background, stop_check,
+    window_ended, window_starting,
 };
 pub use notifications::{
-    Act, Alert, AlertId, Availability, Badge, Controls, Failure, FixedWords, HostFuture,
-    NewMailNotification, NotificationHost, Response, Route, parse_payload, payload, respond,
+    Act, Alert, AlertId, Availability, Badge, Controls, EventRoute, Failure, FixedWords,
+    HostFuture, NewMailNotification, NotificationHost, Response, Route, parse_payload, payload,
+    refresh_notification_availability, respond,
 };
 mod app_language;
 mod automatic_copies;
@@ -134,11 +148,14 @@ mod screenshot_traffic_lights;
 mod sender_picker;
 mod server_search;
 mod settings_controller;
+mod shared_mailboxes;
 #[cfg(feature = "remote-content")]
 mod signature_pictures;
 pub mod spelling;
 pub use spelling::{SpellingHost, SpellingSession};
+mod sidebar_drag;
 mod sidebar_model;
+mod sidebar_views;
 #[cfg(desktop)]
 mod single_instance;
 mod startup;
@@ -149,11 +166,14 @@ mod tabs;
 mod tall_surface_tests;
 #[cfg(test)]
 mod test_loop;
+mod text_links;
 mod text_size;
 mod theme;
 mod translation;
 mod tray;
 mod ui_dispatch;
+mod ui_language;
+use ui_language::normalized_language_preference;
 mod ui_message;
 mod undo;
 mod unsubscribe;
@@ -172,10 +192,12 @@ mod tray_ui {
 }
 
 use account_controller::*;
+use calendar::{
+    LocalCalendarEvent, LocalCalendarState, apply_calendar, first_of_month, refresh_calendar_events,
+};
 #[cfg(test)]
-use calendar::start_of_week;
-use calendar::{LocalCalendarState, apply_calendar, first_of_month, refresh_calendar_events};
-use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveTime, TimeZone};
+use calendar::{start_of_week, week_number};
+use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike};
 use compose_controller::*;
 use compose_editor::{ComposeEditorStyle, LazyComposeEditor, RenderedComposeEditor};
 use compose_quote::ComposeQuote;
@@ -208,7 +230,7 @@ use mail_groups::{
     same_mail_list_entry, server_only_entry,
 };
 use mail_render_projection::*;
-use mail_scope::{Scope, StandardMailbox, accounts_to_check};
+use mail_scope::{Scope, StandardMailbox, accounts_to_check, spans_accounts};
 use mail_view_model::*;
 use reader_host::{PerReader, ReaderHost, ReaderKey, ReaderRef};
 use renderer::{GpuEmailRenderer, RenderedEmail};
@@ -218,7 +240,7 @@ use settings_controller::register_settings_preference_callbacks;
 use sidebar_model::{SidebarAnimation, SidebarModel, refresh_sidebar, refresh_sidebar_with_motion};
 use slint::{DataTransfer, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, VecModel};
 use startup::{
-    PendingCoreUpdates, StartupCalendarSnapshot, StartupSnapshot, StartupUpdate,
+    PendingCoreUpdates, SettingsChange, StartupCalendarSnapshot, StartupSnapshot, StartupUpdate,
     WarmStartCacheWriter, WarmStartCursor, WarmStartProjection, WarmStartSnapshot, apply_settings,
     apply_warm_start_snapshot, load_startup_calendar_snapshot, load_startup_mail_metadata,
     load_startup_snapshot, load_warm_start_snapshot, spawn_core_event_listener,
@@ -546,6 +568,8 @@ fn folder_tree_ids(mailboxes: &[MailboxEntry], folder_id: i64) -> Vec<i64> {
 
 struct FolderMutationUpdate {
     message: UiMessage,
+    /// The change failed, and `message` says why.
+    failed: bool,
     metadata: Option<mail::MailMetadata>,
     reveal_parent_id: Option<i64>,
     /// Mailbox shown when the change was made. The result moves the list to
@@ -627,10 +651,9 @@ struct UiTaskUpdate {
     clear_account_form: bool,
     finishes_account_setup: bool,
     finishes_oauth: bool,
-    close_to_tray: Option<bool>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct AccountPresentationSettings {
     profiles: Vec<MailProfile>,
     /// The profile whose accounts the mail view shows.
@@ -746,12 +769,19 @@ struct InboxState {
     /// kept open beside the active message in `email_renderer` (#435).
     kept: kept_messages::KeptMessages,
     labels: Vec<Label>,
+    /// What the reader's label picker searches for, so that a refresh of the
+    /// list leaves it the labels it found.
+    label_search: String,
     email_rows: Rc<VecModel<EmailRow>>,
     mail_list_entries: Rc<VecModel<MailListEntry>>,
     mail_groups: MailGroupState,
     mailboxes: Vec<MailboxEntry>,
     unified_mailboxes: Vec<MailboxEntry>,
     sidebar_badges: SidebarBadges,
+    /// Where the sidebar shows each built-in mailbox (#665).
+    sidebar_views: flectar_mail_core::models::SidebarViews,
+    /// The built-in mailboxes of the shown accounts that hold mail.
+    non_empty_views: sidebar_views::NonEmptyViews,
     /// Unread mail only on the server of the scope it was counted for.
     server_only: Option<(Scope, u32)>,
     /// The searches the sidebar keeps, with their unread mail.
@@ -761,6 +791,8 @@ struct InboxState {
     mail_work: Option<mail_work::MailWork>,
     collapsed_folder_ids: HashSet<i64>,
     collapsed_sidebar_sections: HashSet<String>,
+    /// The sidebar rows the drag of mail in flight opened.
+    drag_opened_rows: sidebar_drag::DragOpenedRows,
     initialized_sidebar_accounts: HashSet<i64>,
     initialized_sidebar_folders: HashSet<i64>,
     sidebar_rows: Rc<SidebarModel>,
@@ -807,8 +839,7 @@ struct InboxState {
     /// How each account's checks are going, for its sidebar heading.
     account_activity: account_status::AccountActivity,
     account_configs: Vec<AccountConfig>,
-    /// Mail imported into folders on this device, which belongs to no
-    /// account.
+    /// Mail kept in folders on this device, which belongs to no account.
     local_mail: Option<flectar_mail_core::models::LocalMail>,
     /// Counts reloads of `local_mail`, so an earlier one never lands after a
     /// later one.
@@ -878,6 +909,32 @@ fn mail_operation_ids(
             .collect()
     } else {
         vec![trigger_id]
+    }
+}
+
+/// What a key that toggles a state, `toggle_read` or `toggle_star`, does to
+/// the checked messages: when any of them lacks the state, being read or
+/// starred, they all get it, and when none does, they all lose it. The
+/// order of the list doesn't matter. `None` for any other action, or with
+/// nothing checked.
+fn checked_toggle(
+    messages: &[MailMessage],
+    checked_ids: &HashSet<i32>,
+    action: &str,
+) -> Option<&'static str> {
+    let checked: Vec<_> = messages
+        .iter()
+        .filter(|message| checked_ids.contains(&message.id))
+        .collect();
+    if checked.is_empty() {
+        return None;
+    }
+    match action {
+        "toggle_read" if checked.iter().any(|message| message.unread) => Some("mark_read"),
+        "toggle_read" => Some("mark_unread"),
+        "toggle_star" if checked.iter().any(|message| !message.starred) => Some("star"),
+        "toggle_star" => Some("unstar"),
+        _ => None,
     }
 }
 
@@ -1317,45 +1374,6 @@ fn parse_preview_window_size(value: &str) -> Result<slint::LogicalSize, String> 
     Ok(slint::LogicalSize::new(width as f32, height as f32))
 }
 
-fn normalized_language_preference(language: &str) -> &'static str {
-    match language {
-        "en" => "en",
-        "es" => "es",
-        "tr" => "tr",
-        "ru" | "ru-RU" | "ru_RU" => "ru",
-        "zh" | "zh-Hans" | "zh_Hans" => "zh_Hans",
-        _ => "system",
-    }
-}
-
-fn bundled_language_for_locale(locale: &str) -> Option<&'static str> {
-    let mut subtags = locale
-        .split(['-', '_', '.', '@'])
-        .filter(|part| !part.is_empty());
-    let language = subtags.next()?;
-    if language.eq_ignore_ascii_case("es") {
-        return Some("es");
-    }
-    if language.eq_ignore_ascii_case("tr") {
-        return Some("tr");
-    }
-    if language.eq_ignore_ascii_case("ru") {
-        return Some("ru");
-    }
-    if !language.eq_ignore_ascii_case("zh") {
-        return None;
-    }
-
-    // Bare `zh` defaults to Hans. A Hant script or Traditional Chinese region
-    // must not fall back to the Simplified Chinese catalog.
-    let is_traditional = subtags.next().is_some_and(|subtag| {
-        ["hant", "tw", "hk", "mo"]
-            .iter()
-            .any(|value| subtag.eq_ignore_ascii_case(value))
-    });
-    (!is_traditional).then_some("zh_Hans")
-}
-
 /// The app's privacy policy on flectar.com, in the UI language when the site
 /// has that translation and in English otherwise.
 fn privacy_policy_url(language: &str) -> &'static str {
@@ -1370,14 +1388,7 @@ fn privacy_policy_url(language: &str) -> &'static str {
 
 fn apply_language(app: &AppWindow, preference: &str) {
     let language_mode = normalized_language_preference(preference);
-    let system_locale = sys_locale::get_locale();
-    let selected = match language_mode {
-        "system" => system_locale
-            .as_deref()
-            .and_then(bundled_language_for_locale)
-            .unwrap_or("en"),
-        language => language,
-    };
+    let selected = ui_language::selected_language(language_mode);
     number_format::set_language(selected);
     spelling::apply_display_language(language_mode);
     // Before the translation, whose text is laid out again with these fonts.
@@ -1400,6 +1411,7 @@ fn apply_language(app: &AppWindow, preference: &str) {
         &UiMessage::plain("Forwarded message"),
     ));
     app.set_language_mode(language_mode.into());
+    ui_language::show_choices(app, language_mode);
     app.set_privacy_policy_url(privacy_policy_url(selected).into());
     app.invoke_app_language_changed(language_mode.into(), selected.into());
     date_format::reload(app);
@@ -1425,6 +1437,8 @@ impl InboxState {
             mailboxes: Vec::new(),
             unified_mailboxes: Vec::new(),
             sidebar_badges: SidebarBadges::default(),
+            sidebar_views: Default::default(),
+            non_empty_views: Default::default(),
             server_only: None,
             saved_searches: Vec::new(),
             server_search: Default::default(),
@@ -1433,7 +1447,10 @@ impl InboxState {
             collapsed_sidebar_sections: HashSet::from([
                 "categories".into(),
                 "global-labels".into(),
+                // The mailboxes under More wait there, as in Gmail.
+                sidebar_views::UNIFIED_MORE.into(),
             ]),
+            drag_opened_rows: Default::default(),
             initialized_sidebar_accounts: HashSet::new(),
             initialized_sidebar_folders: HashSet::new(),
             sidebar_rows: Rc::new(SidebarModel::default()),
@@ -1447,6 +1464,7 @@ impl InboxState {
             conversation_rows: Rc::new(VecModel::default()),
             kept: kept_messages::KeptMessages::default(),
             labels: Vec::new(),
+            label_search: String::new(),
             email_rows: Rc::new(VecModel::default()),
             mail_list_entries: Rc::new(VecModel::default()),
             mail_groups: MailGroupState::default(),
@@ -1552,6 +1570,7 @@ impl InboxState {
         self.mailboxes = metadata.mailboxes;
         self.unified_mailboxes = metadata.unified_mailboxes;
         self.sidebar_badges = metadata.sidebar_badges;
+        self.non_empty_views = metadata.non_empty_views;
         self.saved_searches = metadata.saved_searches;
         self.inbox_count = metadata.inbox_count;
         self.server_only = Some((metadata.scope, metadata.server_only_unread));
@@ -1616,6 +1635,22 @@ impl InboxState {
             .map(|account| account.id)
             .collect::<Vec<_>>();
         accounts_to_check(owner, &connected, self.profile_accounts.as_deref())
+    }
+
+    /// Whether the mail view can hold more than one account's mail, so its
+    /// rows name each message's account.
+    fn view_spans_accounts(&self) -> bool {
+        let connected = self
+            .connected_accounts
+            .iter()
+            .map(|account| account.id)
+            .collect::<Vec<_>>();
+        spans_accounts(
+            self.scope_account(),
+            &connected,
+            self.profile_accounts.as_deref(),
+            self.local_mail.is_some(),
+        )
     }
 
     /// Whether there is any mail to show: an account's, or mail kept on this
@@ -1704,6 +1739,7 @@ impl InboxState {
                 messages: &self.messages,
                 mailboxes: &self.mailboxes,
                 unified_mailboxes: &self.unified_mailboxes,
+                non_empty_views: &self.non_empty_views,
             }));
     }
 }
@@ -2000,16 +2036,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     // a launch that only forwards to a running instance should exit before
     // any renderer or window is initialized. Everything that uses it is
     // declared later and dropped first, so the runtime shuts down last.
-    let app_runtime = app_runtime::AppRuntime::new(
-        tokio::runtime::Builder::new_multi_thread()
-            // Mail sync is I/O-bound. Avoid reserving one Tokio worker per
-            // logical CPU in a desktop shell while leaving room for the UI,
-            // Blitz renderer, and the core's dedicated DB threads.
-            .worker_threads(2)
-            .max_blocking_threads(2)
-            .enable_all()
-            .build()?,
-    );
+    let app_runtime = app_runtime::AppRuntime::start()?;
     let runtime = app_runtime.handle().clone();
     #[cfg(desktop)]
     let launch_links = mailto_links::launch_links(std::env::args_os().skip(1));
@@ -2067,7 +2094,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     // Read before the backend is selected: native frame attributes are fixed
     // when the window is created. This is the same zero-wait lookup used for
     // the rest of the first frame's presentation state.
-    let startup_presentation = flectar_mail_core::startup_presentation(&platform.paths);
+    let mut startup_presentation = flectar_mail_core::startup_presentation(&platform.paths);
     let window_frame = startup_presentation.window_frame.as_deref().map_or_else(
         window_chrome::WindowFrame::default,
         window_chrome::WindowFrame::parse,
@@ -2125,6 +2152,16 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         window_places::restore(window_places::Kind::Main, &app);
     }
     motion::watch(&app, &runtime);
+    // A chosen text size follows the system's, which Linux's desktop portal
+    // reports only once the event loop runs.
+    let _system_text_size = text_size::follow_system(&app);
+    installed_fonts::connect(&app);
+    // The first frame shows the saved look, language and mail list. Slint
+    // runs the changed handlers this sets off, such as the color scheme's,
+    // before it draws.
+    if let Some(settings) = startup_presentation.settings.take() {
+        startup::apply_presentation(&app, &settings, SettingsChange::Startup);
+    }
     app_icon::apply(&app, startup_presentation.app_icon);
     app.set_app_version(env!("CARGO_PKG_VERSION").into());
     let privacy_consent = platform.privacy_consent.clone();
@@ -2158,13 +2195,14 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     // the system picker on mobile. The document entry points (compose
     // attachments, account backups, database snapshots) stay available.
     app.set_document_apis_supported(true);
-    // A sign-in launch stays hidden only when the user keeps the app running
-    // with its window closed and has a way back to it; otherwise the window
-    // opens. So does a launch for a click on a notification: a button needs
-    // no window, and a click on the notification itself shows it.
+    // A sign-in launch stays hidden when the user chose to start minimized
+    // and has a way back to the window; otherwise the window opens. A launch
+    // for a click on a notification stays hidden while the app keeps running
+    // with its window closed: a button needs no window, and a click on the
+    // notification itself shows it.
     #[cfg(desktop)]
-    let start_hidden = (background_launch || notifications::launched_for_click())
-        && startup_presentation.close_to_tray
+    let start_hidden = ((background_launch && startup_presentation.start_minimized)
+        || (notifications::launched_for_click() && startup_presentation.close_to_tray))
         && window_controller::can_start_hidden(&runtime);
     #[cfg(mobile)]
     let start_hidden = false;
@@ -2221,6 +2259,9 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         false,
         warm_start_cache,
     );
+    // The first sidebar, and the cached one, show the mailboxes where they
+    // were chosen.
+    initial_state.sidebar_views = startup_presentation.sidebar_views.clone();
     let kept_resource_wake = resource_wake.clone();
     initial_state
         .kept
@@ -2253,12 +2294,15 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     app.set_microsoft_oauth_bundled(
         flectar_mail_core::oauth::providers::has_bundled_credentials(Provider::Microsoft),
     );
+    startup::show_app_signing(&app);
     // A start in the tray needs its icon now; a visible start registers it
     // once full settings are applied, after the first frame.
     if start_hidden {
-        app.set_close_to_tray(true);
+        app.set_close_to_tray(startup_presentation.close_to_tray);
+        app.set_show_tray_icon(true);
     }
-    let tray = create_and_register_window_lifecycle(&app, &runtime)?;
+    // Held until the app quits: the icon goes with it.
+    let _tray = create_and_register_window_lifecycle(&app, &runtime)?;
     #[cfg(desktop)]
     if let Some(instance) = instance.as_mut() {
         let app = app.as_weak();
@@ -2310,6 +2354,11 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     return;
                 };
                 if !reported_device {
+                    // A layer (a rounded clip, for example) must not ask the
+                    // GPU for a texture larger than the device supports.
+                    i_slint_core::item_rendering::set_max_layer_dimension(
+                        device.limits().max_texture_dimension_2d,
+                    );
                     let initialized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         email_renderer_for_notifier.borrow_mut().initialize_gpu(device, queue)
                     })).unwrap_or_else(|_| Err("GPU initialization panicked".into()));
@@ -2537,6 +2586,31 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             let mut transfer = DataTransfer::default();
             transfer.set_user_data(Rc::new(MailDragPayload { items }));
             transfer
+        });
+    app.global::<MailDragApi>()
+        .on_carries_mail(|data| mail_drag_payload(&data).is_some());
+    let state_for_drag_start = Rc::clone(&state);
+    app.global::<MailDragApi>().on_drag_started(move || {
+        state_for_drag_start.borrow_mut().drag_opened_rows.start();
+    });
+    let app_for_drag_end = app.as_weak();
+    let state_for_drag_end = Rc::clone(&state);
+    app.global::<MailDragApi>()
+        .on_drag_finished(move |dropped| {
+            let closed = {
+                let state = &mut *state_for_drag_end.borrow_mut();
+                state.drag_opened_rows.finish(
+                    dropped,
+                    &mut state.collapsed_sidebar_sections,
+                    &mut state.collapsed_folder_ids,
+                )
+            };
+            if closed {
+                let animate = app_for_drag_end
+                    .upgrade()
+                    .is_some_and(|app| app.global::<MotionSettings>().get_movement());
+                refresh_sidebar_with_motion(&state_for_drag_end, animate);
+            }
         });
     let state_for_mail_drop_check = Rc::clone(&state);
     app.global::<MailDragApi>().on_can_drop_on_mailbox(
@@ -3242,6 +3316,31 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         );
     });
 
+    // A pull on the list, or Reload, checks the address books with their
+    // servers. What they change loads into the list as it comes, and a list
+    // that never loaded loads now.
+    let app_weak = app.as_weak();
+    let inbox_for_contact_refresh = Rc::clone(&state);
+    let runtime_for_contact_refresh = runtime.clone();
+    app.on_refresh_contacts(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        app.invoke_load_contacts();
+        if app.get_contacts_refreshing() {
+            return;
+        }
+        let Some(core) = inbox_for_contact_refresh.borrow().core.clone() else {
+            return;
+        };
+        app.set_contacts_refreshing(true);
+        let app = app.as_weak();
+        runtime_for_contact_refresh.spawn(async move {
+            core.sync_contacts_now().await;
+            let _ = app.upgrade_in_event_loop(|app| app.set_contacts_refreshing(false));
+        });
+    });
+
     // The calendar is always backed by the standalone local calendar store.
     // Provider sync enriches the same store but is never required to use it.
     let calendar_today = Local::now().date_naive();
@@ -3250,10 +3349,94 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let calendar_state = Rc::new(RefCell::new(LocalCalendarState::new(calendar_today)));
     app.set_calendar_sources(Rc::clone(&calendar_state.borrow().source_rows).into());
     let calendar_editing_event_id = Rc::new(Cell::new(None::<i64>));
+    // For one occurrence of a repeating event in the editor, its
+    // RECURRENCE-ID.
+    let calendar_editing_occurrence = Rc::new(Cell::new(None::<i64>));
+    // The event in the editor as it was opened: a save changes only what
+    // the user changed since.
+    let calendar_editing_opened = Rc::new(RefCell::new(None::<LocalCalendarEvent>));
+    let calendar_editor_timing = Rc::new(RefCell::new(calendar_editor::EditorTiming::default()));
+    let calendar_editor_form = calendar_form::install(&app);
+    calendar_editor_times::install(&app, Rc::clone(&calendar_editor_timing));
+    // Date and time fields write and read the UI language's formats.
+    date_fields_ui::install(&app, date_format::current);
+    date_fields_ui::set_today(&app, Local::now().date_naive());
+
+    let app_for_categories = app.as_weak();
+    let inbox_for_categories = Rc::clone(&state);
+    let runtime_for_categories = runtime.clone();
+    app.global::<CalendarEditorForm>()
+        .on_request_category_suggestions(move || {
+            let Some(app) = app_for_categories.upgrade() else {
+                return;
+            };
+            let form = app.global::<CalendarEditorForm>();
+            form.invoke_refresh_reminder_defaults();
+            // A destination change must never retain another calendar's hints.
+            form.set_category_suggestions(ModelRc::default());
+            let targets = app.global::<CalendarEditorCalendars>();
+            let Some(target) = usize::try_from(targets.get_current_index())
+                .ok()
+                .and_then(|index| targets.get_targets().row_data(index))
+            else {
+                return;
+            };
+            let Ok(account_id) = target.account_id.parse::<i64>() else {
+                return;
+            };
+            let calendar_id = if target.local {
+                None
+            } else {
+                let Ok(id) = target.calendar_id.parse::<i64>() else {
+                    return;
+                };
+                Some(id)
+            };
+            let Some(core) = inbox_for_categories.borrow().core.clone() else {
+                return;
+            };
+            let weak = app.as_weak();
+            runtime_for_categories.spawn(async move {
+                let result = core
+                    .event_category_suggestions(account_id, calendar_id)
+                    .await;
+                let _ = weak.upgrade_in_event_loop(move |app| {
+                    let targets = app.global::<CalendarEditorCalendars>();
+                    let current = usize::try_from(targets.get_current_index())
+                        .ok()
+                        .and_then(|index| targets.get_targets().row_data(index));
+                    if !app.get_calendar_editor_open()
+                        || current.is_none_or(|target| {
+                            target.account_id.parse::<i64>().ok() != Some(account_id)
+                                || (if target.local {
+                                    None
+                                } else {
+                                    target.calendar_id.parse::<i64>().ok()
+                                }) != calendar_id
+                        })
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(categories) => app
+                            .global::<CalendarEditorForm>()
+                            .set_category_suggestions(ModelRc::new(VecModel::from(
+                                categories.into_iter().map(Into::into).collect::<Vec<_>>(),
+                            ))),
+                        Err(error) => undo::warn(
+                            &app,
+                            UiMessage::detail("Could not load calendar: {}", error),
+                        ),
+                    }
+                });
+            });
+        });
 
     // Counts group their digits the way the UI language does.
     app.global::<Numbers>()
         .on_count(|value| number_format::count(u64::try_from(value).unwrap_or(0)).into());
+    // Addresses in event locations and descriptions open.
+    text_links::install(&app);
 
     let app_weak = app.as_weak();
     let state_for_dates = Rc::clone(&state);
@@ -3272,6 +3455,35 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         );
         apply_contact_rows(&app, &contacts_for_dates);
         files_controller::refresh_dates(&app);
+        #[cfg(desktop)]
+        {
+            let today = Local::now().date_naive();
+            composer::date_fields_changed(today, true);
+            reader_window::date_fields_changed(today, true);
+        }
+    });
+
+    // A pull on the calendar checks the calendars with their servers. What
+    // they change shows as it comes.
+    let app_weak = app.as_weak();
+    let inbox_for_calendar_refresh = Rc::clone(&state);
+    let runtime_for_calendar_refresh = runtime.clone();
+    app.on_refresh_calendars(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        if app.get_calendar_refreshing() {
+            return;
+        }
+        let Some(core) = inbox_for_calendar_refresh.borrow().core.clone() else {
+            return;
+        };
+        app.set_calendar_refreshing(true);
+        let app = app.as_weak();
+        runtime_for_calendar_refresh.spawn(async move {
+            core.sync_calendars_now().await;
+            let _ = app.upgrade_in_event_loop(|app| app.set_calendar_refreshing(false));
+        });
     });
 
     let app_weak = app.as_weak();
@@ -3293,7 +3505,10 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 &inbox_for_calendar_navigation.borrow().connected_accounts,
             )
         {
-            app.set_sync_status(UiMessage::detail("Could not load calendar: {}", error));
+            undo::warn(
+                &app,
+                UiMessage::detail("Could not load calendar: {}", error),
+            );
         }
         apply_calendar(&app, &calendar, today);
         app.set_calendar_agenda_scroll_request(
@@ -3324,7 +3539,10 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 &inbox_for_calendar_selection.borrow().connected_accounts,
             )
         {
-            app.set_sync_status(UiMessage::detail("Could not load calendar: {}", error));
+            undo::warn(
+                &app,
+                UiMessage::detail("Could not load calendar: {}", error),
+            );
         }
         apply_calendar(&app, &calendar, today);
         app.set_calendar_agenda_scroll_request(
@@ -3351,7 +3569,10 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 &inbox_for_calendar_view.borrow().connected_accounts,
             )
         {
-            app.set_sync_status(UiMessage::detail("Could not load calendar: {}", error));
+            undo::warn(
+                &app,
+                UiMessage::detail("Could not load calendar: {}", error),
+            );
         }
         apply_calendar(&app, &calendar, today);
         app.set_calendar_agenda_scroll_request(
@@ -3409,11 +3630,14 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             .block_on(core.set_calendar_enabled(i64::from(calendar_id), enabled))
         {
             Ok(()) => {
-                app.set_sync_status(if enabled {
-                    UiMessage::plain("Calendar shown and syncing.")
-                } else {
-                    UiMessage::plain("Calendar hidden and sync paused.")
-                });
+                undo::tell(
+                    &app,
+                    if enabled {
+                        UiMessage::plain("Calendar shown and syncing.")
+                    } else {
+                        UiMessage::plain("Calendar hidden and sync paused.")
+                    },
+                );
                 let today = Local::now().date_naive();
                 let mut calendar = calendar_for_source_toggle.borrow_mut();
                 let _ = refresh_calendar_events(
@@ -3424,9 +3648,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 );
                 apply_calendar(&app, &calendar, today);
             }
-            Err(error) => {
-                app.set_sync_status(UiMessage::detail("Calendar update failed: {}", error))
-            }
+            Err(error) => undo::warn(&app, UiMessage::detail("Calendar update failed: {}", error)),
         }
     });
 
@@ -3450,7 +3672,10 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 &inbox_for_calendar_today.borrow().connected_accounts,
             )
         {
-            app.set_sync_status(UiMessage::detail("Could not load calendar: {}", error));
+            undo::warn(
+                &app,
+                UiMessage::detail("Could not load calendar: {}", error),
+            );
         }
         apply_calendar(&app, &calendar, today);
         app.set_calendar_agenda_scroll_request(
@@ -3460,49 +3685,179 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
 
     let app_weak = app.as_weak();
     let calendar_for_editor = Rc::clone(&calendar_state);
+    let inbox_for_editor = Rc::clone(&state);
     let editing_event_for_new = Rc::clone(&calendar_editing_event_id);
+    let editing_occurrence_for_new = Rc::clone(&calendar_editing_occurrence);
+    let editing_opened_for_new = Rc::clone(&calendar_editing_opened);
+    let timing_for_new = Rc::clone(&calendar_editor_timing);
+    let form_for_new = Rc::clone(&calendar_editor_form);
     app.on_calendar_open_editor(move || {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
+        // A new event from a message, as "Create event…" in its menu asks.
+        let prefill = calendar_for_editor.borrow_mut().prefill.take();
         let calendar = calendar_for_editor.borrow();
+        calendar::apply_editor_targets(
+            &app,
+            &calendar,
+            None,
+            &inbox_for_editor.borrow().calendar_connections,
+        );
+        if let Some(prefill) = &prefill {
+            calendar::choose_editor_account(&app, prefill.account_id);
+        }
         editing_event_for_new.set(None);
+        editing_occurrence_for_new.set(None);
+        editing_opened_for_new.replace(None);
+        timing_for_new.replace(calendar_editor::EditorTiming::default());
         app.set_calendar_event_editing(false);
-        app.set_calendar_event_title("".into());
-        app.set_calendar_event_date(calendar.selected_date.format("%Y-%m-%d").to_string().into());
-        app.set_calendar_event_time(date_format::current().time(9, 0).into());
-        app.set_calendar_event_duration("60".into());
-        app.set_calendar_event_color(0);
+        app.set_calendar_event_repeats(false);
+        app.set_calendar_event_untitled(false);
+        app.set_calendar_event_title(
+            prefill
+                .as_ref()
+                .map_or("", |prefill| prefill.title.as_str())
+                .into(),
+        );
+        app.set_calendar_event_location("".into());
+        // A new event lasts an hour from nine on the day selected.
+        let date = calendar.selected_date.format("%Y-%m-%d").to_string();
+        let times = prefill.as_ref().map_or_else(
+            || calendar_editor::EditorFields {
+                start_date: date.clone(),
+                start_minutes: 9 * 60,
+                end_date: date.clone(),
+                end_minutes: 10 * 60,
+                all_day: false,
+            },
+            |prefill| prefill.times.clone(),
+        );
+        calendar_editor_times::show(&app.global::<CalendarEditorTimes>(), &times);
+        let mut form = form_for_new.borrow_mut();
+        form.open(
+            &app,
+            Default::default(),
+            prefill
+                .as_ref()
+                .map_or("", |prefill| prefill.notes.as_str()),
+            calendar_form::CalendarForm::defaults(&app),
+            false,
+            true,
+        );
+        if let Some(prefill) = prefill {
+            form.invite(&app, &prefill.attendees, prefill.link);
+        }
+        drop(form);
+        app.global::<CalendarEditorForm>()
+            .invoke_request_category_suggestions();
         app.set_calendar_editor_open(true);
     });
 
     let app_weak = app.as_weak();
     let calendar_for_edit = Rc::clone(&calendar_state);
+    let inbox_for_edit = Rc::clone(&state);
     let editing_event_for_edit = Rc::clone(&calendar_editing_event_id);
-    app.on_calendar_edit_event(move |event_id| {
+    let editing_occurrence_for_edit = Rc::clone(&calendar_editing_occurrence);
+    let editing_opened_for_edit = Rc::clone(&calendar_editing_opened);
+    let timing_for_edit = Rc::clone(&calendar_editor_timing);
+    let form_for_edit = Rc::clone(&calendar_editor_form);
+    let inbox_for_editor_details = Rc::clone(&state);
+    let runtime_for_editor_details = runtime.clone();
+    app.on_calendar_edit_event(move |event_id, occurrence| {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
+        // One occurrence of a repeating event comes by its RECURRENCE-ID,
+        // or empty for an event that doesn't repeat.
+        let occurrence = occurrence.parse::<i64>().ok();
         let event = calendar_for_edit
             .borrow()
             .events
             .iter()
-            .find(|event| event.id == event_id && event.is_local)
+            .find(|event| {
+                event.id == event_id
+                    && event.editable
+                    && (occurrence.is_none() || event.recurrence_id == occurrence)
+            })
             .cloned();
         let Some(event) = event else {
-            app.set_sync_status(UiMessage::plain(
-                "Only events created in Flectar Mail can be edited.",
-            ));
+            // Taken away, or its rights changed, since its details showed.
+            undo::warn(
+                &app,
+                UiMessage::plain(
+                    "This event changed since you opened it. Open it again to edit it.",
+                ),
+            );
+            return;
+        };
+        let Some(core) = inbox_for_editor_details.borrow().core.clone() else {
+            undo::warn(&app, UiMessage::plain("Calendar storage is unavailable."));
+            return;
+        };
+        let details = runtime_for_editor_details.block_on(async {
+            let details = core
+                .event_editor_details(i64::from(event.id), occurrence)
+                .await?;
+            let reminders = core
+                .event_reminder_choice(i64::from(event.id), occurrence)
+                .await?;
+            Ok::<_, String>((details, reminders))
+        });
+        let Some((details, reminders)) = calendar_editor_details_or_warn(&app, details) else {
             return;
         };
         editing_event_for_edit.set(Some(i64::from(event.id)));
+        editing_occurrence_for_edit.set(occurrence);
+        editing_opened_for_edit.replace(Some(event.clone()));
+        timing_for_edit.replace(calendar_editor::EditorTiming::new(
+            event.given_end.map(|end| end - event.occurrence_start),
+            event.all_day,
+        ));
         app.set_calendar_event_editing(true);
-        app.set_calendar_event_title(event.title.into());
-        app.set_calendar_event_date(event.date.format("%Y-%m-%d").to_string().into());
-        let start = event.start_minutes.clamp(0, 24 * 60 - 1) as u32;
-        app.set_calendar_event_time(date_format::current().time(start / 60, start % 60).into());
-        app.set_calendar_event_duration(event.duration_minutes.to_string().into());
-        app.set_calendar_event_color(event.color_index);
+        app.set_calendar_event_repeats(occurrence.is_some());
+        app.set_calendar_event_untitled(event.title.trim().is_empty());
+        app.set_calendar_event_title(event.title.as_str().into());
+        app.set_calendar_event_location(event.location.as_str().into());
+        calendar::apply_editor_targets(
+            &app,
+            &calendar_for_edit.borrow(),
+            Some(&event),
+            &inbox_for_edit.borrow().calendar_connections,
+        );
+        let date = event.date.format("%Y-%m-%d").to_string();
+        app.set_calendar_event_opened_date(date.as_str().into());
+        // An all-day event's hidden times are the ones a new event gets, for
+        // when it gets times.
+        let end = event.editor_end();
+        let (start_minutes, end_minutes) = if event.all_day {
+            (9 * 60, 10 * 60)
+        } else {
+            (
+                event.start_minutes.clamp(0, 24 * 60 - 1),
+                (end.hour() * 60 + end.minute()) as i32,
+            )
+        };
+        calendar_editor_times::show(
+            &app.global::<CalendarEditorTimes>(),
+            &calendar_editor::EditorFields {
+                start_date: date,
+                start_minutes,
+                end_date: end.date().format("%Y-%m-%d").to_string(),
+                end_minutes,
+                all_day: event.all_day,
+            },
+        );
+        form_for_edit.borrow_mut().open(
+            &app,
+            details,
+            &event.description,
+            reminders.minutes,
+            reminders.others > 0,
+            false,
+        );
+        app.global::<CalendarEditorForm>()
+            .invoke_request_category_suggestions();
         app.set_calendar_editor_open(true);
     });
 
@@ -3515,7 +3870,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             return;
         };
         let Some(core) = inbox_for_calendar_answer.borrow().core.clone() else {
-            app.set_sync_status(UiMessage::plain("Calendar storage is unavailable."));
+            undo::warn(&app, UiMessage::plain("Calendar storage is unavailable."));
             return;
         };
         // An occurrence of a repeating event comes by its RECURRENCE-ID, or
@@ -3526,7 +3881,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             response.as_str(),
             occurrence,
         )) {
-            app.set_sync_status(UiMessage::detail("Could not answer: {}", error));
+            undo::warn(&app, UiMessage::detail("Could not answer: {}", error));
         }
         let today = Local::now().date_naive();
         let mut calendar = calendar_for_answer.borrow_mut();
@@ -3536,7 +3891,10 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             &mut calendar,
             &inbox_for_calendar_answer.borrow().connected_accounts,
         ) {
-            app.set_sync_status(UiMessage::detail("Could not load calendar: {}", error));
+            undo::warn(
+                &app,
+                UiMessage::detail("Could not load calendar: {}", error),
+            );
         }
         apply_calendar(&app, &calendar, today);
     });
@@ -3546,36 +3904,49 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let runtime_for_calendar_delete = runtime.clone();
     let inbox_for_calendar_delete = Rc::clone(&state);
     let editing_event_for_delete = Rc::clone(&calendar_editing_event_id);
-    app.on_calendar_delete_event(move |event_id| {
+    let editing_occurrence_for_delete = Rc::clone(&calendar_editing_occurrence);
+    let editing_opened_for_delete = Rc::clone(&calendar_editing_opened);
+    app.on_calendar_delete_event(move |event_id, occurrence| {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
+        // One occurrence of a repeating event, by its RECURRENCE-ID, or
+        // empty for the whole event.
+        let occurrence = occurrence.parse::<i64>().ok();
         // Events created here, and cancelled ones from others, which leave
         // the calendar without telling anyone.
         let Some(is_local) = calendar_for_delete
             .borrow()
             .events
             .iter()
-            .find(|event| event.id == event_id && (event.is_local || event.cancelled()))
+            .find(|event| event.id == event_id && (event.deletable() || event.removable()))
             .map(|event| event.is_local)
         else {
-            app.set_sync_status(UiMessage::plain(
-                "Only events created in Flectar Mail can be deleted.",
-            ));
+            undo::warn(
+                &app,
+                UiMessage::plain("Only events created in Flectar Mail can be deleted."),
+            );
             return;
         };
         let Some(core) = inbox_for_calendar_delete.borrow().core.clone() else {
-            app.set_sync_status(UiMessage::plain("Calendar storage is unavailable."));
+            undo::warn(&app, UiMessage::plain("Calendar storage is unavailable."));
             return;
         };
-        if let Err(error) =
-            runtime_for_calendar_delete.block_on(core.delete_event(i64::from(event_id)))
-        {
-            app.set_sync_status(UiMessage::detail("Could not delete event: {}", error));
+        let deleted = match occurrence {
+            Some(occurrence) => runtime_for_calendar_delete
+                .block_on(core.delete_occurrence(i64::from(event_id), occurrence)),
+            None => runtime_for_calendar_delete.block_on(core.delete_event(i64::from(event_id))),
+        };
+        if let Err(error) = deleted {
+            undo::warn(&app, UiMessage::detail("Could not delete event: {}", error));
             return;
         }
-        if editing_event_for_delete.get() == Some(i64::from(event_id)) {
+        if editing_event_for_delete.get() == Some(i64::from(event_id))
+            && (occurrence.is_none() || editing_occurrence_for_delete.get() == occurrence)
+        {
             editing_event_for_delete.set(None);
+            editing_occurrence_for_delete.set(None);
+            editing_opened_for_delete.replace(None);
             app.set_calendar_editor_open(false);
             app.set_calendar_event_editing(false);
         }
@@ -3587,117 +3958,219 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             &mut calendar,
             &inbox_for_calendar_delete.borrow().connected_accounts,
         ) {
-            app.set_sync_status(UiMessage::detail(
-                "Event deleted, but refresh failed: {}",
-                error,
-            ));
+            undo::warn(
+                &app,
+                UiMessage::detail("Event deleted, but refresh failed: {}", error),
+            );
         } else if is_local {
-            app.set_sync_status(UiMessage::plain("Event deleted."));
+            undo::tell(&app, UiMessage::plain("Event deleted."));
         } else {
-            app.set_sync_status(UiMessage::plain("Removed from your calendar."));
+            undo::tell(&app, UiMessage::plain("Removed from your calendar."));
         }
         apply_calendar(&app, &calendar, today);
     });
-
     let app_weak = app.as_weak();
     let calendar_for_save = Rc::clone(&calendar_state);
     let runtime_for_calendar_save = runtime.clone();
     let inbox_for_calendar_save = Rc::clone(&state);
     let editing_event_for_save = Rc::clone(&calendar_editing_event_id);
-    app.on_calendar_save_event(move |title, date, time, duration, _color| {
+    let editing_occurrence_for_save = Rc::clone(&calendar_editing_occurrence);
+    let editing_opened_for_save = Rc::clone(&calendar_editing_opened);
+    let timing_for_save = Rc::clone(&calendar_editor_timing);
+    let form_for_save = Rc::clone(&calendar_editor_form);
+    app.on_calendar_save_event(move |series| {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
-        let formats = date_format::current();
-        let parsed = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok().zip(
-            formats
-                .parse_time(&time)
-                .and_then(|(hour, minute)| NaiveTime::from_hms_opt(hour, minute, 0)),
-        );
-        let Some((date, time)) = parsed else {
-            app.set_sync_status(UiMessage::detail(
-                "Use YYYY-MM-DD for the date and a time such as {}.",
-                formats.time(9, 30),
-            ));
-            return;
-        };
-        let Ok(duration) = duration.trim().parse::<i32>() else {
-            app.set_sync_status(UiMessage::plain(
-                "Event duration must be a number of minutes.",
-            ));
-            return;
-        };
-        if title.trim().is_empty() || !(15..=1440).contains(&duration) {
-            app.set_sync_status(UiMessage::plain(
-                "Add a title and choose a duration from 15 to 1440 minutes.",
-            ));
-            return;
-        }
-        let Some(start) = Local.from_local_datetime(&date.and_time(time)).earliest() else {
-            app.set_sync_status(UiMessage::plain(
-                "That local time does not exist in the current time zone.",
-            ));
-            return;
-        };
-        let Some(core) = inbox_for_calendar_save.borrow().core.clone() else {
-            app.set_sync_status(UiMessage::plain("Calendar storage is unavailable."));
-            return;
-        };
-        let starts_at = start.timestamp_millis();
-        let ends_at = (start + ChronoDuration::minutes(i64::from(duration))).timestamp_millis();
-        let editing_event = editing_event_for_save.get().and_then(|event_id| {
+        app.global::<CalendarEditorForm>().set_error("".into());
+        // For one occurrence of a repeating event, that occurrence: on its
+        // own, or with `series` as every event of the series.
+        let occurrence = editing_occurrence_for_save.get();
+        let editing_id = editing_event_for_save.get();
+        let editing_event = editing_id.and_then(|event_id| {
             calendar_for_save
                 .borrow()
                 .events
                 .iter()
-                .find(|event| i64::from(event.id) == event_id && event.is_local)
+                .find(|event| {
+                    i64::from(event.id) == event_id
+                        && event.editable
+                        && (occurrence.is_none() || event.recurrence_id == occurrence)
+                })
                 .cloned()
         });
-        let result = if let Some(event) = editing_event {
-            runtime_for_calendar_save
-                .block_on(core.update_event(UpdateEventArgs {
-                    event_id: i64::from(event.id),
-                    summary: title.trim().to_owned(),
-                    description: (!event.description.is_empty()).then_some(event.description),
-                    location: (!event.location.is_empty()).then_some(event.location),
-                    join_url: (!event.join_url.is_empty()).then_some(event.join_url),
-                    starts_at,
-                    ends_at,
-                    all_day: event.all_day,
-                    attendees: event.attendee_addresses,
-                    notify: false,
-                }))
-                .map(|_| ())
+        if editing_id.is_some()
+            && (editing_event.is_none() || editing_opened_for_save.borrow().is_none())
+        {
+            // A sync took the event, or that occurrence of it, away while it
+            // was open, or its rights changed: it is never saved as a new
+            // event instead.
+            undo::warn(
+                &app,
+                UiMessage::plain(
+                    "This event changed since you opened it. Open it again to edit it.",
+                ),
+            );
+            return;
+        }
+        let times = app.global::<CalendarEditorTimes>();
+        let fields = calendar_editor_times::fields(&times);
+        let all_day = fields.all_day;
+        // The dialog saves only once each field holds a date and a time.
+        let Some((start, end)) = fields.start().zip(fields.end()) else {
+            return;
+        };
+        let title = app.get_calendar_event_title();
+        // An event that came without a title may keep none.
+        let opened = editing_opened_for_save
+            .borrow()
+            .clone()
+            .filter(|_| editing_event.is_some());
+        let title_needed = opened
+            .as_ref()
+            .is_none_or(|opened| !opened.title.trim().is_empty());
+        if title_needed && title.trim().is_empty() {
+            undo::warn(&app, UiMessage::plain("Add an event title."));
+            return;
+        }
+        let show_time_error =
+            |error| times.set_problem(calendar_editor_times::problem(error, &fields));
+        let Some(core) = inbox_for_calendar_save.borrow().core.clone() else {
+            undo::warn(&app, UiMessage::plain("Calendar storage is unavailable."));
+            return;
+        };
+        let details_patch = match form_for_save.borrow().patch(&app) {
+            Ok(patch) => patch,
+            Err(error) => {
+                app.global::<CalendarEditorForm>().set_error(error.into());
+                return;
+            }
+        };
+        let changed_description = form_for_save.borrow().changed_description();
+        let result = if let Some((event, opened)) = editing_event.zip(opened) {
+            let mode_changed = all_day != opened.all_day;
+            let edited_times = if mode_changed {
+                timing_for_save
+                    .borrow()
+                    .new_event_times(start, end)
+                    .map(|(start, end)| (start, Some(end)))
+            } else {
+                event.edited_times(&opened, start, end, timing_for_save.borrow().end_edited())
+            };
+            let (starts_at, ends_at) = match edited_times {
+                Ok(times) => times,
+                Err(error) => {
+                    show_time_error(error);
+                    return;
+                }
+            };
+            // The event as it now reads, with what the user changed in the
+            // editor since opening it, so that a change its calendar made
+            // meanwhile stays.
+            let summary = if title.trim() == opened.title.trim() {
+                event.title
+            } else {
+                title.trim().to_owned()
+            };
+            let location = app.get_calendar_event_location();
+            let location = if location.trim() == opened.location.trim() {
+                event.location
+            } else {
+                location.trim().to_owned()
+            };
+            runtime_for_calendar_save.block_on(
+                core.update_event_with_details(
+                    UpdateEventArgs {
+                        event_id: i64::from(event.id),
+                        summary,
+                        description: Some(changed_description.unwrap_or(event.description))
+                            .filter(|text| !text.is_empty()),
+                        location: (!location.is_empty()).then_some(location),
+                        join_url: (!event.join_url.is_empty()).then_some(event.join_url),
+                        starts_at,
+                        ends_at,
+                        all_day: if mode_changed { all_day } else { event.all_day },
+                        attendees: event.attendee_addresses,
+                        notify: true,
+                        occurrence,
+                        series,
+                    },
+                    details_patch,
+                ),
+            )
         } else {
-            let account_id = inbox_for_calendar_save
-                .borrow()
-                .connected_accounts
-                .first()
-                .map(|account| account.id)
-                .unwrap_or(0);
-            runtime_for_calendar_save
-                .block_on(core.create_event(CreateEventArgs {
+            let (starts_at, ends_at) = match timing_for_save.borrow().new_event_times(start, end) {
+                Ok(times) => times,
+                Err(error) => {
+                    show_time_error(error);
+                    return;
+                }
+            };
+            let calendars = app.global::<CalendarEditorCalendars>();
+            let target = usize::try_from(calendars.get_current_index())
+                .ok()
+                .and_then(|index| calendars.get_targets().row_data(index));
+            let destination = target.and_then(|target| {
+                let account_id = target.account_id.parse::<i64>().ok()?;
+                let calendar_id = if target.local {
+                    None
+                } else {
+                    Some(target.calendar_id.parse::<i64>().ok()?)
+                };
+                Some((account_id, calendar_id))
+            });
+            let Some((account_id, calendar_id)) = destination else {
+                undo::warn(&app, UiMessage::plain("Choose a calendar before saving."));
+                return;
+            };
+            // The field says what isn't an address.
+            let Ok(attendees) = form_for_save.borrow().attendees(&app) else {
+                return;
+            };
+            let location = app.get_calendar_event_location().trim().to_owned();
+            runtime_for_calendar_save.block_on(core.create_event_with_details(
+                CreateEventArgs {
                     account_id,
-                    calendar_id: None,
+                    calendar_id,
                     summary: title.trim().to_owned(),
-                    description: None,
-                    location: None,
+                    description: changed_description.filter(|text| !text.is_empty()),
+                    location: (!location.is_empty()).then_some(location),
                     join_url: None,
                     starts_at,
                     ends_at,
-                    all_day: false,
-                    attendees: Vec::new(),
-                }))
-                .map(|_| ())
+                    all_day,
+                    attendees,
+                    url: form_for_save.borrow().link(),
+                },
+                details_patch,
+            ))
         };
         if let Err(error) = result {
-            app.set_sync_status(UiMessage::detail("Could not save event: {}", error));
+            // The editor stays open with what was typed.
+            let form = app.global::<CalendarEditorForm>();
+            form.set_error(match error.as_str() {
+                flectar_mail_core::calendar::editor::LOCAL_TIME_ZONE_ERROR => {
+                    form.invoke_validation_error("time-zone".into())
+                }
+                flectar_mail_core::calendar::editor::EXCEPTION_MODE_ERROR => {
+                    form.invoke_validation_error("exception-mode".into())
+                }
+                flectar_mail_core::calendar::editor::START_DAY_ERROR => {
+                    form.invoke_validation_error("start-day".into())
+                }
+                _ => ui_message::translated(
+                    &app,
+                    &UiMessage::detail("Could not save event: {}", error),
+                ),
+            });
             return;
         }
+        // Where the event went, as the editor showed it.
+        let device_only = app.global::<CalendarEditorCalendars>().get_local();
         let today = Local::now().date_naive();
         let mut calendar = calendar_for_save.borrow_mut();
-        calendar.selected_date = date;
-        calendar.visible_month = first_of_month(date);
+        calendar.selected_date = start.date();
+        calendar.visible_month = first_of_month(start.date());
         let refresh_result = refresh_calendar_events(
             &core,
             &runtime_for_calendar_save,
@@ -3706,16 +4179,25 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         );
         apply_calendar(&app, &calendar, today);
         editing_event_for_save.set(None);
+        editing_occurrence_for_save.set(None);
+        editing_opened_for_save.replace(None);
         app.set_calendar_event_editing(false);
         app.set_calendar_editor_open(false);
         match refresh_result {
-            Ok(()) => app.set_sync_status(UiMessage::plain(
-                "Event saved. Provider sync will run when enabled.",
-            )),
-            Err(error) => app.set_sync_status(UiMessage::detail(
-                "Event saved, but refresh failed: {}",
-                error,
-            )),
+            Ok(()) if device_only => undo::tell(
+                &app,
+                UiMessage::plain(
+                    "Event saved on this device only. It will not sync to a calendar server.",
+                ),
+            ),
+            Ok(()) => undo::tell(
+                &app,
+                UiMessage::plain("Event saved. Changes are queued for its calendar server."),
+            ),
+            Err(error) => undo::warn(
+                &app,
+                UiMessage::detail("Event saved, but refresh failed: {}", error),
+            ),
         }
     });
 
@@ -3957,6 +4439,14 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 }
             }
             if !update.message.is_empty() {
+                // The sync status shows only in Settings: the notice tells
+                // what became of the change, and a failure stays until it's
+                // read.
+                if update.failed {
+                    undo::warn(&app, update.message.clone());
+                } else {
+                    undo::tell(&app, update.message.clone());
+                }
                 app.set_sync_status(update.message);
             }
         }
@@ -3965,16 +4455,15 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let section_toggle_state = Rc::clone(&state);
     let section_toggle_app = app.as_weak();
     app.on_toggle_sidebar_section(move |key, open| {
-        if open {
-            section_toggle_state
-                .borrow_mut()
-                .collapsed_sidebar_sections
-                .remove(key.as_str());
-        } else {
-            section_toggle_state
-                .borrow_mut()
-                .collapsed_sidebar_sections
-                .insert(key.to_string());
+        {
+            let state = &mut *section_toggle_state.borrow_mut();
+            if open {
+                state
+                    .drag_opened_rows
+                    .open_section(&mut state.collapsed_sidebar_sections, &key);
+            } else {
+                state.collapsed_sidebar_sections.insert(key.to_string());
+            }
         }
         let animate = section_toggle_app
             .upgrade()
@@ -3986,16 +4475,15 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let folder_toggle_app = app.as_weak();
     app.on_toggle_folder(move |folder_id, expanded| {
         let folder_id = i64::from(folder_id);
-        if expanded {
-            folder_toggle_state
-                .borrow_mut()
-                .collapsed_folder_ids
-                .remove(&folder_id);
-        } else {
-            folder_toggle_state
-                .borrow_mut()
-                .collapsed_folder_ids
-                .insert(folder_id);
+        {
+            let state = &mut *folder_toggle_state.borrow_mut();
+            if expanded {
+                state
+                    .drag_opened_rows
+                    .open_folder(&mut state.collapsed_folder_ids, folder_id);
+            } else {
+                state.collapsed_folder_ids.insert(folder_id);
+            }
         }
         let animate = folder_toggle_app
             .upgrade()
@@ -4009,29 +4497,31 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         refresh_sidebar(&folder_filter_state);
     });
 
+    // A folder goes in an account, in a parent folder or at the top, or at
+    // the top of the mail kept on this device (`None`).
     let create_folder_state = Rc::clone(&state);
     let create_folder_runtime = runtime.clone();
     let create_folder_updates = folder_tx.clone();
-    app.on_create_folder(move |account_id, parent_id, name| {
+    let create_folder = Rc::new(move |place: Option<(i64, Option<i64>)>, name: String| {
         let Some(core) = create_folder_state.borrow().core.clone() else {
             return;
         };
         let scope = create_folder_state.borrow().scope;
         let updates = create_folder_updates.clone();
-        let name = name.to_string();
+        let parent_id = place.and_then(|(_, parent_id)| parent_id);
         create_folder_runtime.spawn(async move {
-            let result = core
-                .create_folder(
-                    i64::from(account_id),
-                    (parent_id >= 0).then_some(i64::from(parent_id)),
-                    name,
-                )
-                .await;
+            let result = match place {
+                Some((account_id, parent_id)) => {
+                    core.create_folder(account_id, parent_id, name).await
+                }
+                None => core.create_device_folder(name).await.map(|_| ()),
+            };
             let metadata = if result.is_ok() {
                 core.load_mail_metadata(scope).await.ok()
             } else {
                 None
             };
+            let failed = result.is_err();
             let message = match result {
                 Ok(()) => UiMessage::plain("Folder created."),
                 Err(error) => UiMessage::detail("Could not create folder: {}", error),
@@ -4039,13 +4529,45 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             let _ = updates
                 .send(FolderMutationUpdate {
                     message,
+                    failed,
                     metadata,
-                    reveal_parent_id: (parent_id >= 0).then_some(i64::from(parent_id)),
+                    reveal_parent_id: parent_id,
                     issued_scope: scope,
                     removed_folders: Vec::new(),
                 })
                 .await;
         });
+    });
+    let create_in_account = Rc::clone(&create_folder);
+    app.on_create_folder(move |account_id, parent_id, name| {
+        create_in_account(
+            Some((
+                i64::from(account_id),
+                (parent_id >= 0).then_some(i64::from(parent_id)),
+            )),
+            name.to_string(),
+        );
+    });
+    app.on_create_device_folder(move |name| create_folder(None, name.to_string()));
+
+    let device_folder_state = Rc::clone(&state);
+    app.on_folder_on_device(move |folder_id| {
+        let state = device_folder_state.borrow();
+        let folder_id = i64::from(folder_id);
+        state
+            .mailboxes
+            .iter()
+            .find(|mailbox| !mailbox.is_account && mailbox.folder_id == folder_id)
+            .is_some_and(|folder| {
+                state
+                    .local_mail
+                    .is_some_and(|local| local.account_id == folder.account_id)
+                    || state.connected_accounts.iter().any(|account| {
+                        account.id == folder.account_id
+                            && account.mail_protocol
+                                == flectar_mail_core::models::MailProtocol::Pop3
+                    })
+            })
     });
 
     let rename_folder_state = Rc::clone(&state);
@@ -4065,6 +4587,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             } else {
                 None
             };
+            let failed = result.is_err();
             let message = match result {
                 Ok(()) => UiMessage::plain("Folder renamed."),
                 Err(error) => UiMessage::detail("Could not rename folder: {}", error),
@@ -4072,6 +4595,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             let _ = updates
                 .send(FolderMutationUpdate {
                     message,
+                    failed,
                     metadata,
                     reveal_parent_id: None,
                     issued_scope: scope,
@@ -4110,6 +4634,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             } else {
                 None
             };
+            let failed = result.is_err();
             let message = match result {
                 Ok(()) => UiMessage::plain("Folder deleted."),
                 Err(error) => UiMessage::detail("Could not delete folder: {}", error),
@@ -4117,6 +4642,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             let _ = updates
                 .send(FolderMutationUpdate {
                     message,
+                    failed,
                     metadata,
                     reveal_parent_id: None,
                     issued_scope: current_scope,
@@ -4152,6 +4678,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             } else {
                 None
             };
+            let failed = result.is_err();
             let message = match result {
                 Ok(()) => UiMessage::plain("Folder hidden. Show it again in Settings → Accounts."),
                 Err(error) => UiMessage::detail("Could not hide folder: {}", error),
@@ -4159,6 +4686,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             let _ = updates
                 .send(FolderMutationUpdate {
                     message,
+                    failed,
                     metadata,
                     reveal_parent_id: None,
                     issued_scope: current_scope,
@@ -4193,6 +4721,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             } else {
                 None
             };
+            let failed = result.is_err();
             let message = match (result, listed) {
                 (Ok(()), true) => UiMessage::plain("Label shown."),
                 (Ok(()), false) => UiMessage::plain("Label hidden. It's under More."),
@@ -4202,6 +4731,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             let _ = updates
                 .send(FolderMutationUpdate {
                     message,
+                    failed,
                     metadata,
                     reveal_parent_id: None,
                     issued_scope: scope,
@@ -4358,7 +4888,8 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                         continue;
                     }
                     let mut state = mail_metadata_state.borrow_mut();
-                    // An import created local mail, or its mail was deleted.
+                    // An import or a new folder created local mail, or its mail was
+                    // deleted.
                     let local_mail = metadata.local_mail;
                     let local_mail_changed =
                         local_mail != state.local_mail.map(|local| local.account_id);
@@ -4403,6 +4934,8 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let pending_body_for_events = body_pending.clone();
     let metadata_last_started = Cell::new(None::<std::time::Instant>);
     let metadata_refresh_timer = slint::Timer::default();
+    let open_changed_unseen = Rc::new(ChangedUnseen::default());
+    let product_changed_unseen = Rc::clone(&open_changed_unseen);
     let contacts_loaded_for_core = Rc::clone(&contacts_loaded);
     let contacts_loading_for_core = Rc::clone(&contacts_loading);
     let contact_state_for_core_updates = Rc::clone(&contact_state);
@@ -4418,6 +4951,11 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         if pending.all_mail_changed || !pending.changed_threads.is_empty() {
             mail_list_refresh_requested_for_core.set(true);
             mail_metadata_refresh_requested_for_core.set(true);
+        }
+        // The Scheduled view says when each draft goes out, or why it
+        // hasn't, so a send tried there reads the list again.
+        if pending.send_tried && mail_update_state.borrow().scope == Scope::Scheduled {
+            mail_list_refresh_requested_for_core.set(true);
         }
         // The end of the list says how much older unread mail is only on
         // the server; the badge refresh brings it.
@@ -4471,7 +5009,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             && !mail_work::actions_pending(&mail_update_state.borrow())
             && !mail_work::loading(&mail_update_state.borrow())
         {
-            let (using_core, core, scope, query, start, limit) = {
+            let (using_core, core, scope, query, start, limit, open) = {
                 let state = mail_update_state.borrow();
                 (
                     state.using_core,
@@ -4479,7 +5017,8 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     state.scope,
                     state.query.clone(),
                     state.window_start,
-                    mail_work::refresh_limit(state.messages.len(), &state.query),
+                    mail_work::refresh_limit(mail_work::loaded_rows(&state), &state.query),
+                    kept_conversation(&state),
                 )
             };
             if using_core && let Some(core) = core {
@@ -4488,7 +5027,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 let view_generation = mail_work::generation(&mail_update_state.borrow());
                 let updates = mail_list_tx_for_core.clone();
                 mail_update_runtime.spawn(async move {
-                    let result = core.load_page(scope, &query, start, limit, false).await;
+                    let result = core.refresh_page(scope, &query, start, limit, open).await;
                     let _ = updates
                         .send(MailListUpdate {
                             view_generation,
@@ -4527,10 +5066,17 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             app.set_render_status(message.clone());
             app.set_sync_status(message);
         }
+        // Moves and copies to another account can't be undone, so the
+        // notice tells how they went, and a failure stays until it's read.
         if let Some(report) = pending.transfers
             && let Some(app) = mail_update_app.upgrade()
         {
-            app.set_render_status(move_picker::transfer_message(&report));
+            let message = move_picker::transfer_message(&report);
+            if report.failed > 0 {
+                undo::warn(&app, message);
+            } else {
+                undo::tell(&app, message);
+            }
         }
         if pending.calendar_changed
             && let Some(app) = mail_update_app.upgrade()
@@ -4585,9 +5131,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         if pending.all_mail_changed || !pending.changed_threads.is_empty() {
             reader_window::mail_changed(&pending.changed_threads, pending.all_mail_changed);
         }
-        if !mail_active {
-            return;
-        }
         let selected_thread = {
             let state = mail_update_state.borrow();
             let selected = state.selected_id.and_then(|selected_id| {
@@ -4602,7 +5145,8 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         let selected_thread_changed =
             selected_thread.is_some_and(|thread_id| pending.changed_threads.contains(&thread_id));
         let selected_body_changed = pending.all_mail_changed || selected_thread_changed;
-        if !selected_body_changed {
+        // A change behind another view waits for mail to show.
+        if !open_changed_unseen.read_again(selected_thread, selected_body_changed, mail_active) {
             return;
         }
 
@@ -4914,7 +5458,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let startup_notification_host = platform.notifications.clone();
     let startup_app = app.as_weak();
     let startup_paths_for_ui = platform.paths.clone();
-    let startup_tray = tray.as_ref().map(|tray| tray.as_weak());
     let startup_metrics_for_ui = startup_metrics.clone();
     let startup_benchmark_disable_background = benchmark_disable_background;
     app.on_drain_startup_updates(move || {
@@ -5060,16 +5603,17 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     }
 
                     if let Some(settings) = settings.as_ref() {
-                        apply_settings(&app, settings);
-                        if let Some(tray) =
-                            startup_tray.as_ref().and_then(|tray| tray.upgrade())
-                        {
-                            tray.set_enabled(app.get_close_to_tray());
-                        }
+                        apply_settings(
+                            &app,
+                            &startup_state,
+                            &startup_runtime,
+                            settings,
+                            SettingsChange::Startup,
+                        );
                         // A start in the background, now in the user's
                         // language.
                         #[cfg(feature = "flatpak")]
-                        if app.get_close_to_tray() && !app.window().is_visible() {
+                        if !app.window().is_visible() {
                             window_controller::describe_background(&app, &startup_runtime);
                         }
                     }
@@ -5163,15 +5707,20 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                         state.calendar_connections = calendar_connections;
                         state.carddav_connections = carddav_connections;
                     }
-                    {
+                    let editor_asked = {
                         let mut calendar = startup_calendar.borrow_mut();
                         calendar.events = calendar_events;
                         calendar.accounts = calendar_accounts;
                         calendar.sources = calendar_sources;
                         apply_calendar(&app, &calendar, Local::now().date_naive());
                         calendar::reveal_asked_event(&app, &mut calendar);
-                    }
+                        calendar.prefill.is_some()
+                    };
                     refresh_connected_accounts(&app, &startup_state);
+                    // An event from a message, which needs the calendars.
+                    if editor_asked {
+                        app.invoke_calendar_open_editor();
+                    }
                 }
                 StartupUpdate::Connections { calendar, contacts } => {
                     let mut state = startup_state.borrow_mut();
@@ -5235,9 +5784,14 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 // Tabs keep where mail was before its reader goes.
                 app.global::<TabsUi>().invoke_mail_hidden();
                 product_body_generation.set(product_body_generation.get().wrapping_add(1));
-                product_body_pending.set(None);
+                // A read this stops is asked again when mail shows.
+                let read_stopped = product_body_pending.take().is_some();
                 product_body_requests.send_replace(None);
                 let mut state = product_state.borrow_mut();
+                if read_stopped {
+                    product_changed_unseen
+                        .read_stopped(selected_row(&state).and_then(|row| row.thread_id));
+                }
                 state.email_renderer.borrow_mut().clear();
                 release_unselected_bodies(&mut state.messages, None);
                 clear_reader_projection(&ReaderRef::main(&app));
@@ -5248,6 +5802,9 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             }
             if previous == "calendar" {
                 let mut calendar = product_calendar.borrow_mut();
+                // An event from a message asked for before the calendar
+                // loaded isn't wanted once the user went elsewhere.
+                calendar.prefill = None;
                 calendar.events = Vec::new();
                 calendar.sources = Vec::new();
                 calendar.accounts = Vec::new();
@@ -5377,7 +5934,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let ui_task_state = Rc::clone(&state);
     let ui_task_runtime = runtime.clone();
     let ui_task_app = app.as_weak();
-    let ui_task_tray = tray.as_ref().map(|tray| tray.as_weak());
     let removal_contacts = contact_state.clone();
     let removal_contact_generation = contact_load_generation.clone();
     let removal_contacts_loaded = contacts_loaded.clone();
@@ -5405,18 +5961,14 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 app.set_oauth_authorization_url("".into());
                 app.set_oauth_browser_error(false);
             }
-            if let Some(enabled) = update.close_to_tray {
-                app.set_close_to_tray(enabled);
-                if let Some(tray) = ui_task_tray.as_ref().and_then(|tray| tray.upgrade()) {
-                    tray.set_enabled(enabled);
-                }
-            }
-            let removed_account_id = update
+            // The account, once removed, and the shared mailboxes that went
+            // with it.
+            let removed_account_ids = update
                 .account_removal
                 .as_ref()
-                .filter(|removal| removal.removed)
-                .map(|removal| removal.account_id);
-            if let Some(account_id) = removed_account_id {
+                .map(AccountRemovalUpdate::removed_accounts)
+                .unwrap_or_default();
+            for account_id in removed_account_ids {
                 // Tabs look up the account's mailboxes before they are dropped.
                 app.global::<TabsUi>()
                     .invoke_account_removed(account_id.to_string().into());
@@ -5522,6 +6074,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 app.set_account_password("".into());
                 app.set_account_protocol("imap".into());
                 app.set_jmap_url("".into());
+                app.set_ews_url("".into());
                 app.set_incoming_host("".into());
                 app.set_incoming_port("993".into());
                 app.set_smtp_host("".into());
@@ -5602,7 +6155,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         }
     });
 
-    register_window_preference_callbacks(&app, tray.as_ref(), &state, &runtime, &ui_task_tx);
+    register_window_preference_callbacks(&app, &state, &runtime);
     tabs::register(
         &app,
         tabs::TabContext {
@@ -5668,7 +6221,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -5691,7 +6243,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         }
         let account_id = i64::from(account_id);
         let calendar_month = calendar_for_account_delete.borrow().visible_month;
-        let (core, view, local) = {
+        let (core, view, local, shared_mailboxes) = {
             let state = state_for_account_delete.borrow();
             let Some(core) = state.core.clone() else {
                 return;
@@ -5708,10 +6260,31 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             {
                 return;
             }
+            // The shared mailboxes that open with an Outlook account's
+            // sign-in go with it.
+            let shared_mailboxes = state
+                .account_configs
+                .iter()
+                .find(|config| config.id == account_id)
+                .map(|owner| {
+                    state
+                        .account_configs
+                        .iter()
+                        .filter(|shared| owner.opens_shared_mailbox(shared))
+                        .map(|shared| shared.id)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let going = shared_mailboxes
+                .iter()
+                .copied()
+                .chain([account_id])
+                .collect::<Vec<_>>();
             (
                 core,
-                RemovalView::of(&state, account_id, calendar_month),
+                RemovalView::of(&state, &going, calendar_month),
                 local,
+                shared_mailboxes,
             )
         };
         app.set_account_setup_in_progress(true);
@@ -5736,8 +6309,19 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             } else {
                 account_was_removed(account_id, &result, accounts.as_ref())
             };
-            let removal =
-                read_account_removal(&core, account_id, removed, accounts.as_ref(), view).await;
+            let removed_with = shared_mailboxes
+                .into_iter()
+                .filter(|shared| account_was_removed(*shared, &result, accounts.as_ref()))
+                .collect();
+            let removal = read_account_removal(
+                &core,
+                account_id,
+                removed,
+                removed_with,
+                accounts.as_ref(),
+                view,
+            )
+            .await;
             let incomplete = removal.metadata.is_none() || removal.page.is_none();
             let message = match result {
                 Ok(()) if local && incomplete => {
@@ -5771,7 +6355,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: true,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -5814,7 +6397,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -5856,7 +6438,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -5898,7 +6479,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -5942,7 +6522,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -5981,7 +6560,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -6020,7 +6598,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -6063,7 +6640,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -6103,7 +6679,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -6146,7 +6721,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -6471,34 +7045,8 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         if !header_exists {
             return;
         }
-        let motion_enabled = app.global::<MotionSettings>().get_movement();
-        let generation = {
-            let mut state = state_for_mail_group.borrow_mut();
-            let (generation, _) = state.mail_groups.toggle(&key);
-            if !motion_enabled {
-                state.mail_groups.finish_transition(&key, generation);
-            }
-            generation
-        };
+        state_for_mail_group.borrow_mut().mail_groups.toggle(&key);
         refresh_rows_only(&app, &state_for_mail_group, &runtime_for_mail_group);
-        if motion_enabled {
-            let state = Rc::downgrade(&state_for_mail_group);
-            let runtime = runtime_for_mail_group.clone();
-            let app_weak = app.as_weak();
-            Timer::single_shot(Duration::from_millis(330), move || {
-                let Some(state) = state.upgrade() else {
-                    return;
-                };
-                if state
-                    .borrow_mut()
-                    .mail_groups
-                    .finish_transition(&key, generation)
-                    && let Some(app) = app_weak.upgrade()
-                {
-                    refresh_rows_only(&app, &state, &runtime);
-                }
-            });
-        }
     });
 
     let app_weak = app.as_weak();
@@ -6549,6 +7097,17 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             .copied()
         else {
             return;
+        };
+        // The keys that mark mail read or unread, or star it, give the
+        // checked messages the state any of them lacks.
+        let action = if matches!(action.as_str(), "toggle_read" | "toggle_star") {
+            let state = state_for_bulk_action.borrow();
+            let Some(toggled) = checked_toggle(&state.messages, &state.checked_ids, &action) else {
+                return;
+            };
+            toggled.into()
+        } else {
+            action
         };
         // The chosen messages, or conversations, go as attachments of a new message.
         if action == "forward_attachment" {
@@ -6770,19 +7329,9 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let app_weak = app.as_weak();
     let state_for_label_search = Rc::clone(&state);
     app.on_search_mail_labels(move |query| {
-        let Some(app) = app_weak.upgrade() else {
-            return;
-        };
-        let state = state_for_label_search.borrow();
-        let selected = state
-            .selected_id
-            .and_then(|id| state.messages.iter().find(|message| message.id == id));
-        app.global::<ReaderUi>()
-            .set_mail_label_results(ModelRc::new(VecModel::from(make_label_rows(
-                &state.labels,
-                selected,
-                query.as_str(),
-            ))));
+        if let Some(app) = app_weak.upgrade() {
+            mail_view_model::search_labels(&app, &state_for_label_search, &query);
+        }
     });
 
     let app_weak = app.as_weak();
@@ -6902,6 +7451,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     link_services::install(&app, &state, &runtime, platform.external_urls.clone());
     read_receipts::install(&app, &state, &runtime);
     folder_roles::install(&app, &state, &runtime);
+    shared_mailboxes::install(&app, &state, &runtime, &ui_task_tx);
     message_source::install(&app, &state, &runtime, platform.documents.clone());
     folder_visibility::install(&app, &state, &runtime);
     translation::install(&app, &state, &runtime);
@@ -6910,12 +7460,22 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     network::install(&app, &state, &runtime);
     block_sender::install(&app, &state, &runtime);
     saved_searches::install(&app, &state, &runtime);
+    sidebar_views::install(&app, &state, &runtime);
     server_search::install(&app, &state, &runtime);
     mail_rules::install(&app, &state, &runtime, platform.external_urls.clone());
     invitation::install(&app, &state, &calendar_state, &runtime);
+    event_from_message::install(&app, &state, &calendar_state, &runtime);
+    event_reminder_choice::install(&app, &state, &runtime);
+    exchange_setup::install(&app);
     #[cfg(target_os = "macos")]
     mailto_links::receive_from_macos(&app);
-    notifications::ui::attach(&app, &state, &runtime, platform.notifications.clone());
+    notifications::ui::attach(
+        &app,
+        &state,
+        &calendar_state,
+        &runtime,
+        platform.notifications.clone(),
+    );
 
     when_picker::register(&app, &state, &runtime);
     #[cfg(desktop)]
@@ -7003,7 +7563,11 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 return;
             };
             // An account without an SMTP server only receives mail (#252).
-            let sends_mail = mail_protocol == MailProtocol::Jmap || app.get_account_sends_mail();
+            // Exchange accounts have none: their web services are all they
+            // connect to.
+            let exchange = mail_protocol == MailProtocol::Exchange;
+            let sends_mail =
+                mail_protocol == MailProtocol::Jmap || (!exchange && app.get_account_sends_mail());
             let port = |value: &str| value.trim().parse::<u16>().ok().filter(|port| *port > 0);
             let (incoming_port, smtp_port, progress) = match mail_protocol {
                 // JMAP discovers its endpoints; the server ports are unused.
@@ -7048,6 +7612,25 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                         },
                     )
                 }
+                MailProtocol::Exchange if app.get_ews_url().trim().is_empty() => {
+                    // Autodiscover signs in, which a password left blank to
+                    // keep the saved one can't.
+                    if password.is_empty() {
+                        app.set_sync_status(UiMessage::plain(
+                            "Autodiscover signs in with your password. Enter it to find the Exchange server.",
+                        ));
+                        return;
+                    }
+                    (
+                        0,
+                        0,
+                        UiMessage::detail(
+                            "Looking for the Exchange server of {}…",
+                            exchange_setup::domain(&email),
+                        ),
+                    )
+                }
+                MailProtocol::Exchange => (0, 0, UiMessage::plain("Signing in to Exchange…")),
                 MailProtocol::Gmail | MailProtocol::Local => {
                     unsupported();
                     return;
@@ -7067,7 +7650,16 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 password: password.to_string(),
                 mail_protocol,
                 jmap_url: jmap_url.to_string(),
-                incoming_host: incoming_host.to_string(),
+                ews_url: if exchange {
+                    app.get_ews_url().to_string()
+                } else {
+                    String::new()
+                },
+                incoming_host: if exchange {
+                    String::new()
+                } else {
+                    incoming_host.to_string()
+                },
                 incoming_port,
                 smtp_host: if sends_mail {
                     smtp_host.to_string()
@@ -7089,8 +7681,17 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             };
             app.set_account_setup_in_progress(true);
             let updates = ui_task_tx_for_account.clone();
+            let window = app.as_weak();
             runtime_for_account.spawn(async move {
-                let update = match core.add_password_account(args).await {
+                let mut args = args;
+                let added = match exchange_setup::find_web_services(&window, &mut args).await {
+                    Ok(()) => core
+                        .add_password_account(args)
+                        .await
+                        .map_err(|error| UiMessage::detail("Account setup failed: {}", error)),
+                    Err(message) => Err(message),
+                };
+                let update = match added {
                     Ok(account) => {
                         // The account actor starts its first sync as soon as it
                         // is created. Waiting for that potentially enormous
@@ -7109,11 +7710,10 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                             clear_account_form: true,
                             finishes_account_setup: true,
                             finishes_oauth: false,
-                            close_to_tray: None,
                         }
                     }
-                    Err(error) => UiTaskUpdate {
-                        message: UiMessage::detail("Account setup failed: {}", error),
+                    Err(message) => UiTaskUpdate {
+                        message,
                         accounts: None,
                         calendar_connections: None,
                         carddav_connections: None,
@@ -7122,7 +7722,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                         clear_account_form: false,
                         finishes_account_setup: true,
                         finishes_oauth: false,
-                        close_to_tray: None,
                     },
                 };
                 let _ = updates.send(update).await;
@@ -7162,10 +7761,22 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             return;
         };
         startup::refresh_oauth_availability(&app);
-        if flectar_mail_core::oauth::providers::resolve_credentials(provider).is_err() {
-            app.set_sync_status(UiMessage::plain(
-                "Add app keys in Sign-in settings to enable this provider.",
-            ));
+        let available = match provider {
+            Provider::Gmail => crate::platform::google_sign_in_available(),
+            _ => flectar_mail_core::oauth::providers::resolve_credentials(provider).is_ok(),
+        };
+        if !available {
+            // Where Google picks the project from the app's signing key, app
+            // keys in Settings don't help.
+            app.set_sync_status(
+                if provider == Provider::Gmail && crate::platform::app_signing().is_some() {
+                    UiMessage::plain(
+                        "Gmail can’t sign in with Google in this copy of the app. Add it with a Google app password instead.",
+                    )
+                } else {
+                    UiMessage::plain("Add app keys in Sign-in settings to enable this provider.")
+                },
+            );
             return;
         }
         app.set_oauth_authorization_url("".into());
@@ -7200,7 +7811,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                         clear_account_form: false,
                         finishes_account_setup: false,
                         finishes_oauth: true,
-                        close_to_tray: None,
                     }
                 }
                 Err(error) => UiTaskUpdate {
@@ -7213,7 +7823,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: true,
-                    close_to_tray: None,
                 },
             };
             let _ = updates.send(update).await;
@@ -7275,7 +7884,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                         clear_account_form: false,
                         finishes_account_setup: false,
                         finishes_oauth: true,
-                        close_to_tray: None,
                     }
                 }
                 Err(error) => UiTaskUpdate {
@@ -7288,7 +7896,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: true,
-                    close_to_tray: None,
                 },
             };
             let _ = updates.send(update).await;
@@ -7374,7 +7981,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: true,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -7414,7 +8020,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -7448,7 +8053,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -7511,7 +8115,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -7569,7 +8172,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -7604,7 +8206,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -7635,7 +8236,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: false,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -7706,7 +8306,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     clear_account_form: false,
                     finishes_account_setup: false,
                     finishes_oauth: true,
-                    close_to_tray: None,
                 })
                 .await;
         });
@@ -8299,6 +8898,12 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             {
                 refresh_rows_only(&app, &date_refresh_state, &date_refresh_runtime);
                 apply_calendar(&app, &date_refresh_calendar.borrow(), today);
+                date_fields_ui::set_today(&app, today);
+                #[cfg(desktop)]
+                {
+                    composer::date_fields_changed(today, false);
+                    reader_window::date_fields_changed(today, false);
+                }
             } else if let Some(app) = date_refresh_app.upgrade()
                 && app.get_active_view() == "calendar"
                 && app.get_calendar_view_mode() == "agenda"
@@ -8467,17 +9072,47 @@ fn configure_emoji_font_fallback() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Failed loads leave the editor closed and use a persistent main-window
+/// notice, not the synchronization status hidden away in Settings.
+fn calendar_editor_details_or_warn<T>(app: &AppWindow, result: Result<T, String>) -> Option<T> {
+    match result {
+        Ok(details) => Some(details),
+        Err(error) => {
+            undo::warn(
+                app,
+                UiMessage::detail("Could not load event details: {}", error),
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod calendar_tests {
     use super::*;
 
     #[test]
-    fn week_starts_on_monday() {
-        let sunday = NaiveDate::from_ymd_opt(2026, 8, 23).unwrap();
-        assert_eq!(
-            start_of_week(sunday),
-            NaiveDate::from_ymd_opt(2026, 8, 17).unwrap()
-        );
+    fn weeks_start_on_the_first_weekday() {
+        let day = |day| NaiveDate::from_ymd_opt(2026, 8, day).unwrap();
+        // Sunday, August 23, 2026.
+        assert_eq!(start_of_week(day(23), chrono::Weekday::Mon), day(17));
+        assert_eq!(start_of_week(day(23), chrono::Weekday::Sun), day(23));
+        assert_eq!(start_of_week(day(23), chrono::Weekday::Sat), day(22));
+        assert_eq!(start_of_week(day(22), chrono::Weekday::Sun), day(16));
+        assert_eq!(start_of_week(day(17), chrono::Weekday::Mon), day(17));
+    }
+
+    #[test]
+    fn a_week_takes_the_number_of_its_monday() {
+        let day = |month, day| NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+        // Monday, December 7, 2026 opens ISO week 50.
+        assert_eq!(week_number(day(12, 7)), 50);
+        assert_eq!(week_number(day(12, 6)), 50);
+        assert_eq!(week_number(day(12, 5)), 50);
+        assert_eq!(week_number(day(12, 13)), 51);
+        // Sunday, January 3, 2027 starts the week of Monday, January 4,
+        // ISO week 1 of 2027.
+        assert_eq!(week_number(NaiveDate::from_ymd_opt(2027, 1, 3).unwrap()), 1);
     }
 
     #[test]
@@ -8499,6 +9134,77 @@ mod calendar_tests {
         let state = LocalCalendarState::new(today);
         assert!(state.events.is_empty());
         assert_eq!(state.selected_date, today);
+    }
+
+    #[test]
+    fn failed_editor_loads_show_a_persistent_notice_and_never_open_empty_fields() {
+        use slint::platform::{
+            Platform, WindowAdapter,
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+        };
+        struct Headless {
+            window: Rc<MinimalSoftwareWindow>,
+            elapsed: Rc<Cell<Duration>>,
+        }
+        impl Platform for Headless {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.window.clone())
+            }
+            fn duration_since_start(&self) -> Duration {
+                self.elapsed.get()
+            }
+        }
+        let elapsed = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless {
+            window: MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer),
+            elapsed: elapsed.clone(),
+        }))
+        .unwrap();
+        let app = AppWindow::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (favicons, _) = bounded_ui_channel();
+        let (avatars, _) = bounded_ui_channel();
+        let state = Rc::new(RefCell::new(InboxState::empty(
+            None,
+            UiSender::new(favicons, UiWake::new(app.as_weak(), |_| {})),
+            None,
+            UiSender::new(avatars, UiWake::new(app.as_weak(), |_| {})),
+            false,
+            false,
+            WarmStartCacheWriter::spawn(runtime.handle(), dir.path().join("warm.json")),
+        )));
+        undo::install(&app, &state, runtime.handle());
+        let core = runtime
+            .block_on(flectar_mail_core::Core::start_mail_ui(
+                flectar_mail_core::config::Paths::for_tests(dir.path()),
+            ))
+            .unwrap();
+        let missing = runtime
+            .block_on(core.event_editor_details(i64::MAX, None))
+            .map_err(|error| error.to_string());
+        assert!(calendar_editor_details_or_warn(&app, missing).is_none());
+        let notice = app.global::<Notice>();
+        assert!(notice.get_shown());
+        assert_eq!(notice.get_message().key, "Could not load event details: {}");
+        assert!(notice.get_message().argument.contains("event"));
+        assert!(!app.get_calendar_editor_open());
+        elapsed.set(Duration::from_secs(60));
+        slint::platform::update_timers_and_animations();
+        assert!(
+            notice.get_shown(),
+            "the load failure is not an expiring sync-status line"
+        );
+        notice.invoke_dismiss();
+        assert!(!notice.get_shown());
+        assert_eq!(calendar_editor_details_or_warn(&app, Ok(42)), Some(42));
+        assert!(
+            !notice.get_shown(),
+            "successful loading creates no error notice"
+        );
     }
 }
 
@@ -8639,6 +9345,48 @@ mod tests {
         assert_eq!(
             mail_operation_ids(&messages, &checked, messages[0].id),
             [messages[0].id, messages[2].id]
+        );
+    }
+
+    #[test]
+    fn toggle_keys_give_checked_messages_the_state_any_lacks() {
+        let mut messages = fixture_messages();
+        for message in &mut messages {
+            message.unread = false;
+            message.starred = true;
+        }
+        messages[3].unread = true;
+        messages[3].starred = false;
+        // One checked message without the state is enough, wherever it is.
+        for checked in [
+            HashSet::from([messages[2].id, messages[3].id]),
+            HashSet::from([messages[3].id, messages[4].id]),
+        ] {
+            assert_eq!(
+                checked_toggle(&messages, &checked, "toggle_read"),
+                Some("mark_read")
+            );
+            assert_eq!(
+                checked_toggle(&messages, &checked, "toggle_star"),
+                Some("star")
+            );
+        }
+
+        // When all have it, all lose it.
+        let checked = HashSet::from([messages[2].id, messages[4].id]);
+        assert_eq!(
+            checked_toggle(&messages, &checked, "toggle_read"),
+            Some("mark_unread")
+        );
+        assert_eq!(
+            checked_toggle(&messages, &checked, "toggle_star"),
+            Some("unstar")
+        );
+
+        assert_eq!(checked_toggle(&messages, &checked, "archive"), None);
+        assert_eq!(
+            checked_toggle(&messages, &HashSet::new(), "toggle_read"),
+            None
         );
     }
 
@@ -8802,42 +9550,6 @@ mod tests {
     }
 
     #[test]
-    fn language_preferences_use_the_bundled_catalog_name() {
-        assert_eq!(normalized_language_preference("ru"), "ru");
-        assert_eq!(normalized_language_preference("ru-RU"), "ru");
-        assert_eq!(normalized_language_preference("ru_RU"), "ru");
-        assert_eq!(normalized_language_preference("zh_Hans"), "zh_Hans");
-        assert_eq!(normalized_language_preference("zh-Hans"), "zh_Hans");
-        assert_eq!(normalized_language_preference("zh"), "zh_Hans");
-        assert_eq!(normalized_language_preference("unknown"), "system");
-    }
-
-    #[test]
-    fn language_system_locales_select_only_compatible_bundled_catalogs() {
-        for (locale, expected) in [
-            ("es_MX.UTF-8", Some("es")),
-            ("tr-TR", Some("tr")),
-            ("ru", Some("ru")),
-            ("ru_RU.UTF-8", Some("ru")),
-            ("ru-RU", Some("ru")),
-            ("ru_UA", Some("ru")),
-            ("RU-ru", Some("ru")),
-            ("zh", Some("zh_Hans")),
-            ("zh_CN.UTF-8", Some("zh_Hans")),
-            ("zh-Hans-CN", Some("zh_Hans")),
-            ("zh_SG", Some("zh_Hans")),
-            ("zh-Hans-TW", Some("zh_Hans")),
-            ("zh_TW", None),
-            ("zh_HK", None),
-            ("zh_MO", None),
-            ("zh-Hant-CN", None),
-            ("en_US", None),
-        ] {
-            assert_eq!(bundled_language_for_locale(locale), expected, "{locale}");
-        }
-    }
-
-    #[test]
     fn standard_mailboxes_are_named_in_the_selected_language() {
         use slint::platform::{
             Platform, WindowAdapter,
@@ -8901,7 +9613,7 @@ mod tests {
 
         // Chosen in Settings, or followed from the system.
         let chosen = normalized_language_preference("zh_Hans");
-        let system = bundled_language_for_locale("zh-Hans-CN").unwrap();
+        let system = ui_language::bundled_language_for_locale("zh-Hans-CN").unwrap();
         for language in [chosen, system] {
             slint::select_bundled_translation(language).unwrap();
             let inbox = words.invoke_name(MailboxRole::Inbox);

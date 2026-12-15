@@ -10,10 +10,9 @@
 
 use super::engine::{
     PauseEnd, PriorityFetchCmd, SERVER_SEARCH_PAGES, ServerHits, SyncCmd, SyncCtx, caught_up,
-    check_interval, emit_sync_status, note_limit, set_state, set_state_error, wait_for_turn,
-    wait_out_pause,
+    check_interval, note_limit, set_state, set_state_error, wait_for_turn, wait_out_pause,
 };
-use super::pacing;
+use super::{drop_agent_save, pacing};
 use crate::db::repo::{self, messages::NewMessage};
 use crate::error::{CoreError, LimitKind, Result};
 use crate::events::{CoreEvent, SyncProgress};
@@ -62,6 +61,12 @@ const MAX_GMAIL_HEADERS_BYTES: usize = 256 * 1024;
 const MAX_GMAIL_MIME_PARTS: usize = 2_000;
 const MAX_HISTORY_THREADS_PER_PAGE: usize = 10_000;
 const HISTORY_THREAD_BATCH: usize = 4;
+/// What reading a batch of the history's conversations costs of the quota.
+const HISTORY_BATCH_COST: u32 = HISTORY_THREAD_BATCH as u32 * cost::THREADS_GET;
+/// Pages of history a check reads on with at once. Past them it goes on a
+/// page at each [`BACKFILL_INTERVAL`], so a history that never ends can't
+/// keep the account asking.
+const HISTORY_PAGES_AT_ONCE: usize = 100;
 const MAX_HISTORY_MESSAGES_PER_BATCH: usize = 10_000;
 const MAX_MESSAGES_PER_THREAD: usize = 10_000;
 const MAX_DRAFT_PAGES: usize = 100;
@@ -76,6 +81,9 @@ const METADATA_HEADERS: &[&str] = &[
     "Authentication-Results",
     "Bcc",
     "Cc",
+    // With the type, what tells a file from an image the body shows.
+    "Content-Disposition",
+    "Content-ID",
     "Content-Type",
     "Date",
     "Disposition-Notification-Options",
@@ -113,6 +121,11 @@ pub(crate) mod cost {
     /// opening mail, sync and the app on the user's other devices keep the
     /// rest.
     pub(crate) const BACKGROUND_MINUTE: u32 = USER_MINUTE / 3;
+    /// What reading the changes since the last check may spend in a minute,
+    /// together with everything else the account sent in it. A tenth of the
+    /// user's quota stays for opening mail and for what the user does here,
+    /// about what a full sync leaves at its interval.
+    pub(super) const CHANGES_MINUTE: u32 = USER_MINUTE / 10 * 9;
     pub(super) const GET_PROFILE: u32 = 1;
     pub(super) const HISTORY_LIST: u32 = 2;
     pub(super) const LABELS_LIST: u32 = 1;
@@ -131,6 +144,7 @@ pub(crate) mod cost {
     pub(super) const MESSAGES_MODIFY: u32 = 5;
     pub(super) const MESSAGES_BATCH_MODIFY: u32 = 50;
     pub(super) const MESSAGES_TRASH: u32 = 20;
+    pub(super) const MESSAGES_UNTRASH: u32 = 5;
     pub(super) const MESSAGES_DELETE: u32 = 10;
     pub(super) const MESSAGES_BATCH_DELETE: u32 = 50;
     pub(super) const MESSAGES_SEND: u32 = 100;
@@ -241,6 +255,14 @@ impl GmailApi {
     /// which work in the background leaves room for (see [`cost`]).
     fn spend(&self, units: u32) {
         self.ctx.pace.account(self.account.id).spend(units);
+    }
+
+    /// When `units` more keep what the account spent in the last minute
+    /// within [`cost::CHANGES_MINUTE`], if that isn't now.
+    fn short_of_room(&self, units: u32) -> Option<tokio::time::Instant> {
+        let pace = self.ctx.pace.account(self.account.id);
+        let room = pace.room_at(units, cost::CHANGES_MINUTE);
+        (room > tokio::time::Instant::now()).then_some(room)
     }
 
     async fn token(&self) -> Result<String> {
@@ -701,6 +723,17 @@ impl GmailApi {
         )
     }
 
+    async fn untrash_message(&self, message_id: &str) -> Result<()> {
+        ignore_not_found(
+            self.post_json(
+                &format!("{GMAIL_API}/messages/{}/untrash", urlencode(message_id)),
+                &json!({}),
+                cost::MESSAGES_UNTRASH,
+            )
+            .await,
+        )
+    }
+
     async fn delete_message_permanently(&self, message_id: &str) -> Result<()> {
         ignore_not_found(
             self.delete_json(
@@ -982,7 +1015,10 @@ impl GmailApi {
         let mut page: Option<String> = None;
         let mut seen_page_tokens = HashSet::new();
         for _ in 0..MAX_DRAFT_PAGES {
-            let mut url = format!("{GMAIL_API}/drafts?maxResults=500");
+            // Drafts in Spam and Trash too, which Gmail leaves out unless
+            // asked. Without its draft id, an edit to a draft in Trash would
+            // make a second draft, and discarding it would leave it there.
+            let mut url = format!("{GMAIL_API}/drafts?maxResults=500&includeSpamTrash=true");
             if let Some(token) = page.as_deref() {
                 url.push_str("&pageToken=");
                 url.push_str(&urlencode(token));
@@ -2332,14 +2368,71 @@ async fn retain_history_threads(
         .collect())
 }
 
-/// Whether a message has a file the user can open, by the rule its body uses
-/// when it is read ([`PartSpec::is_file`]): the paperclip, `has:attachment`
-/// and the files of the open message agree. A payload in Gmail's metadata
-/// format carries no part bodies, thus it has no files here.
+/// Whether a message carries a file, from its parts as metadata lists them,
+/// by the rule the files read with the body follow
+/// ([`crate::mime::is_file_part`]).
 fn payload_has_file_attachments(root: &Value) -> Result<bool> {
-    let mut specs = Vec::new();
-    collect_part_specs(root, &mut specs)?;
-    Ok(specs.iter().any(PartSpec::is_file))
+    let mut stack = vec![root];
+    let mut visited = 0_usize;
+    while let Some(part) = stack.pop() {
+        visited += 1;
+        if visited > MAX_GMAIL_MIME_PARTS {
+            return Err(CoreError::Mime(format!(
+                "Gmail MIME tree exceeds the {MAX_GMAIL_MIME_PARTS}-part safety limit"
+            )));
+        }
+        if let Some(children) = part.get("parts").and_then(Value::as_array) {
+            stack.extend(children);
+        }
+        let Some(mime_type) = part
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .filter(|value| !value.is_empty() && !value.starts_with("multipart/"))
+        else {
+            continue;
+        };
+        let filename = part
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let headers = part_headers(part);
+        let disposition = headers
+            .get("content-disposition")
+            .map(String::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let content_id = part_content_id(&headers);
+        let is_attachment = filename.is_some() || disposition.starts_with("attachment");
+        if !is_attachment && is_text_body_type(&mime_type) {
+            continue;
+        }
+        let is_inline = part_is_inline(&disposition, content_id.is_some());
+        if crate::mime::is_file_part(is_inline, content_id.as_deref(), Some(&mime_type)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A part's Content-ID, without its angle brackets.
+fn part_content_id(headers: &BTreeMap<String, String>) -> Option<String> {
+    headers
+        .get("content-id")
+        .map(|value| value.trim().trim_matches(['<', '>']).to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Whether a part of this type, if it isn't an attachment, is text the body
+/// shows rather than a file.
+fn is_text_body_type(mime_type: &str) -> bool {
+    matches!(mime_type, "text/plain" | "text/html" | "text/calendar")
+}
+
+/// Whether a part shows inside the message, from its lowercased
+/// Content-Disposition and whether it has a Content-ID.
+fn part_is_inline(disposition: &str, has_content_id: bool) -> bool {
+    disposition.starts_with("inline") || (has_content_id && !disposition.starts_with("attachment"))
 }
 
 #[derive(Debug, Clone)]
@@ -2355,7 +2448,12 @@ struct LabelMapping {
 enum Arrivals {
     #[default]
     None,
-    /// The messages the history added.
+    /// The messages a page of the history added, and what else the account
+    /// received since it was last complete: since a sync caught up or,
+    /// before any did, since the first one began. A conversation the page
+    /// names is read as it is by then, with the mail that came in after the
+    /// page's last record. The page that lists that mail finds it stored,
+    /// and only mail stored in the same step is sorted.
     Added(HashSet<String>),
     /// Mail received since the account last caught up, when it ever did: a
     /// full sync after the history expired finds what came in meanwhile, and
@@ -2441,19 +2539,47 @@ async fn store_resources(
                 Arrivals::None => None,
                 _ => Some(crate::rules::Sorter::load(&tx, account_id)?),
             };
-            let caught_up_at = match arrivals {
+            let new_since = match arrivals {
+                Arrivals::None => None,
+                Arrivals::Added(_) => tx.query_row(
+                    "SELECT COALESCE(a.caught_up_at, s.full_started_at)
+                     FROM accounts a
+                     LEFT JOIN gmail_sync_state s ON s.account_id = a.id
+                     WHERE a.id = ?1",
+                    params![account_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?,
                 Arrivals::SinceCaughtUp => tx.query_row(
                     "SELECT caught_up_at FROM accounts WHERE id = ?1",
                     params![account_id],
                     |row| row.get::<_, Option<i64>>(0),
                 )?,
-                _ => None,
             };
             let mut outcome = StoreOutcome::default();
             let mut complete_by_thread = HashMap::<String, HashSet<String>>::new();
             let mut old_threads = Vec::<i64>::new();
 
             for resource in parsed {
+                complete_by_thread
+                    .entry(resource.thread_id.clone())
+                    .or_default()
+                    .insert(resource.provider_id.clone());
+                let existing = repo::messages::by_gm_msgid(&tx, account_id, &resource.provider_id)?;
+                // A queued save or send owns the whole draft, as on JMAP. This
+                // message may be its previous upload, whose subject and
+                // recipients would otherwise go out with the newest text.
+                // Sync after the upload brings what Gmail has.
+                if let Some(existing) = &existing
+                    && repo::actions::has_pending_remote_creation(&tx, existing.id)?
+                {
+                    tx.execute(
+                        "UPDATE messages
+                         SET gmail_sync_generation = COALESCE(?2, gmail_sync_generation)
+                         WHERE id = ?1",
+                        params![existing.id, generation],
+                    )?;
+                    continue;
+                }
                 let thread_id =
                     match repo::threads::by_gm_thrid(&tx, account_id, &resource.thread_id)? {
                         Some(id) => id,
@@ -2461,13 +2587,9 @@ async fn store_resources(
                             &tx,
                             account_id,
                             Some(&resource.thread_id),
-                            &crate::mime::normalize_subject(&resource.headers.subject),
+                            &crate::mime::base_subject(&resource.headers.subject),
                         )?,
                     };
-                complete_by_thread
-                    .entry(resource.thread_id.clone())
-                    .or_default()
-                    .insert(resource.provider_id.clone());
 
                 let label_set = resource.labels.iter().cloned().collect::<HashSet<_>>();
                 let mut folder_ids = Vec::<i64>::new();
@@ -2526,7 +2648,6 @@ async fn store_resources(
                 let is_starred = label_set.contains("STARRED");
                 let is_draft = label_set.contains("DRAFT");
 
-                let existing = repo::messages::by_gm_msgid(&tx, account_id, &resource.provider_id)?;
                 // Mail the account received tells whether Gmail stamped it,
                 // and so whether the sender's verification can be trusted.
                 if existing.is_none() && !is_outgoing {
@@ -2543,12 +2664,8 @@ async fn store_resources(
                     if let Some(old_thread) = existing.thread_id.filter(|id| *id != thread_id) {
                         old_threads.push(old_thread);
                     }
-                    // A Gmail message does not change, but the metadata
-                    // format that sync reads gives no files. Thus the flag
-                    // never goes down here. The stored file rows of the body
-                    // can set it. A message that the user sent from Flectar
-                    // keeps its flag without rows: its files were in
-                    // `draft_attachments`.
+                    // The files read with a body say exactly whether it
+                    // carries any, and a Gmail message never changes.
                     tx.execute(
                         "UPDATE messages SET
                              thread_id = ?2, folder_id = ?3, uid = NULL,
@@ -2557,11 +2674,8 @@ async fn store_resources(
                              bcc_json = ?10, date = ?11, internal_date = ?12,
                              is_read = ?13, is_starred = ?14, is_draft = ?15,
                              is_outgoing = ?16, is_automated = ?17,
-                             has_attachments = MAX(
-                                 has_attachments, ?18,
-                                 EXISTS (SELECT 1 FROM attachments
-                                         WHERE message_id = ?1 AND is_inline = 0)
-                             ),
+                             has_attachments = CASE WHEN body_state = 'cached'
+                                 THEN has_attachments ELSE ?18 END,
                              size = ?19, snippet = ?20,
                              list_unsubscribe = ?21, list_unsubscribe_post = ?22,
                              sender_addr = ?23, sender_verification = ?24,
@@ -2603,7 +2717,9 @@ async fn store_resources(
                     )?;
                     // A draft changed in another app has a new Gmail message
                     // id, thus this is still the draft as it was uploaded.
-                    repo::agent_drafts::redate(&tx, existing.id)?;
+                    if is_draft {
+                        repo::agent_drafts::redate(&tx, existing.id)?;
+                    }
                     existing.id
                 } else {
                     let message = NewMessage {
@@ -2628,7 +2744,7 @@ async fn store_resources(
                         has_attachments: resource.has_attachments,
                         size: resource.size,
                         snippet: resource.snippet.clone(),
-                        references: resource.headers.references.clone(),
+                        references: resource.headers.reference_chain.clone(),
                         list_unsubscribe: resource.headers.list_unsubscribe.clone(),
                         list_unsubscribe_post: resource.headers.list_unsubscribe_post.clone(),
                         list_id: resource.headers.list_id.clone(),
@@ -2663,12 +2779,11 @@ async fn store_resources(
                 let turned_away = inserted && crate::turn_away(&tx, local_message_id)?;
                 // Then rules sort new mail. What they file away or mark read
                 // stays silent.
+                let came_since = new_since.is_some_and(|at| resource.internal_date >= at);
                 let arrived = match &arrivals {
                     Arrivals::None => false,
-                    Arrivals::Added(ids) => ids.contains(&resource.provider_id),
-                    Arrivals::SinceCaughtUp => {
-                        caught_up_at.is_some_and(|at| resource.internal_date >= at)
-                    }
+                    Arrivals::Added(ids) => ids.contains(&resource.provider_id) || came_since,
+                    Arrivals::SinceCaughtUp => came_since,
                 };
                 let sorted = match &sorter {
                     Some(sorter) if inserted && !turned_away && arrived => sorter.arrived(
@@ -2932,34 +3047,21 @@ struct PartSpec {
     provider_attachment_id: Option<String>,
     encoded_data: Option<String>,
     size: i64,
-}
-
-impl PartSpec {
-    /// The part is the text of the message, not a file.
-    fn is_text_body(&self) -> bool {
-        !self.is_attachment
-            && !self.mime_type.eq_ignore_ascii_case("message/rfc822")
-            && (self.mime_type == "text/plain"
-                || self.mime_type == "text/html"
-                || self.mime_type == "text/calendar")
-    }
-
-    /// The part is a file of its own: not the text of the message, and not
-    /// a part the body shows inline ([`crate::mime::part_is_inline`]).
-    fn is_file(&self) -> bool {
-        !self.is_text_body() && !self.is_inline
-    }
+    /// The part is inside a message this one carries, as an attached
+    /// message's parts come from Gmail.
+    in_message: bool,
 }
 
 fn collect_part_specs(part: &Value, output: &mut Vec<PartSpec>) -> Result<()> {
     let mut visited = 0_usize;
-    collect_part_specs_inner(part, output, &mut visited)
+    collect_part_specs_inner(part, output, &mut visited, false)
 }
 
 fn collect_part_specs_inner(
     part: &Value,
     output: &mut Vec<PartSpec>,
     visited: &mut usize,
+    in_message: bool,
 ) -> Result<()> {
     *visited += 1;
     if *visited > MAX_GMAIL_MIME_PARTS {
@@ -2996,21 +3098,13 @@ fn collect_part_specs_inner(
         .map_or(crate::mime::flowed::Format::Fixed, |value| {
             crate::mime::flowed::Format::of_header(value)
         });
-    let content_id = headers
-        .get("content-id")
-        .map(|value| value.trim().trim_matches(['<', '>']).to_owned())
-        .filter(|value| !value.is_empty());
+    let content_id = part_content_id(&headers);
     let body = part.get("body").unwrap_or(&Value::Null);
     let has_body = body.get("data").and_then(Value::as_str).is_some()
         || body.get("attachmentId").and_then(Value::as_str).is_some();
+    let children_in_message = in_message || crate::mime::is_message_type(&mime_type);
     if has_body {
         let is_attachment = filename.is_some() || disposition.starts_with("attachment");
-        let is_inline = crate::mime::part_is_inline(
-            Some(disposition.split(';').next().unwrap_or_default().trim())
-                .filter(|value| !value.is_empty()),
-            content_id.is_some(),
-            filename.is_some(),
-        );
         output.push(PartSpec {
             part_id: part
                 .get("partId")
@@ -3019,8 +3113,8 @@ fn collect_part_specs_inner(
                 .to_owned(),
             mime_type,
             filename,
-            content_id: content_id.clone(),
-            is_inline,
+            is_inline: part_is_inline(&disposition, content_id.is_some()),
+            content_id,
             is_attachment,
             charset,
             format,
@@ -3030,6 +3124,7 @@ fn collect_part_specs_inner(
                 .map(str::to_owned),
             encoded_data: body.get("data").and_then(Value::as_str).map(str::to_owned),
             size: body.get("size").and_then(Value::as_i64).unwrap_or(0),
+            in_message,
         });
     }
     for child in part
@@ -3038,7 +3133,7 @@ fn collect_part_specs_inner(
         .into_iter()
         .flatten()
     {
-        collect_part_specs_inner(child, output, visited)?;
+        collect_part_specs_inner(child, output, visited, children_in_message)?;
     }
     Ok(())
 }
@@ -3100,14 +3195,18 @@ async fn hydrate_at(
         .unwrap_or_default();
     let raw = api.raw_message_at(base, provider_message_id, size).await?;
     let parsed = crate::sync::ingest::parse_or_text(&raw);
-    let dir = ctx.paths.mail_dir(config.id);
-    tokio::fs::create_dir_all(&dir).await?;
     let name: String = provider_message_id
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect();
-    let path = dir.join(format!("gmail-{name}.eml"));
-    crate::file_io::write_atomic(&path, &raw, "Gmail message cache").await?;
+    let path = crate::mail_files::write(
+        &ctx.paths,
+        config.id,
+        &format!("gmail-{name}.eml"),
+        &raw,
+        "Gmail message cache",
+    )
+    .await?;
     Ok(HydratedBody {
         text: parsed.text,
         html: parsed.html,
@@ -3163,28 +3262,38 @@ async fn hydrate_parts(api: &GmailApi, base: &str, resource: &Value) -> Result<H
     let mut specs = Vec::new();
     collect_part_specs(resource.get("payload").unwrap_or(&Value::Null), &mut specs)?;
     let mut hydrated = HydratedBody::default();
+    let mut calendars = crate::mime::Calendars::default();
     for spec in specs {
-        let is_text_body = spec.is_text_body();
+        let is_text_body = !spec.is_attachment && is_text_body_type(&spec.mime_type);
         let is_report = hydrated.disposition_report.is_none()
             && crate::mime::is_disposition_report_part(&spec.mime_type);
+        // A calendar inside a message this one carries is that message's,
+        // not an invitation to the user.
+        let calendar = crate::mime::calendar_part(&spec.mime_type, spec.filename.as_deref())
+            .filter(|calendar| {
+                !spec.in_message && calendar.reads(u64::try_from(spec.size).unwrap_or(0))
+            });
         // Gmail hands text over inline converted to UTF-8, while a part too
         // large to come inline downloads on its own as the sender wrote it.
-        // Files download when they're opened, so only the text and a read
-        // receipt's report do here.
+        // Files download when they're opened, so only the text, calendars
+        // and a read receipt's report do here.
         let (bytes, inline) = match (&spec.encoded_data, &spec.provider_attachment_id) {
             (Some(data), _) => (decode_gmail_data(data)?, true),
-            (None, Some(attachment_id)) if is_text_body || is_report => (
+            (None, Some(attachment_id)) if is_text_body || is_report || calendar.is_some() => (
                 api.attachment_at(base, message_id, attachment_id).await?,
                 false,
             ),
             (None, _) => (Vec::new(), true),
         };
-        if is_text_body {
-            let decoded = if inline {
+        let text = || {
+            if inline {
                 decode_inline_text(&bytes, spec.charset.as_deref())
             } else {
                 decode_text_part(&bytes, spec.charset.as_deref())
-            };
+            }
+        };
+        if is_text_body {
+            let decoded = text();
             match spec.mime_type.as_str() {
                 "text/plain" if hydrated.text.is_none() => {
                     hydrated.text = Some(spec.format.read(&decoded).into_owned())
@@ -3192,10 +3301,15 @@ async fn hydrate_parts(api: &GmailApi, base: &str, resource: &Value) -> Result<H
                 "text/html" if hydrated.html.is_none() => {
                     hydrated.html = Some(crate::mime::sanitize_html(&decoded))
                 }
-                "text/calendar" => hydrated.calendar_parts.push(decoded),
                 _ => {}
             }
+            if let Some(calendar) = calendar {
+                calendars.add(calendar, decoded);
+            }
             continue;
+        }
+        if let Some(calendar) = calendar {
+            calendars.add(calendar, text());
         }
         if is_report {
             hydrated.disposition_report = returned_receipt(resource, &bytes);
@@ -3218,8 +3332,12 @@ async fn hydrate_parts(api: &GmailApi, base: &str, resource: &Value) -> Result<H
             inline_bytes: (!has_provider_attachment).then_some(bytes),
         });
     }
+    hydrated.calendar_parts = calendars.into_vec();
     if hydrated.text.is_none() {
-        hydrated.text = hydrated.html.as_deref().map(html_to_text);
+        // Mail without a plain part reads as every other provider's HTML
+        // does, leaving out the text of its style sheets and scripts.
+        hydrated.text = crate::mime::body_text(None, hydrated.html.as_deref())
+            .map(std::borrow::Cow::into_owned);
     }
     if hydrated.html.is_none() {
         hydrated.html = hydrated
@@ -3274,23 +3392,6 @@ fn decode_text_part(bytes: &[u8], charset: Option<&str>) -> String {
     decoded.into_owned()
 }
 
-fn html_to_text(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    let mut in_tag = false;
-    for character in value.chars() {
-        match character {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                output.push(' ');
-            }
-            _ if !in_tag => output.push(character),
-            _ => {}
-        }
-    }
-    crate::mime::collapse_whitespace(&output, None)
-}
-
 fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -3310,10 +3411,13 @@ async fn store_hydrated_body(
     let text = body.text.clone();
     let html = body.html.clone();
     let snippet = crate::mime::make_body_snippet(text.as_deref(), html.as_deref());
-    let has_files = body
-        .attachments
-        .iter()
-        .any(|attachment| !attachment.is_inline);
+    let has_files = body.attachments.iter().any(|attachment| {
+        crate::mime::is_file_part(
+            attachment.is_inline,
+            attachment.content_id.as_deref(),
+            Some(&attachment.mime_type),
+        )
+    });
     let attachments = body.attachments;
     let calendar_parts = body.calendar_parts;
     let disposition_report = body.disposition_report;
@@ -3600,6 +3704,18 @@ async fn hydrate_thread(
     Ok(touched)
 }
 
+/// Where a pass of [`sync_once`] left the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reached {
+    /// The end of what Gmail has to tell: the next pass is the next check.
+    End,
+    /// Older mail is still to download, a page at each [`BACKFILL_INTERVAL`].
+    OlderMail,
+    /// More changed since the last check than a page of Gmail's history
+    /// holds: the next pass reads on at once.
+    MoreChanges,
+}
+
 /// `live_since` is the receipt time from which new mail counts as arriving
 /// live (see [`crate::sync::ingest::live_since`]); only that notifies.
 async fn sync_once(
@@ -3609,7 +3725,7 @@ async fn sync_once(
     refresh_labels: bool,
     mail_history: MailHistory,
     live_since: i64,
-) -> Result<bool> {
+) -> Result<Reached> {
     let account_id = config.id;
     let started = now_ms();
     let mut state = ctx
@@ -3716,18 +3832,16 @@ async fn sync_once(
             .await?;
         if next_cursor.is_none() {
             sync_draft_map(ctx, config, api).await?;
-            emit_sync_status(ctx, account_id).await;
-            return Ok(true);
+            return Ok(Reached::End);
         }
-        emit_sync_status(ctx, account_id).await;
-        return Ok(false);
+        return Ok(Reached::OlderMail);
     }
 
     let Some(history_id) = state.history_id.as_deref() else {
         ctx.db
             .write(move |conn| repo::gmail::expire_history(conn, account_id))
             .await?;
-        return Ok(false);
+        return Ok(Reached::OlderMail);
     };
     let page = match api
         .history(history_id, state.history_page_token.as_deref())
@@ -3742,7 +3856,7 @@ async fn sync_once(
             ctx.db
                 .write(move |conn| repo::gmail::expire_history(conn, account_id))
                 .await?;
-            return Ok(false);
+            return Ok(Reached::OlderMail);
         }
         Err(error) => return Err(error),
     };
@@ -3753,10 +3867,24 @@ async fn sync_once(
     }
 
     let affected_ids = page.affected_threads.iter().cloned().collect::<Vec<_>>();
-    let mut touched = Vec::new();
+    let mut touched = Vec::<i64>::new();
     let mut fresh_threads = Vec::new();
     let mut removed = Vec::new();
     for batch in affected_ids.chunks(HISTORY_THREAD_BATCH) {
+        // A page can name more conversations than a minute's quota reads.
+        // While the next ones wait for room, the ones stored show, and what
+        // the user did here meanwhile goes out.
+        while let Some(room) = api.short_of_room(HISTORY_BATCH_COST) {
+            touched.sort_unstable();
+            touched.dedup();
+            if !touched.is_empty() {
+                ctx.bus.emit(CoreEvent::MailUpdated {
+                    thread_ids: std::mem::take(&mut touched),
+                });
+            }
+            tokio::time::sleep_until(room).await;
+            execute_actions(ctx, config, api).await?;
+        }
         let api_for_fetch = api.clone();
         let results = stream::iter(batch.iter().cloned().map(|thread_id| {
             let api = api_for_fetch.clone();
@@ -3849,14 +3977,16 @@ async fn sync_once(
             }
         })
         .await?;
-    if page.next_page_token.is_none() && !page.affected_threads.is_empty() {
+    if page.next_page_token.is_some() {
+        return Ok(Reached::MoreChanges);
+    }
+    // Drafts change on this page or on the ones the check read before it.
+    if !page.affected_threads.is_empty() || state.history_page_token.is_some() {
         sync_draft_map(ctx, config, api).await?;
     }
-    if page.next_page_token.is_none() {
-        // The history ran out: everything up to this pass is stored.
-        caught_up(ctx, account_id, started).await;
-    }
-    Ok(true)
+    // The history ran out: everything up to this pass is stored.
+    caught_up(ctx, account_id, started).await;
+    Ok(Reached::End)
 }
 
 /// Reads the Inbox's unread count from Gmail when `inbox_count_due` says
@@ -4004,11 +4134,12 @@ async fn prepare_draft(
         let remote: Vec<RemoteDraftAttachment> = ctx
             .db
             .read(move |conn| {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare(concat!(
                     "SELECT provider_attachment_id, file_path,
                                 COALESCE(filename, 'attachment'), mime_type
-                         FROM attachments WHERE message_id = ?1 AND is_inline = 0",
-                )?;
+                         FROM attachments WHERE message_id = ?1 AND ",
+                    repo::is_a_file!("attachments"),
+                ))?;
                 Ok(stmt
                     .query_map(params![draft_id], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -4117,11 +4248,9 @@ async fn save_remote_draft(
     draft_id: i64,
 ) -> Result<()> {
     if agent_draft_replaced(ctx, api, GMAIL_API, draft_id).await? {
-        // Sync gets the version of the user. The agent loses the draft.
-        return ctx
-            .db
-            .write(move |conn| repo::agent_drafts::forget(conn, draft_id))
-            .await;
+        // Sync gets the version of the user.
+        drop_agent_save(ctx, draft_id).await?;
+        return Ok(());
     }
     let prepared = prepare_draft(ctx, config, api, draft_id).await?;
     let value = match api
@@ -4134,8 +4263,12 @@ async fn save_remote_draft(
     {
         Ok(value) => value,
         // A draft deleted in another client no longer has a resource to update;
-        // the local edit is authoritative user intent, so recreate it.
+        // the local edit is authoritative user intent, so recreate it. An
+        // agent's edit isn't: the user sent or discarded its draft there.
         Err(CoreError::NotFound(_)) if prepared.provider_draft_id.is_some() => {
+            if drop_agent_save(ctx, draft_id).await? {
+                return Ok(());
+            }
             api.upsert_draft(None, &prepared.raw, prepared.provider_thread_id.as_deref())
                 .await?
         }
@@ -4153,6 +4286,7 @@ async fn save_remote_draft(
         .map(str::to_owned)
         .or(prepared.provider_thread_id);
     let cleanup_draft_id = provider_draft_id.clone();
+    let saved_message_id = provider_message_id.clone();
     let persisted = persist_remote_draft_identity(
         ctx,
         draft_id,
@@ -4167,43 +4301,129 @@ async fn save_remote_draft(
         // flight. Compensate immediately so the completed autosave cannot
         // resurrect an orphan draft in Gmail.
         api.delete_draft(&cleanup_draft_id).await?;
+    } else if draft_has_label(&value, "TRASH") && in_drafts(ctx, draft_id).await? {
+        // Google doesn't say whether the message that replaces a draft in
+        // Trash stays there. An edit takes such a draft back to Drafts, so it
+        // leaves Trash on Gmail too, unless the user has put it back since.
+        api.untrash_message(&saved_message_id).await?;
     }
     Ok(())
 }
 
+/// Whether Gmail's answer to drafts.create, drafts.update or drafts.get has
+/// the draft's message in `label`.
+fn draft_has_label(draft: &Value, label: &str) -> bool {
+    draft
+        .pointer("/message/labelIds")
+        .and_then(Value::as_array)
+        .is_some_and(|labels| labels.iter().any(|id| id.as_str() == Some(label)))
+}
+
+/// Send `draft`, as Gmail gave it, whose Message-ID is `message_id`. A draft
+/// in Trash leaves it first: Google doesn't say whether the sent copy of a
+/// draft in Trash stays there, and a message that went out belongs in Sent.
+/// An answer lost on the way may hide a send that went through, which the
+/// Message-ID finds.
+async fn send_out(
+    api: &GmailApi,
+    draft: &Value,
+    provider_draft_id: &str,
+    message_id: &str,
+) -> Result<Value> {
+    let message = draft.pointer("/message/id").and_then(Value::as_str);
+    if let Some(message) = message
+        && draft_has_label(draft, "TRASH")
+    {
+        api.untrash_message(message).await?;
+    }
+    match api.send_draft(provider_draft_id).await {
+        Ok(sent) => Ok(sent),
+        Err(error) => {
+            let ambiguous = matches!(
+                &error,
+                CoreError::Offline
+                    | CoreError::Network(_)
+                    | CoreError::ResponseTooLarge { .. }
+                    | CoreError::NotFound(_)
+            );
+            if !ambiguous {
+                return Err(error);
+            }
+            match api.find_sent_by_message_id(message_id).await? {
+                Some(sent) => Ok(sent),
+                None => Err(error),
+            }
+        }
+    }
+}
+
+/// Whether the local draft `draft_id` is in Drafts.
+async fn in_drafts(ctx: &SyncCtx, draft_id: i64) -> Result<bool> {
+    ctx.db
+        .read(move |conn| {
+            let role: Option<String> = conn
+                .query_row(
+                    "SELECT f.role FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.id = ?1",
+                    params![draft_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(role.as_deref() == Some(roles::DRAFTS))
+        })
+        .await
+}
+
 /// Whether someone changed or threw away an agent's draft in another app, and
 /// sync did not get that yet. Each edit of a draft gives it a new message, so
-/// the message that this device knows is then gone, or in Trash or Spam.
+/// the draft then holds another message, or none once sent or discarded. An
+/// earlier save whose answer from Gmail was lost looks the same. Its edit is
+/// on Gmail then, and the draft stays as it is there.
 async fn agent_draft_replaced(
     ctx: &SyncCtx,
     api: &GmailApi,
     base: &str,
     draft_id: i64,
 ) -> Result<bool> {
-    let known: Option<String> = ctx
+    let known: Option<(String, Option<String>)> = ctx
         .db
         .read(move |conn| {
             Ok(conn
                 .query_row(
-                    "SELECT m.gm_msgid
+                    "SELECT m.gm_msgid, m.gmail_draft_id
                      FROM agent_drafts d JOIN messages m ON m.id = d.draft_id
                      WHERE d.draft_id = ?1 AND m.gm_msgid IS NOT NULL",
                     params![draft_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?)
         })
         .await?;
-    let Some(message_id) = known else {
+    let Some((message_id, gmail_draft_id)) = known else {
         return Ok(false);
     };
-    let url = format!("{base}/messages/{}?format=minimal", urlencode(&message_id));
-    match api.get_json(&url, cost::MESSAGES_GET).await {
-        Ok(message) => Ok(message["labelIds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|label| matches!(label.as_str(), Some("TRASH" | "SPAM")))),
+    let current = match gmail_draft_id {
+        Some(gmail_draft_id) => {
+            let url = format!(
+                "{base}/drafts/{}?format=minimal",
+                urlencode(&gmail_draft_id)
+            );
+            let draft = api.get_json(&url, cost::DRAFTS_GET).await;
+            draft.map(|mut draft| draft["message"].take())
+        }
+        None => {
+            let url = format!("{base}/messages/{}?format=minimal", urlencode(&message_id));
+            api.get_json(&url, cost::MESSAGES_GET).await
+        }
+    };
+    match current {
+        Ok(message) => Ok(message["id"].as_str() != Some(message_id.as_str())
+            || message["labelIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|label| matches!(label.as_str(), Some("TRASH" | "SPAM")))),
         Err(CoreError::NotFound(_)) => Ok(true),
         Err(error) => Err(error),
     }
@@ -4336,28 +4556,7 @@ async fn send_remote_draft(
         api.delete_draft(&provider_draft_id).await?;
         return Err(CoreError::NotFound("local Gmail draft was deleted".into()));
     }
-
-    let sent = match api.send_draft(&provider_draft_id).await {
-        Ok(sent) => sent,
-        Err(error) => {
-            let ambiguous = matches!(
-                &error,
-                CoreError::Offline
-                    | CoreError::Network(_)
-                    | CoreError::ResponseTooLarge { .. }
-                    | CoreError::NotFound(_)
-            );
-            if ambiguous {
-                if let Some(sent) = api.find_sent_by_message_id(&prepared.message_id).await? {
-                    sent
-                } else {
-                    return Err(error);
-                }
-            } else {
-                return Err(error);
-            }
-        }
-    };
+    let sent = send_out(api, &draft, &provider_draft_id, &prepared.message_id).await?;
     finalize_sent_draft(
         ctx,
         config,
@@ -4427,25 +4626,7 @@ async fn send_draft_as_is(
         Err(error) => return Err(error),
     };
     shared_version(&draft, shared.as_deref())?;
-    let sent = match api.send_draft(&provider_draft_id).await {
-        Ok(sent) => sent,
-        Err(error) => {
-            let ambiguous = matches!(
-                &error,
-                CoreError::Offline
-                    | CoreError::Network(_)
-                    | CoreError::ResponseTooLarge { .. }
-                    | CoreError::NotFound(_)
-            );
-            if !ambiguous {
-                return Err(error);
-            }
-            match api.find_sent_by_message_id(&message_id).await? {
-                Some(sent) => sent,
-                None => return Err(error),
-            }
-        }
-    };
+    let sent = send_out(api, &draft, &provider_draft_id, &message_id).await?;
     finalize_sent_draft(ctx, config, draft_id, sent, &message_id, None).await
 }
 
@@ -5036,8 +5217,14 @@ async fn apply_action(
                 }
                 _ => {
                     add.extend(label_to_add(target_provider, is_draft));
-                    if let Some(provider_id) = source_provider {
-                        remove.push(provider_id);
+                    match source_provider {
+                        // Gmail takes no label changes on a draft, and
+                        // messages.untrash is its way out of Trash.
+                        Some(source) if is_draft && source == "TRASH" => {
+                            api.untrash_message(&provider_message_id).await?;
+                        }
+                        Some(source) => remove.push(source),
+                        None => {}
                     }
                 }
             }
@@ -5296,6 +5483,8 @@ async fn run_actor(
     let live_since = crate::sync::ingest::live_since(now_ms());
     // The IDLE signal woke the coming pass.
     let mut signal_woke = false;
+    // Pages of history read on with at once, since the last wait.
+    let mut pages_read_on = 0;
 
     // Accounts that start together take turns.
     if !wait_for_turn(&ctx, account_id, &mut rx, &mut waiters).await {
@@ -5358,8 +5547,7 @@ async fn run_actor(
                     .read(move |conn| crate::rules::header_names(conn, account_id))
                     .await?,
             );
-            let backfill_done =
-                sync_once(&ctx, &config, &api, false, mail_history, live_since).await?;
+            let reached = sync_once(&ctx, &config, &api, false, mail_history, live_since).await?;
             super::engine::settle_waiting_rules(&ctx, account_id).await;
             // Rules and blocked senders file away mail that just arrived.
             // Change it on Gmail in this pass, not after the next wait.
@@ -5370,7 +5558,7 @@ async fn run_actor(
             if let Err(error) = sync_inbox_count(&ctx, account_id, &api).await {
                 tracing::warn!(account_id, %error, "Gmail Inbox count failed");
             }
-            Ok::<_, CoreError>((actions_remaining, backfill_done))
+            Ok::<_, CoreError>((actions_remaining, reached))
         }
         .await;
         // Sender identities and automatic replies refresh on the first pass
@@ -5385,9 +5573,21 @@ async fn run_actor(
         }
 
         let (delay, rerun) = match result {
-            Ok((actions_remaining, backfill_done)) => {
+            Ok((actions_remaining, reached)) => {
                 backoff.reset();
                 ctx.pace.account(account_id).reached();
+                if reached == Reached::MoreChanges && pages_read_on < HISTORY_PAGES_AT_ONCE {
+                    // The check reached Gmail, which answers whoever waits
+                    // for it. It reads on at once: the rest of what changed
+                    // isn't left for the next check.
+                    pages_read_on += 1;
+                    ctx.bus.emit(CoreEvent::NetworkState { online: true });
+                    for waiter in waiters.drain(..) {
+                        let _ = waiter.send(Ok(()));
+                    }
+                    continue;
+                }
+                pages_read_on = 0;
                 set_state(&ctx, account_id, "idle").await;
                 // New mail's bodies follow it in.
                 let _ = wakes.prefetch.try_send(());
@@ -5395,31 +5595,13 @@ async fn run_actor(
                     .signed_in
                     .send_if_modified(|signed_in| !std::mem::replace(signed_in, true));
                 ctx.bus.emit(CoreEvent::NetworkState { online: true });
-                let (done, total) = ctx
-                    .db
-                    .read(move |conn| {
-                        repo::messages::body_progress_since(
-                            conn,
-                            account_id,
-                            mail_history.cutoff_ms_at(now_ms()),
-                        )
-                    })
-                    .await
-                    .unwrap_or((0, 0));
-                ctx.bus.emit(CoreEvent::SyncProgress(SyncProgress {
-                    account_id,
-                    folder: "Gmail".into(),
-                    phase: "idle".into(),
-                    done,
-                    total,
-                }));
                 for waiter in waiters.drain(..) {
                     let _ = waiter.send(Ok(()));
                 }
                 // Older mail keeps downloading at its own pace; then the
                 // account checks as its settings say, varied a little so
                 // accounts don't check together.
-                let delay = if !backfill_done {
+                let delay = if reached != Reached::End {
                     Some(BACKFILL_INTERVAL)
                 } else if signalled && history_point(&ctx, account_id).await == history_before {
                     tracing::debug!(account_id, "Gmail IDLE: nothing new yet, trying again");
@@ -5784,6 +5966,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_html_only_message_leaves_its_style_sheet_out_of_the_text() {
+        let (_dir, ctx, config) = gmail_account().await;
+        // As Google Scholar alerts come: no plain part, styles in the head.
+        let html = "<html><head><style>body{background-color:#fff}\
+            .gse_alrt_title{text-decoration:none}</style></head>\
+            <body><div>New articles &amp; citations</div>\
+            <script>track()</script></body></html>";
+        let resource = json!({
+            "id": "alert", "threadId": "t-alert",
+            "payload": {
+                "partId": "", "mimeType": "text/html", "filename": "",
+                "headers": [{"name": "Content-Type", "value": "text/html; charset=UTF-8"}],
+                "body": {"size": html.len(), "data": URL_SAFE_NO_PAD.encode(html)},
+            },
+        });
+        let api = GmailApi::new(ctx, config).unwrap();
+        let body = hydrate_parts(&api, GMAIL_API, &resource).await.unwrap();
+        let text = body.text.as_deref().unwrap();
+        assert_eq!(text.trim(), "New articles & citations");
+        assert_eq!(
+            crate::mime::make_body_snippet(Some(text), body.html.as_deref()),
+            "New articles & citations"
+        );
+    }
+
     #[test]
     fn text_downloaded_on_its_own_keeps_its_charset() {
         // ISO-2022-JP's bytes are all ASCII, so they pass for UTF-8.
@@ -5825,6 +6033,78 @@ mod tests {
         let body = hydrate_parts(&api, GMAIL_API, &resource).await.unwrap();
         assert_eq!(body.text.as_deref(), Some("Atualizações"));
         assert!(body.html.unwrap().contains("Спасибо"));
+    }
+
+    #[tokio::test]
+    async fn calendar_files_are_read_and_a_forwarded_invitation_is_not() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let data = |text: &str| URL_SAFE_NO_PAD.encode(text);
+        let calendar = |uid: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+                 DTSTART:20270115T190000Z\r\nSUMMARY:{uid}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let (invitation, ticket, forwarded) = (
+            calendar("invite@example.com"),
+            calendar("ticket@example.com"),
+            calendar("forwarded@example.com"),
+        );
+        let attachment = json!([{"name": "Content-Disposition", "value": "attachment"}]);
+        let resource = json!({
+            "id": "order", "threadId": "t-order",
+            "payload": {
+                "mimeType": "multipart/mixed",
+                "headers": [],
+                "parts": [
+                    {
+                        "partId": "0", "mimeType": "text/plain", "filename": "",
+                        "body": {"size": 11, "data": data("Your order.")},
+                    },
+                    {
+                        "partId": "1", "mimeType": "text/calendar", "filename": "invite.ics",
+                        "headers": attachment.clone(),
+                        "body": {"size": invitation.len(), "data": data(&invitation)},
+                    },
+                    {
+                        "partId": "2", "mimeType": "application/octet-stream",
+                        "filename": "Ticket.ics", "headers": attachment.clone(),
+                        "body": {"size": ticket.len(), "data": data(&ticket)},
+                    },
+                    {
+                        "partId": "3", "mimeType": "message/rfc822", "filename": "fwd.eml",
+                        "headers": attachment.clone(),
+                        "body": {"size": 900, "attachmentId": "fwd"},
+                        "parts": [{
+                            "partId": "3.0", "mimeType": "multipart/alternative",
+                            "filename": "", "body": {"size": 0},
+                            "parts": [
+                                {
+                                    "partId": "3.0.0", "mimeType": "text/plain",
+                                    "filename": "", "body": {"size": 4, "data": data("Fwd.")},
+                                },
+                                {
+                                    "partId": "3.0.1", "mimeType": "text/calendar",
+                                    "filename": "",
+                                    "body": {"size": forwarded.len(), "data": data(&forwarded)},
+                                },
+                            ],
+                        }],
+                    },
+                ],
+            },
+        });
+        let api = GmailApi::new(ctx, config).unwrap();
+        let body = hydrate_parts(&api, GMAIL_API, &resource).await.unwrap();
+        assert_eq!(body.calendar_parts, [invitation, ticket]);
+        assert_eq!(body.text.as_deref(), Some("Your order."));
+        assert_eq!(
+            body.attachments
+                .iter()
+                .map(|file| file.filename.as_deref().unwrap_or_default())
+                .collect::<Vec<_>>(),
+            ["invite.ics", "Ticket.ics", "fwd.eml"]
+        );
     }
 
     #[tokio::test]
@@ -6022,6 +6302,42 @@ mod tests {
         );
     }
 
+    /// Before its body is read, a message's parts as metadata lists them
+    /// give its paperclip by the rule the files read with the body follow.
+    #[test]
+    fn the_paperclip_leaves_out_only_the_images_a_body_shows() {
+        let part = |mime_type: &str, filename: &str, headers: Value| {
+            json!({"mimeType": mime_type, "filename": filename, "headers": headers,
+                   "body": {"size": 10}})
+        };
+        let message = |parts: Vec<Value>| {
+            json!({"mimeType": "multipart/mixed", "headers": [], "parts": [
+                {"mimeType": "multipart/related", "headers": [], "parts": parts},
+            ]})
+        };
+        let html = part("text/html", "", json!([]));
+        // A signature's logo, named as Outlook names them.
+        let logo = part(
+            "image/png",
+            "image001.png",
+            json!([{"name": "Content-ID", "value": "<image001.png@01DA>"},
+                   {"name": "Content-Disposition",
+                    "value": "inline; filename=\"image001.png\""}]),
+        );
+        let has_files = |parts| payload_has_file_attachments(&message(parts)).unwrap();
+        assert!(!has_files(vec![html.clone(), logo.clone()]));
+        // A file no body shows counts, whatever its disposition says.
+        let notes = part(
+            "application/pdf",
+            "notes.pdf",
+            json!([{"name": "Content-Disposition",
+                    "value": "inline; filename=\"notes.pdf\""}]),
+        );
+        assert!(has_files(vec![html.clone(), logo, notes]));
+        // An invitation's calendar is the body's text.
+        assert!(!has_files(vec![html, part("text/calendar", "", json!([]))]));
+    }
+
     /// A Gmail account 1 with Inbox, Sent, Spam, Archive and All Mail.
     pub(super) async fn gmail_account() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
         let dir = tempfile::tempdir().unwrap();
@@ -6139,6 +6455,87 @@ mod tests {
         assert_eq!(files, "plan.pdf");
     }
 
+    /// A draft whose save waits keeps its newest subject and recipients
+    /// through a sync of its previous upload, so they go out with its newest
+    /// text. Once no save waits, sync takes what Gmail has.
+    #[tokio::test]
+    async fn a_draft_keeps_its_edits_while_its_save_waits() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let save = ctx
+            .db
+            .write(|conn| {
+                conn.execute_batch(
+                    r#"INSERT INTO folders (id, account_id, path, role)
+                         VALUES (6, 1, 'DRAFT', 'drafts');
+                       INSERT INTO gmail_labels (account_id, provider_id, name, folder_id)
+                         VALUES (1, 'DRAFT', 'DRAFT', 6);
+                       INSERT INTO threads (id, account_id, gm_thrid, subject_norm)
+                         VALUES (70, 1, 'thread-1', 'plans');
+                       INSERT INTO messages (id, thread_id, account_id, folder_id, gm_msgid,
+                           subject, to_json, date, is_draft, is_outgoing)
+                         VALUES (700, 70, 1, 6, 'uploaded', 'New plans',
+                           '[{"email":"bob@test.dev"}]', 1788265799532, 1, 1);"#,
+                )?;
+                let payload = json!({ "draftId": 700 });
+                repo::actions::enqueue(conn, 1, "save_draft", Some(700), Some(70), &payload, None)
+            })
+            .await
+            .unwrap();
+        let uploaded = json!({
+            "id": "uploaded", "threadId": "thread-1",
+            "labelIds": ["DRAFT"], "internalDate": "1788265800000",
+            "sizeEstimate": 100, "snippet": "Hi",
+            "payload": {"headers": [
+                {"name": "From", "value": "me@test.dev"},
+                {"name": "To", "value": "alice@test.dev"},
+                {"name": "Subject", "value": "Plans"},
+                {"name": "Date", "value": "Tue, 01 Sep 2026 12:30:00 +0000"},
+            ]}
+        });
+        let store = |generation: i64| {
+            store_resources(
+                &ctx,
+                &config,
+                std::slice::from_ref(&uploaded),
+                Some(generation),
+                false,
+                false,
+                None,
+                Arrivals::None,
+            )
+        };
+        let draft = || {
+            ctx.db.read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT subject, to_json, gmail_sync_generation
+                     FROM messages WHERE id = 700",
+                    [],
+                    |row| {
+                        let subject: String = row.get(0)?;
+                        let to: String = row.get(1)?;
+                        Ok((subject, to, row.get::<_, Option<i64>>(2)?))
+                    },
+                )?)
+            })
+        };
+        store(4).await.unwrap();
+        let (subject, to, generation) = draft().await.unwrap();
+        assert_eq!(subject, "New plans");
+        assert!(to.contains("bob@test.dev"), "{to}");
+        // A full sync still finds it on Gmail.
+        assert_eq!(generation, Some(4));
+
+        ctx.db
+            .write(move |conn| repo::actions::set_state(conn, save, "done", None))
+            .await
+            .unwrap();
+        store(5).await.unwrap();
+        let (subject, to, generation) = draft().await.unwrap();
+        assert_eq!(subject, "Plans");
+        assert!(to.contains("alice@test.dev"), "{to}");
+        assert_eq!(generation, Some(5));
+    }
+
     /// Gmail dates a draft by its upload, some time after the local save.
     #[tokio::test]
     async fn an_agents_draft_stays_its_own_after_a_sync() {
@@ -6204,20 +6601,31 @@ mod tests {
         let (_dir, ctx, config) = super::label_list_tests::signed_in().await;
         let api = GmailApi::new(ctx.clone(), config).unwrap();
         let (base, _) = super::search_tests::stand_in_answering(|(_, target, _)| {
-            let (status, label) = match target.as_str() {
-                "/messages/kept?format=minimal" => (200, "DRAFT"),
-                "/messages/trashed?format=minimal" => (200, "TRASH"),
-                "/messages/busy?format=minimal" => (500, ""),
-                _ => (404, ""),
+            // The draft holds message M1, unless another app changed it.
+            let (status, id, labels) = match target.as_str() {
+                "/drafts/kept?format=minimal" => (200, "M1", vec!["DRAFT"]),
+                "/drafts/edited?format=minimal" => (200, "M2", vec!["DRAFT"]),
+                "/drafts/trashed?format=minimal" => (200, "M1", vec!["DRAFT", "TRASH"]),
+                "/drafts/busy?format=minimal" => (500, "", vec![]),
+                "/messages/M1?format=minimal" => (200, "M1", vec!["DRAFT"]),
+                _ => (404, "", vec![]),
             };
-            let body = json!({ "labelIds": [label] }).to_string();
-            (status, "application/json".into(), body)
+            let message = json!({ "id": id, "labelIds": labels });
+            let body = if target.starts_with("/drafts/") {
+                json!({ "message": message })
+            } else {
+                message
+            };
+            (status, "application/json".into(), body.to_string())
         })
         .await;
-        let replaced = async |message: &'static str| {
+        let replaced = async |draft: Option<&'static str>, message: &'static str| {
             ctx.db
                 .write(move |conn| {
-                    conn.execute("UPDATE messages SET gm_msgid = ?1", [message])?;
+                    conn.execute(
+                        "UPDATE messages SET gmail_draft_id = ?1, gm_msgid = ?2",
+                        params![draft, message],
+                    )?;
                     Ok(())
                 })
                 .await
@@ -6235,16 +6643,93 @@ mod tests {
             .await
             .unwrap();
         // The draft of the user is uploaded as it is.
-        assert!(!replaced("edited").await.unwrap());
+        assert!(!replaced(Some("edited"), "M1").await.unwrap());
         ctx.db
             .write(|conn| repo::agent_drafts::record(conn, 1, "Test agent"))
             .await
             .unwrap();
-        assert!(!replaced("kept").await.unwrap());
-        assert!(replaced("trashed").await.unwrap());
-        assert!(replaced("edited").await.unwrap());
+        assert!(!replaced(Some("kept"), "M1").await.unwrap());
+        assert!(replaced(Some("edited"), "M1").await.unwrap());
+        assert!(replaced(Some("trashed"), "M1").await.unwrap());
+        assert!(replaced(Some("discarded"), "M1").await.unwrap());
+        // Without the id of its draft, the check asks for its message.
+        assert!(!replaced(None, "M1").await.unwrap());
+        assert!(replaced(None, "M2").await.unwrap());
         // Without an answer from Gmail, the save tries again later.
-        assert!(replaced("busy").await.is_err());
+        assert!(replaced(Some("busy"), "M1").await.is_err());
+    }
+
+    /// A dropped save of an agent leaves the draft to Gmail. The text of the
+    /// agent goes, and so do its saves not uploaded yet, but a save of the
+    /// user here since stays.
+    #[tokio::test]
+    async fn a_dropped_agent_save_leaves_the_draft_to_gmail() {
+        let (_dir, ctx, _config) = gmail_account().await;
+        let save = |conn: &rusqlite::Connection, draft: i64, text: &str| -> Result<i64> {
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, text_body) VALUES (?1, ?2)
+                 ON CONFLICT(message_id) DO UPDATE SET text_body = excluded.text_body",
+                params![draft, text],
+            )?;
+            conn.execute(
+                "UPDATE messages SET body_state = 'cached' WHERE id = ?1",
+                [draft],
+            )?;
+            let payload = json!({ "draftId": draft });
+            repo::actions::enqueue(conn, 1, "save_draft", Some(draft), None, &payload, None)
+        };
+        let (agents, others) = ctx
+            .db
+            .write(move |conn| {
+                for subject in ["Plans", "Other"] {
+                    crate::db::testutil::seed_message(conn, "me@test.dev", subject, false);
+                }
+                conn.execute("UPDATE messages SET is_draft = 1", [])?;
+                repo::agent_drafts::record(conn, 1, "Test agent")?;
+                Ok((save(conn, 1, "Second")?, save(conn, 2, "Mine")?))
+            })
+            .await
+            .unwrap();
+        let state = |action: i64| {
+            ctx.db.read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT a.state, m.body_state, b.text_body
+                     FROM pending_actions a JOIN messages m ON m.id = a.message_id
+                     LEFT JOIN message_bodies b ON b.message_id = m.id
+                     WHERE a.id = ?1",
+                    [action],
+                    |row| {
+                        let state: String = row.get(0)?;
+                        let body: String = row.get(1)?;
+                        Ok((state, body, row.get::<_, Option<String>>(2)?))
+                    },
+                )?)
+            })
+        };
+        let kept = (
+            "pending".to_owned(),
+            "cached".to_owned(),
+            Some("Mine".into()),
+        );
+        assert!(drop_agent_save(&ctx, 1).await.unwrap());
+        let dropped = ("cancelled".to_owned(), "none".to_owned(), None);
+        assert_eq!(state(agents).await.unwrap(), dropped);
+        assert_eq!(state(others).await.unwrap(), kept);
+        let theirs = ctx
+            .db
+            .read(|conn| repo::agent_drafts::unchanged(conn, 1))
+            .await
+            .unwrap();
+        assert!(!theirs);
+
+        // The user saved the draft here before Gmail answered.
+        let users = ctx
+            .db
+            .write(move |conn| save(conn, 1, "Mine"))
+            .await
+            .unwrap();
+        assert!(!drop_agent_save(&ctx, 1).await.unwrap());
+        assert_eq!(state(users).await.unwrap(), kept);
     }
 
     #[tokio::test]
@@ -6462,6 +6947,109 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    /// A page of the history names a conversation, which is read as it is by
+    /// then: with a reply that came in after the page's records, which a
+    /// later page lists. Rules sort the reply when it is stored, and once.
+    #[tokio::test]
+    async fn rules_sort_mail_a_conversation_holds_before_the_history_lists_it() {
+        use crate::models::{MailRule, RuleAction, RuleCondition, RuleField, RuleOp};
+        let (_dir, ctx, config) = gmail_account().await;
+        let now = now_ms();
+        let hour = 60 * 60 * 1000;
+        ctx.db
+            .write(move |conn| {
+                repo::rules::save(
+                    conn,
+                    &MailRule {
+                        id: 0,
+                        account_id: None,
+                        name: "Shop".into(),
+                        enabled: true,
+                        match_all: true,
+                        conditions: vec![RuleCondition {
+                            field: RuleField::From,
+                            header: String::new(),
+                            op: RuleOp::EndsWith,
+                            value: "@shop.test".into(),
+                            negate: false,
+                        }],
+                        actions: vec![RuleAction::MarkRead, RuleAction::Archive],
+                        stop: false,
+                    },
+                    0,
+                )?;
+                repo::accounts::set_caught_up(conn, 1, now - hour)
+            })
+            .await
+            .unwrap();
+        let resource = |id: &str, received: i64| {
+            json!({
+                "id": id, "threadId": "thread",
+                "labelIds": ["INBOX", "UNREAD"], "internalDate": received.to_string(),
+                "sizeEstimate": 100, "snippet": "Hello",
+                "payload": {"headers": [
+                    {"name": "From", "value": "Shop <ads@shop.test>"},
+                    {"name": "Subject", "value": "Sale"},
+                    {"name": "Message-ID", "value": format!("<{id}@shop.test>")},
+                ]}
+            })
+        };
+        // The page lists "first". The conversation also holds a message from
+        // before the account caught up, which wasn't stored, and the reply.
+        let resources = [
+            resource("before", now - 2 * hour),
+            resource("first", now - 60_000),
+            resource("reply", now),
+        ];
+        let store = |added: &str| {
+            store_resources(
+                &ctx,
+                &config,
+                &resources,
+                None,
+                true,
+                true,
+                None,
+                Arrivals::Added([added.to_owned()].into()),
+            )
+        };
+        let queued = || async {
+            ctx.db
+                .read(|conn| {
+                    let kinds: Vec<String> = conn
+                        .prepare("SELECT kind FROM pending_actions ORDER BY id")?
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok(kinds)
+                })
+                .await
+                .unwrap()
+        };
+        store("first").await.unwrap();
+        ctx.db
+            .read(|conn| {
+                let state = |gm_msgid: &str| -> rusqlite::Result<(i64, bool)> {
+                    conn.query_row(
+                        "SELECT folder_id, is_read FROM messages WHERE gm_msgid = ?1",
+                        [gm_msgid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                };
+                assert_eq!(state("before")?, (1, false));
+                assert_eq!(state("first")?, (3, true));
+                assert_eq!(state("reply")?, (3, true));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let sorted_twice = ["mark_read", "archive", "mark_read", "archive"];
+        assert_eq!(queued().await, sorted_twice);
+
+        // The page that lists the reply finds it stored.
+        store("reply").await.unwrap();
+        assert_eq!(queued().await, sorted_twice);
     }
 
     #[tokio::test]
@@ -6736,6 +7324,25 @@ mod tests {
             assert!(BATCH_SIZE < 11);
             assert!(HISTORY_FETCH_CONCURRENCY < 3);
         }
+    }
+
+    /// A page of history can name more conversations than a minute's quota
+    /// reads. A batch of them waits for room, which everything the account
+    /// sends takes up.
+    #[tokio::test]
+    async fn the_historys_conversations_wait_for_room_in_the_minutes_quota() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let api = GmailApi::new(ctx, config).unwrap();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        api.spend(cost::CHANGES_MINUTE - HISTORY_BATCH_COST);
+        assert_eq!(api.short_of_room(HISTORY_BATCH_COST), None);
+        // A message the user opens meanwhile.
+        api.spend(cost::MESSAGES_GET_CONTENT);
+        let minute = Duration::from_secs(60);
+        assert_eq!(api.short_of_room(HISTORY_BATCH_COST), Some(start + minute));
+        tokio::time::advance(minute).await;
+        assert_eq!(api.short_of_room(HISTORY_BATCH_COST), None);
     }
 
     #[test]

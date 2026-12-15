@@ -224,7 +224,11 @@ export component AccountCalendars inherits VerticalLayout {
     callback remove(CalendarConnectionRow);
     callback set-enabled(int, bool);
 
-    private property <bool> can-connect-provider: (root.account.provider == "gmail" || root.account.provider == "microsoft") && !root.account.provider-calendar-connected;
+    // A shared mailbox opens for mail only: its Outlook calendar would be
+    // the calendar of the account it opens with.
+    private property <bool> can-connect-provider: (root.account.provider == "gmail" || root.account.provider == "microsoft")
+        && !root.account.provider-calendar-connected
+        && root.account.opened-with == "";
     private property <string> provider-label: root.account.provider-calendar-error != "" ? @tr("Retry calendar")
         : root.account.provider == "gmail" ? @tr("Connect Google Calendar") : @tr("Connect Outlook calendar");
 
@@ -259,7 +263,7 @@ export component AccountCalendars inherits VerticalLayout {
             connect := Button {
                 y: (parent.height - self.height) / 2;
                 width: self.content-width;
-                height: 34px;
+                height: LayoutMetrics.medium-control-height;
                 text: root.provider-label;
                 enabled: root.provider-actions-enabled;
                 clicked => { root.connect-provider(); }
@@ -271,7 +275,7 @@ export component AccountCalendars inherits VerticalLayout {
             add := Button {
                 y: (parent.height - self.height) / 2;
                 width: self.content-width;
-                height: 34px;
+                height: LayoutMetrics.medium-control-height;
                 text: @tr("Add CalDAV calendar");
                 clicked => { root.add-caldav(); }
             }
@@ -298,13 +302,13 @@ export component AccountCalendars inherits VerticalLayout {
     }
 
     if root.compact && root.can-connect-provider : Button {
-        height: 44px;
+        height: LayoutMetrics.touch-target;
         text: root.provider-label;
         enabled: root.provider-actions-enabled;
         clicked => { root.connect-provider(); }
     }
     if root.compact : Button {
-        height: 44px;
+        height: LayoutMetrics.touch-target;
         text: @tr("Add CalDAV calendar");
         clicked => { root.add-caldav(); }
     }

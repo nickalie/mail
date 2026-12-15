@@ -72,6 +72,7 @@ fn gmail_mail_transport(address: &str, protocol: MailProtocol) -> Option<Account
         username: String::new(),
         jmap_url: String::new(),
         jmap_account_id: None,
+        ews_url: String::new(),
         incoming_host: servers.incoming_host.into(),
         incoming_port: servers.incoming_port,
         smtp_host: servers.smtp_host.into(),
@@ -95,6 +96,9 @@ pub(super) fn suggested_mail_transport(
 pub(super) struct AccountRemovalUpdate {
     pub account_id: i64,
     pub removed: bool,
+    /// The shared mailboxes that opened with the account's sign-in and were
+    /// removed with it.
+    pub removed_with: Vec<i64>,
     pub scope: Scope,
     pub query: String,
     pub metadata: Option<mail::MailMetadata>,
@@ -102,6 +106,18 @@ pub(super) struct AccountRemovalUpdate {
     pub calendar_month: NaiveDate,
     pub calendar_events: Option<Vec<calendar::LocalCalendarEvent>>,
     pub calendar_sources: Option<Vec<calendar::LocalCalendarSource>>,
+}
+
+impl AccountRemovalUpdate {
+    /// The accounts that went: the shared mailboxes removed with the
+    /// account, then the account once it's removed.
+    pub(super) fn removed_accounts(&self) -> Vec<i64> {
+        self.removed_with
+            .iter()
+            .copied()
+            .chain(self.removed.then_some(self.account_id))
+            .collect()
+    }
 }
 
 /// What the window showed as an account went away, read on the UI thread.
@@ -114,11 +130,14 @@ pub(super) struct RemovalView {
 }
 
 impl RemovalView {
-    /// The view of `state` as `account_id` goes. A selection inside the
-    /// account falls back to the unified inbox.
-    pub(super) fn of(state: &InboxState, account_id: i64, calendar_month: NaiveDate) -> Self {
+    /// The view of `state` as `accounts` go. A selection inside one of them
+    /// falls back to the unified inbox.
+    pub(super) fn of(state: &InboxState, accounts: &[i64], calendar_month: NaiveDate) -> Self {
         Self {
-            scope: if account_owns_scope(state, account_id) {
+            scope: if accounts
+                .iter()
+                .any(|account_id| account_owns_scope(state, *account_id))
+            {
                 Scope::UNIFIED_INBOX
             } else {
                 state.scope
@@ -133,13 +152,15 @@ impl RemovalView {
     }
 }
 
-/// Reads what the window shows once `account_id` is gone: the mail page and
-/// counts without it, and the calendars that remain. `accounts` are the ones
-/// left, read after the removal.
+/// Reads what the window shows once `account_id` is gone, with the shared
+/// mailboxes `removed_with` it: the mail page and counts without them, and
+/// the calendars that remain. `accounts` are the ones left, read after the
+/// removal.
 pub(super) async fn read_account_removal(
     core: &CoreMailSource,
     account_id: i64,
     removed: bool,
+    removed_with: Vec<i64>,
     accounts: Option<&mail::AccountSnapshot>,
     view: RemovalView,
 ) -> AccountRemovalUpdate {
@@ -185,6 +206,7 @@ pub(super) async fn read_account_removal(
     AccountRemovalUpdate {
         account_id,
         removed,
+        removed_with,
         scope,
         query: view.query,
         metadata,
@@ -297,6 +319,10 @@ pub(super) fn reconcile_removed_account(state: &mut InboxState, account_id: i64)
     state
         .collapsed_sidebar_sections
         .remove(&format!("account-labels-more:{account_id}"));
+    state
+        .collapsed_sidebar_sections
+        .remove(&crate::sidebar_views::account_more_key(account_id));
+    state.non_empty_views.remove_account(account_id);
     state.collapsed_folder_ids.retain(|id| {
         state
             .mailboxes
@@ -419,6 +445,7 @@ pub(super) fn apply_connected_accounts(
                 has_account_color: presentation.has_account_color(account.id),
                 username: config.username.clone().into(),
                 jmap_url: config.jmap_url.clone().into(),
+                ews_url: config.ews_url.clone().into(),
                 incoming_security: config.settings.connection.incoming_security.as_str().into(),
                 smtp_security: config.settings.connection.smtp_security.as_str().into(),
                 trusted_certificate_pem: config
@@ -485,6 +512,15 @@ pub(super) fn apply_connected_accounts(
                     .map(|connection| connection.username.clone())
                     .unwrap_or_else(|| config.username.clone())
                     .into(),
+                opened_with: config.shared_mailbox_owner().unwrap_or_default().into(),
+                opens_shared_mailboxes: config.opens_shared_mailboxes(),
+                shared_mailbox_count: i32::try_from(
+                    configs
+                        .values()
+                        .filter(|shared| config.opens_shared_mailbox(shared))
+                        .count(),
+                )
+                .unwrap_or(i32::MAX),
             })
         })
         .collect::<Vec<_>>();
@@ -545,6 +581,7 @@ pub(super) fn refresh_connected_accounts(app: &AppWindow, state: &Rc<RefCell<Inb
     );
     let ui = app.global::<LocalMailUi>();
     ui.set_can_send(!state.connected_accounts.is_empty());
+    ui.set_can_start(cfg!(desktop));
     ui.set_account_id(
         state
             .local_mail
@@ -564,6 +601,8 @@ pub(super) fn refresh_connected_accounts(app: &AppWindow, state: &Rc<RefCell<Inb
             .into(),
     );
     prefer_shown_compose_account(app, &state);
+    // An account or mail kept on this device can join or leave the view.
+    app.set_mail_spans_accounts(state.view_spans_accounts());
     drop(state);
     app.global::<AccountMailPreferences>()
         .invoke_context_changed();
@@ -1041,6 +1080,7 @@ mod mail_transport_suggestion_tests {
             username: email.into(),
             jmap_url: String::new(),
             jmap_account_id: None,
+            ews_url: String::new(),
             incoming_host: incoming_host.into(),
             incoming_port: 993,
             smtp_host: smtp_host.into(),

@@ -18,7 +18,7 @@ export struct FolderShownRow {
     inside-hidden: bool,
     // IMAP and JMAP accounts: this device syncs it in the background.
     synced: bool,
-    // The Inbox, Sent and Drafts always sync.
+    // The Inbox, Sent, Drafts and Scheduled always sync.
     always-synced: bool,
     // It holds mail Flectar Mail syncs: not a container, nor All Mail.
     syncable: bool,
@@ -128,8 +128,8 @@ export component FoldersDialog inherits Rectangle {
                     }
                 }
                 IconButton {
-                    width: 36px;
-                    height: 36px;
+                    width: LayoutMetrics.desktop-icon-button-size;
+                    height: LayoutMetrics.desktop-icon-button-size;
                     icon: @image-url("icons/lucide/outline/x.svg");
                     icon-color: AppTheme.secondary;
                     ghost: true;

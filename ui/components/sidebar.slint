@@ -132,6 +132,9 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
     callback manage-accounts;
     // An account heading's Account settings: Settings opens on that account.
     callback account-settings(int);
+    // An Outlook account heading's Add shared mailbox: Settings opens on
+    // Accounts to add one to that account.
+    callback add-shared-mailbox(int);
     callback sync-account(int);
     // Sign the account in again, where its settings are.
     callback sign-in-account(int);
@@ -141,7 +144,9 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
     callback toggle-folder(int, bool);
     callback toggle-section(string, bool);
     callback filter-folders(string);
-    callback request-create-folder(int, int, string);
+    // The account, the parent folder (-1 at the top) and its name, and the
+    // account's name.
+    callback request-create-folder(int, int, string, string);
     callback request-create-label(int, string, int, string);
     callback request-rename-folder(int, string);
     callback request-delete-folder(int, string);
@@ -288,6 +293,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         muted-color: root.muted-color;
                         icon-color: root.monochrome-icons ? root.body-color : MailIconPalette.inbox;
                         open: entry.open;
+                        opens-on-drag: true;
                         toggled(open) => { root.toggle-section(entry.key, open); }
                     }
 
@@ -335,6 +341,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                             || entry.mailbox.scope == "Unified Spam"
                             || entry.mailbox.scope == "Unified Trash";
                         mail-drop-copies: entry.mailbox.scope == "Unified Starred";
+                        view: entry.view;
                         icon: entry.mailbox.scope == "Unified Starred" ? @image-url("../icons/lucide/filled/star.svg")
                             : entry.mailbox.scope == "Unified Sent" ? @image-url("../icons/lucide/filled/paper-airplane.svg")
                             : entry.mailbox.scope == "Unified Spam" ? @image-url("../icons/lucide/filled/alert.svg")
@@ -367,6 +374,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         row-height: root.touch-row;
                         label: MailboxWords.name(MailboxRole.snoozed);
                         scope: "Snoozed";
+                        view: entry.view;
                         icon: @image-url("../icons/lucide/filled/alarm-clock.svg");
                         selected: root.selected-scope == "Snoozed";
                         sidebar-background: root.background-color;
@@ -386,6 +394,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         row-height: root.touch-row;
                         label: MailboxWords.name(MailboxRole.scheduled);
                         scope: "Scheduled";
+                        view: entry.view;
                         icon: @image-url("../icons/lucide/filled/clock.svg");
                         selected: root.selected-scope == "Scheduled";
                         sidebar-background: root.background-color;
@@ -413,6 +422,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         icon: @image-url("../icons/lucide/filled/tag.svg");
                         icon-color: root.monochrome-icons ? root.body-color : MailIconPalette.inbox;
                         open: entry.open;
+                        opens-on-drag: true;
                         toggled(open) => { root.toggle-section(entry.key, open); }
                     }
 
@@ -507,6 +517,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         icon: @image-url("../icons/lucide/filled/tag.svg");
                         icon-color: root.monochrome-icons ? root.body-color : MailIconPalette.folders;
                         open: entry.open;
+                        opens-on-drag: true;
                         toggled(open) => { root.toggle-section(entry.key, open); }
                     }
 
@@ -630,11 +641,14 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         // Mail on this device has no server or settings page.
                         account-menu: !self.local;
                         can-check-mail: !root.sync-in-progress;
+                        can-add-shared-mailbox: entry.mailbox.opens_shared_mailboxes;
                         status: entry.mailbox.status;
                         touch-mode: root.touch-mode;
+                        opens-on-drag: true;
                         toggled(open) => { root.toggle-section(entry.key, open); }
                         check-mail => { root.sync-account(entry.mailbox.account_id); }
                         account-settings => { root.account-settings(entry.mailbox.account_id); }
+                        add-shared-mailbox => { root.add-shared-mailbox(entry.mailbox.account_id); }
                         sign-in => { root.sign-in-account(entry.mailbox.account_id); }
                     }
 
@@ -671,6 +685,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                             && entry.mailbox.role != MailboxRole.drafts)
                             || entry.mailbox.role == MailboxRole.starred);
                         mail-drop-copies: entry.mailbox.role == MailboxRole.starred;
+                        view: entry.view;
                         left-padding: SidebarStyle.icon-left + entry.mailbox.depth * SidebarStyle.branch-indent;
                         icon: entry.mailbox.role == MailboxRole.inbox ? @image-url("../icons/lucide/filled/inbox-flectar.svg")
                             : entry.mailbox.role == MailboxRole.starred ? @image-url("../icons/lucide/filled/star.svg")
@@ -698,6 +713,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                             : entry.mailbox.has_custom_color ? entry.mailbox.color
                             : MailIconPalette.folders;
                         mark-all-read(scope, name) => { root.request-mark-all-read(scope, name); }
+                        opens-on-drag: true;
                         clicked(scope) => {
                             if (entry.mailbox.is_selectable || entry.mailbox.role != MailboxRole.none) {
                                 root.select-scope(scope);
@@ -707,7 +723,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         }
                         toggled(folder-id, expanded) => { root.toggle-folder(folder-id, expanded); }
                         new-subfolder(account-id, folder-id, name) => {
-                            root.request-create-folder(account-id, folder-id, name);
+                            root.request-create-folder(account-id, folder-id, name, "");
                         }
                         rename-folder(folder-id, name) => { root.request-rename-folder(folder-id, name); }
                         delete-folder(folder-id, name) => { root.request-delete-folder(folder-id, name); }
@@ -731,6 +747,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         icon: @image-url("../icons/lucide/filled/tag.svg");
                         icon-color: root.monochrome-icons ? root.body-color : MailIconPalette.folders;
                         open: entry.open;
+                        opens-on-drag: true;
                         toggled(open) => { root.toggle-section(entry.key, open); }
                     }
 
@@ -773,6 +790,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                             ? (root.selected-scope == "AccountLabel:" + entry.label.id ? root.accent-color : root.muted-color)
                             : entry.label.color;
                         mark-all-read(scope, name) => { root.request-mark-all-read(scope, name); }
+                        opens-on-drag: true;
                         clicked(scope) => { root.select-scope(scope); }
                         toggled(label-id, expanded) => { root.toggle-section(entry.key, expanded); }
                         new-child-label(account-id, label-id, path, account) => {
@@ -785,8 +803,8 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         set-label-listed(id, listed) => { root.request-set-label-listed(id, listed); }
                     }
 
-                    // The labels Gmail's label list doesn't show open between
-                    // More and Less, as in Gmail (#253).
+                    // The labels Gmail's label list doesn't show open below
+                    // More, which turns into Less, as in Gmail (#253).
                     if entry.kind == SidebarRowKind.account-labels-more: SidebarItem {
                         x: 0px;
                         interactive: entry.show_row;
@@ -794,7 +812,9 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         width: parent.width;
                         row-height: root.touch-row;
                         label: entry.open ? @tr("Less") : @tr("More");
-                        accessible-name: entry.open ? @tr("Show fewer labels") : @tr("Show more labels");
+                        row-description: @tr("Labels Gmail's label list doesn't show");
+                        disclosure: true;
+                        disclosure-open: entry.open;
                         scope: "";
                         left-padding: SidebarStyle.icon-left + SidebarStyle.branch-indent;
                         icon: entry.open ? @image-url("../icons/lucide/outline/chevron-up.svg") : @image-url("../icons/lucide/outline/chevron-down.svg");
@@ -804,6 +824,31 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         body-color: root.body-color;
                         muted-color: root.muted-color;
                         icon-color: root.muted-color;
+                        opens-on-drag: true;
+                        clicked(scope) => { root.toggle-section(entry.key, !entry.open); }
+                    }
+
+                    // The mailboxes chosen to wait under More open below it,
+                    // as in Gmail and Proton Mail (#665).
+                    if entry.kind == SidebarRowKind.mailboxes-more: SidebarItem {
+                        x: 0px;
+                        interactive: entry.show_row;
+                        y: 0px;
+                        width: parent.width;
+                        row-height: root.touch-row;
+                        label: entry.open ? @tr("Less") : @tr("More");
+                        row-description: @tr("Mailboxes kept under More");
+                        disclosure: true;
+                        disclosure-open: entry.open;
+                        scope: "";
+                        icon: entry.open ? @image-url("../icons/lucide/outline/chevron-up.svg") : @image-url("../icons/lucide/outline/chevron-down.svg");
+                        sidebar-background: root.background-color;
+                        selection-background: root.selection-background;
+                        accent-color: root.accent-color;
+                        body-color: root.body-color;
+                        muted-color: root.muted-color;
+                        icon-color: root.muted-color;
+                        opens-on-drag: true;
                         clicked(scope) => { root.toggle-section(entry.key, !entry.open); }
                     }
 
@@ -822,7 +867,7 @@ export component MailSidebar inherits CollapsibleWorkspaceSidebar {
                         body-color: root.body-color;
                         muted-color: root.muted-color;
                         icon-color: root.muted-color;
-                        clicked(scope) => { root.request-create-folder(entry.mailbox.account_id, -1, ""); }
+                        clicked(scope) => { root.request-create-folder(entry.mailbox.account_id, -1, "", entry.mailbox.context); }
                     }
 
                     if entry.kind == SidebarRowKind.new-label: SidebarItem {

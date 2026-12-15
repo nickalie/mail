@@ -1,7 +1,7 @@
 use crate::favicon::domain_from_address;
 use crate::mail_scope::{LabelKind, Scope, StandardMailbox};
 use flectar_mail_core::{
-    Core,
+    Core, ReminderChoice,
     config::Paths,
     events::CoreEvent,
     models::{
@@ -9,9 +9,9 @@ use flectar_mail_core::{
         Address, BlockOffer, BlockResult, CalendarConnection, CalendarEvent, CancelledSend,
         CardDavConnection, ConnectCaldavArgs, ConnectCardDavArgs, ContactRecordCursor,
         ContactRecordPage, CreateEventArgs, CustomTheme, DraftAttachmentIn, FolderInfo,
-        ForwardedMessage, Importance, InvitationCard, Label, ListOrder, ListOwner, MailGrouping,
-        MailHistory, MailProfile, MailProtocol, MailRule, MailboxBadgeCounts, MessageCursor,
-        MessageDetail, MessageSearchCursor, MessageSummary, PerformActionArgs,
+        ForwardedMessage, Importance, InvitationCard, KeptForSending, Label, ListOrder, ListOwner,
+        MailGrouping, MailHistory, MailProfile, MailProtocol, MailRule, MailboxBadgeCounts,
+        MessageCursor, MessageDetail, MessageSearchCursor, MessageSummary, PerformActionArgs,
         PortableAccountConfig, Provider, QueueSendArgs, QueueSendResult, RsvpEventArgs,
         SaveDraftArgs, ScheduledSend, SearchCursor, SenderIdentity, ServerRules, ServerRulesAnswer,
         ServerSearchCursor, Settings, Snippet, ThreadCursor, ThreadSummary, UnsubscribeOffer,
@@ -21,6 +21,7 @@ use flectar_mail_core::{
 #[cfg(test)]
 use pulldown_cmark::{Event, Tag, TagEnd};
 use pulldown_cmark::{Options, Parser, html};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,6 +91,9 @@ pub struct MailMessage {
     /// Its send may have gone out: the mail server never confirmed it, so
     /// it isn't sent again by itself.
     pub send_uncertain: bool,
+    /// Its send was tried and is tried again by itself, as after a sign-in
+    /// the server refused: `send_error` says why it hasn't gone out yet.
+    pub send_waiting: bool,
     /// When the user asked to be reminded unless someone replies.
     pub reply_reminder_at: Option<i64>,
     /// That time came with no reply.
@@ -143,6 +147,10 @@ pub struct MailMessage {
     /// list; `attachments` holds the open message's files.
     pub first_attachment: Option<flectar_mail_core::models::AttachmentMeta>,
     pub attachment_total: i64,
+    /// The reader's conversation, listed on its own after rows that are not
+    /// loaded: mail that arrived since pushed it further down than a refresh
+    /// reads. Only the list's last row is ever this.
+    pub detached: bool,
 }
 
 impl MailMessage {
@@ -167,6 +175,7 @@ impl MailMessage {
             send_at: None,
             send_error: None,
             send_uncertain: false,
+            send_waiting: false,
             reply_reminder_at: None,
             reply_reminder_due: false,
             to: email.to.to_owned(),
@@ -197,6 +206,7 @@ impl MailMessage {
             account_uses_labels: false,
             first_attachment: None,
             attachment_total: 0,
+            detached: false,
         }
     }
 }
@@ -296,6 +306,20 @@ pub struct MailPage {
     pub next_cursor: Option<MailCursor>,
     pub account_count: usize,
     pub unified_mailboxes: Vec<MailboxEntry>,
+    /// The reader's conversation, when a refresh looked for it past these
+    /// rows: see [`CoreMailSource::refresh_page`]. In a box, since a row is
+    /// several times the size of the rest of a page and few pages have one.
+    pub open_row: Option<Box<OpenRow>>,
+}
+
+/// The reader's conversation as a refresh found it, when the rows it read
+/// leave it out and more rows follow them.
+#[derive(Clone, Debug)]
+pub struct OpenRow {
+    pub id: i32,
+    /// Its row as the list has it now, or None once the list no longer has
+    /// it.
+    pub row: Option<MailMessage>,
 }
 
 /// What a search of the servers found, for the mail list.
@@ -363,8 +387,12 @@ pub struct MailMetadata {
     pub mailboxes: Vec<MailboxEntry>,
     pub unified_mailboxes: Vec<MailboxEntry>,
     pub sidebar_badges: SidebarBadges,
+    /// The built-in mailboxes of the shown accounts that hold mail, for the
+    /// sidebar's "If not empty" (#665).
+    pub non_empty_views: crate::sidebar_views::NonEmptyViews,
     pub saved_searches: Vec<SavedSearchEntry>,
-    /// The account of local mail, which an import creates.
+    /// The account of local mail, which an import or its first folder
+    /// creates.
     pub local_mail: Option<i64>,
     /// Unread mail of `scope` older than the mail history this device
     /// keeps, which only the server has.
@@ -390,6 +418,9 @@ struct PageLoadContext<'a> {
     /// ones shown. The page still lists them in the list's order.
     backward: bool,
     include_counts: bool,
+    /// The reader's conversation, which a refresh looks for when its rows
+    /// leave it out.
+    open: Option<i32>,
     /// The accounts and folders the mail view shows.
     accounts: &'a [Account],
     folders: &'a [FolderInfo],
@@ -399,6 +430,30 @@ struct PageLoadContext<'a> {
     profile: Option<&'a [i64]>,
     /// Every connected account, shown or not.
     account_count: usize,
+}
+
+/// What a page read is for.
+#[derive(Clone, Copy)]
+enum PageRead {
+    /// The rows from the cursor on, with the sidebar's counts when asked.
+    Rows { include_counts: bool },
+    /// The rows before the cursor, toward the list's start.
+    Earlier,
+    /// The rows from the cursor on, and the reader's conversation `open`
+    /// when they leave it out.
+    Refresh { open: Option<i32> },
+}
+
+/// The mailbox or search a page's rows are of.
+#[derive(Clone, Copy)]
+struct ListRead<'a> {
+    grouping: MailGrouping,
+    resolved: &'a ScopeResolution,
+    /// The profile's accounts, for a list that covers them all.
+    profile_accounts: Option<&'a [i64]>,
+    query: &'a str,
+    accounts: &'a [Account],
+    sends: &'a [ScheduledSend],
 }
 
 /// Whether the mail view shows `account_id`: every account does unless a
@@ -459,6 +514,10 @@ pub fn preview_document(preview: &str) -> String {
         crate::email_document::escape(&display_preview(preview))
     )
 }
+
+/// How long a refresh the user asked for waits for the servers, as the core
+/// waits for an Inbox. Changes that come later still show.
+const REFRESH_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Thin native host adapter over the existing offline-first mail core.
 /// Authentication, synchronization, persistence, folder discovery, draft
@@ -726,8 +785,14 @@ impl CoreMailSource {
         limit: i64,
         include_counts: bool,
     ) -> Result<MailPage, String> {
-        self.read_page(scope, query, cursor, limit, include_counts, false)
-            .await
+        self.read_page(
+            scope,
+            query,
+            cursor,
+            limit,
+            PageRead::Rows { include_counts },
+        )
+        .await
     }
 
     /// The rows of `scope` before the shown ones, which start with the row
@@ -740,7 +805,7 @@ impl CoreMailSource {
         first: MailCursor,
         limit: i64,
     ) -> Result<MailPage, String> {
-        self.read_page(scope, "", Some(first), limit, false, true)
+        self.read_page(scope, "", Some(first), limit, PageRead::Earlier)
             .await
     }
 
@@ -762,15 +827,35 @@ impl CoreMailSource {
         self.load_page(scope, "", start, limit, false).await
     }
 
+    /// The rows a refresh reads, as [`Self::load_page`] gives them. When they
+    /// leave out `open`, the reader's conversation, and more rows follow, it
+    /// also looks for that conversation: mail that arrived since may have
+    /// pushed its row further down, and then it has not left the list.
+    pub async fn refresh_page(
+        &self,
+        scope: Scope,
+        query: &str,
+        cursor: Option<MailCursor>,
+        limit: i64,
+        open: Option<i32>,
+    ) -> Result<MailPage, String> {
+        self.read_page(scope, query, cursor, limit, PageRead::Refresh { open })
+            .await
+    }
+
     async fn read_page(
         &self,
         scope: Scope,
         query: &str,
         cursor: Option<MailCursor>,
         limit: i64,
-        include_counts: bool,
-        backward: bool,
+        read: PageRead,
     ) -> Result<MailPage, String> {
+        let (include_counts, backward, open) = match read {
+            PageRead::Rows { include_counts } => (include_counts, false, None),
+            PageRead::Earlier => (false, true, None),
+            PageRead::Refresh { open } => (false, false, open),
+        };
         let revision = self.account_revision();
         let profile = self.profile_accounts();
         let mut accounts = self
@@ -794,6 +879,7 @@ impl CoreMailSource {
             limit,
             backward,
             include_counts,
+            open,
             accounts: &accounts,
             folders: &folders,
             local_mail,
@@ -888,6 +974,7 @@ impl CoreMailSource {
                         limit,
                         backward: false,
                         include_counts: false,
+                        open: None,
                         accounts: &shown,
                         folders: &folders,
                         local_mail,
@@ -1057,6 +1144,7 @@ impl CoreMailSource {
             mailboxes: mailbox_entries_with_counts(accounts, folders, local_mail, &badges),
             unified_mailboxes: unified_mailbox_entries(&badges),
             sidebar_badges: sidebar_badges(&badges),
+            non_empty_views: crate::sidebar_views::NonEmptyViews::of(&badges),
             local_mail,
             server_only_unread,
         })
@@ -1073,6 +1161,7 @@ impl CoreMailSource {
             limit,
             backward,
             include_counts,
+            open,
             accounts,
             folders,
             local_mail,
@@ -1128,43 +1217,186 @@ impl CoreMailSource {
         } else {
             Vec::new()
         };
-        if self.grouping() == MailGrouping::Messages {
-            let (rows, next_cursor) = self
-                .load_message_rows(
-                    &resolved,
-                    profile_accounts,
-                    query,
-                    cursor,
-                    limit,
-                    read_order,
-                )
-                .await?;
-            let mut messages = rows
-                .into_iter()
-                .filter_map(|row| {
-                    message_summary_to_message(row, accounts, resolved.title.as_str())
-                })
-                .map(|message| shown_times(message, resolved.view, &sends))
-                .collect::<Vec<_>>();
-            if backward {
-                messages.reverse();
-            }
-            return Ok(MailPage {
-                account_revision: self.account_revision(),
-                order,
-                start,
-                messages,
-                labels,
-                mailboxes,
-                next_cursor,
-                account_count,
-                unified_mailboxes: metadata
-                    .map(|metadata| metadata.unified_mailboxes)
-                    .unwrap_or_default(),
-            });
+        let list = ListRead {
+            grouping: self.grouping(),
+            resolved: &resolved,
+            profile_accounts,
+            query,
+            accounts,
+            sends: &sends,
+        };
+        let (mut messages, next_cursor) = self.list_rows(list, cursor, limit, read_order).await?;
+        if backward {
+            messages.reverse();
         }
+        // Mail that arrives pushes the reader's conversation down the list,
+        // past these rows when there is much of it. Then it is missing from
+        // them without having left the list, which only the store can say.
+        let open_row = match (open, next_cursor) {
+            (Some(id), Some(next)) if !messages.iter().any(|row| row.id == id) => {
+                Some(self.open_row(list, order, next, id).await?)
+            }
+            _ => None,
+        };
 
-        let (threads, next_cursor) = if query.trim().is_empty() {
+        Ok(MailPage {
+            account_revision: self.account_revision(),
+            order,
+            start,
+            messages,
+            labels,
+            mailboxes,
+            next_cursor,
+            account_count,
+            unified_mailboxes: metadata
+                .map(|metadata| metadata.unified_mailboxes)
+                .unwrap_or_default(),
+            open_row,
+        })
+    }
+
+    /// One page of a list's rows from `cursor` on in `order`, and where the
+    /// next page starts.
+    async fn list_rows(
+        &self,
+        list: ListRead<'_>,
+        cursor: Option<MailCursor>,
+        limit: i64,
+        order: ListOrder,
+    ) -> Result<(Vec<MailMessage>, Option<MailCursor>), String> {
+        let ListRead {
+            grouping,
+            resolved,
+            profile_accounts,
+            query,
+            accounts,
+            sends,
+        } = list;
+        let title = resolved.title.as_str();
+        let (rows, next_cursor): (Vec<MailMessage>, _) = match grouping {
+            MailGrouping::Messages => {
+                let (rows, next_cursor) = self
+                    .load_message_rows(resolved, profile_accounts, query, cursor, limit, order)
+                    .await?;
+                let rows = rows
+                    .into_iter()
+                    .filter_map(|row| message_summary_to_message(row, accounts, title))
+                    .collect();
+                (rows, next_cursor)
+            }
+            MailGrouping::Conversations => {
+                let (threads, next_cursor) = self
+                    .load_thread_rows(resolved, profile_accounts, query, cursor, limit, order)
+                    .await?;
+                let rows = threads
+                    .into_iter()
+                    .filter_map(|thread| summary_to_message(thread, accounts, title))
+                    .collect();
+                (rows, next_cursor)
+            }
+        };
+        let rows = rows
+            .into_iter()
+            .map(|message| shown_times(message, resolved.view, sends))
+            .collect();
+        Ok((rows, next_cursor))
+    }
+
+    /// The reader's conversation `id` as [`Self::listed_row`] finds it.
+    ///
+    /// Few refreshes look, and a row is large. Inline, the look and its row
+    /// made every page's read bigger, in its stack frames as in its future.
+    /// So both go in boxes of their own, made here and not in that read,
+    /// which holds only a pointer to them.
+    #[inline(never)]
+    fn open_row<'a>(
+        &'a self,
+        list: ListRead<'a>,
+        order: ListOrder,
+        next: MailCursor,
+        id: i32,
+    ) -> Pin<Box<dyn Future<Output = Result<Box<OpenRow>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let row = self.listed_row(list, order, next, id).await?;
+            Ok(Box::new(OpenRow { id, row }))
+        })
+    }
+
+    /// Row `id` as the list has it now, wherever in the list that is, or
+    /// None when the list no longer has it. `next` is where the list's rows
+    /// go on.
+    async fn listed_row(
+        &self,
+        list: ListRead<'_>,
+        order: ListOrder,
+        next: MailCursor,
+        id: i32,
+    ) -> Result<Option<MailMessage>, String> {
+        let relaxed = match next {
+            MailCursor::Search(cursor) => cursor.relaxed,
+            MailCursor::MessageSearch(cursor) => cursor.relaxed,
+            MailCursor::Thread(_) | MailCursor::Message(_) => {
+                // Mail that arrives in the conversation between the two
+                // reads moves it, so a look that misses it is made again from
+                // where it is by then. A few times at most, were it to keep
+                // moving.
+                let mut missed_at = None;
+                for _ in 0..3 {
+                    let time = self
+                        .core
+                        .row_time(list.grouping, i64::from(id))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    // Gone, or still where the last look missed it.
+                    let Some(time) = time.filter(|time| missed_at != Some(*time)) else {
+                        break;
+                    };
+                    // A mailbox from that row on starts with it, if it has it.
+                    let start = cursor_before(list.grouping, time, i64::from(id), order);
+                    let (rows, _) = self.list_rows(list, Some(start), 1, order).await?;
+                    if let Some(row) = rows.into_iter().next().filter(|row| row.id == id) {
+                        return Ok(Some(row));
+                    }
+                    missed_at = Some(time);
+                }
+                return Ok(None);
+            }
+        };
+        // A search lists a row for as long as it matches.
+        let query = list.query.trim().to_owned();
+        let (account_id, account_ids) = match list.profile_accounts {
+            Some(accounts) => (None, Some(accounts.to_vec())),
+            None => (list.resolved.account_id, None),
+        };
+        let title = list.resolved.title.as_str();
+        let row = match list.grouping {
+            MailGrouping::Conversations => self
+                .core
+                .search_thread_row(query, account_id, account_ids, i64::from(id), relaxed)
+                .await
+                .map_err(|error| error.to_string())?
+                .and_then(|thread| summary_to_message(thread, list.accounts, title)),
+            MailGrouping::Messages => self
+                .core
+                .search_message_row(query, account_id, account_ids, i64::from(id), relaxed)
+                .await
+                .map_err(|error| error.to_string())?
+                .and_then(|message| message_summary_to_message(message, list.accounts, title)),
+        };
+        Ok(row.map(|message| shown_times(message, list.resolved.view, list.sends)))
+    }
+
+    /// One page of the mailbox or search as conversations.
+    async fn load_thread_rows(
+        &self,
+        resolved: &ScopeResolution,
+        profile_accounts: Option<&[i64]>,
+        query: &str,
+        cursor: Option<MailCursor>,
+        limit: i64,
+        order: ListOrder,
+    ) -> Result<(Vec<ThreadSummary>, Option<MailCursor>), String> {
+        Ok(if query.trim().is_empty() {
             let cursor = match cursor {
                 None => None,
                 Some(MailCursor::Thread(cursor)) => Some(cursor),
@@ -1173,7 +1405,7 @@ impl CoreMailSource {
             let page = flectar_mail_core::ThreadPageRequest {
                 cursor,
                 limit,
-                order: read_order,
+                order,
             };
             let page = match profile_accounts {
                 Some(accounts) => {
@@ -1232,29 +1464,6 @@ impl CoreMailSource {
             }
             .map_err(|error| error.to_string())?;
             (page.threads, page.next_cursor.map(MailCursor::Search))
-        };
-
-        let mut messages = threads
-            .into_iter()
-            .filter_map(|thread| summary_to_message(thread, accounts, resolved.title.as_str()))
-            .map(|message| shown_times(message, resolved.view, &sends))
-            .collect::<Vec<_>>();
-        if backward {
-            messages.reverse();
-        }
-
-        Ok(MailPage {
-            account_revision: self.account_revision(),
-            order,
-            start,
-            messages,
-            labels,
-            mailboxes,
-            next_cursor,
-            account_count,
-            unified_mailboxes: metadata
-                .map(|metadata| metadata.unified_mailboxes)
-                .unwrap_or_default(),
         })
     }
 
@@ -1428,14 +1637,22 @@ impl CoreMailSource {
             self.answering_account(message).await?;
         // The original's own images come inline, fetched now if they weren't
         // yet: the thread leaves those still downloading as cid: links, which
-        // a reply or forward could not carry.
-        let html_body =
-            match tokio::time::timeout(COMPOSE_IMAGES_WAIT, self.core.get_body(message.id)).await {
-                Ok(Ok(detail)) => detail.html_body,
-                _ => None,
-            }
-            .or_else(|| message.html_body.clone())
-            .filter(|html| !html.trim().is_empty());
+        // a reply or forward could not carry. Its files are those the HTML
+        // it carries doesn't show, whatever their disposition says.
+        let (html_body, attachments) = match tokio::time::timeout(
+            COMPOSE_IMAGES_WAIT,
+            self.core.get_body_for_compose(message.id),
+        )
+        .await
+        {
+            Ok(Ok(detail)) if detail.html_body.is_some() => (detail.html_body, detail.attachments),
+            _ => (message.html_body.clone(), message.attachments.clone()),
+        };
+        let html_body = html_body.filter(|html| !html.trim().is_empty());
+        let attachments = attachments
+            .into_iter()
+            .filter(|attachment| html_body.is_none() || !attachment.in_body)
+            .collect();
 
         Ok(ComposeSource {
             message_id: message.id,
@@ -1454,13 +1671,7 @@ impl CoreMailSource {
                 .filter(|body| !body.trim().is_empty())
                 .unwrap_or_else(|| message.snippet.clone()),
             html_body,
-            // Images shown in the text are part of it, not files.
-            attachments: message
-                .attachments
-                .iter()
-                .filter(|attachment| !attachment.is_inline)
-                .cloned()
-                .collect(),
+            attachments,
         })
     }
 
@@ -1813,16 +2024,8 @@ impl CoreMailSource {
     }
 
     pub async fn set_load_remote_images(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self
-            .core
-            .get_settings()
+        self.update_settings(move |settings| settings.load_remote_images = enabled)
             .await
-            .map_err(|error| error.to_string())?;
-        settings.load_remote_images = enabled;
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn load_accounts(&self) -> Result<Vec<Account>, String> {
@@ -1840,6 +2043,15 @@ impl CoreMailSource {
     ) -> Result<(), String> {
         self.core
             .create_folder(account_id, parent_folder_id, name)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Create a folder at the top of the mail kept on this device, which
+    /// starts with it when there's none yet (#590). Returns the folder's id.
+    pub async fn create_device_folder(&self, name: String) -> Result<i64, String> {
+        self.core
+            .create_device_folder(name)
             .await
             .map_err(|error| error.to_string())
     }
@@ -1947,13 +2159,6 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
-    pub async fn save_settings(&self, settings: Settings) -> Result<(), String> {
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
     pub async fn delete_all_local_data(&self) -> Result<(), String> {
         self.core
             .delete_all_local_data()
@@ -1989,42 +2194,55 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
+    /// Change the saved settings in one write, so a save made meanwhile,
+    /// such as preferences from another device, isn't undone by an older
+    /// copy (#642).
+    pub async fn update_settings(
+        &self,
+        change: impl FnOnce(&mut Settings) + Send + 'static,
+    ) -> Result<(), String> {
+        self.core
+            .update_settings(change)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn set_notification_settings(
         &self,
         notifications_enabled: bool,
         sound_enabled: bool,
         notification_scope: &str,
     ) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.notifications_enabled = notifications_enabled;
-        settings.sound_enabled = sound_enabled;
-        settings.notification_scope = match notification_scope {
+        let notification_scope = match notification_scope {
             "all" => "all",
             _ => "important",
-        }
-        .to_owned();
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
+        };
+        self.update_settings(move |settings| {
+            settings.notifications_enabled = notifications_enabled;
+            settings.sound_enabled = sound_enabled;
+            settings.notification_scope = notification_scope.to_owned();
+        })
+        .await
     }
 
     pub async fn set_unread_badge(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.unread_badge_enabled = enabled;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.unread_badge_enabled = enabled)
             .await
-            .map_err(|error| error.to_string())
+    }
+
+    pub async fn set_remove_link_tracking(&self, enabled: bool) -> Result<(), String> {
+        self.update_settings(move |settings| settings.remove_link_tracking = enabled)
+            .await
+    }
+
+    pub async fn set_single_key_shortcuts(&self, enabled: bool) -> Result<(), String> {
+        self.update_settings(move |settings| settings.single_key_shortcuts = enabled)
+            .await
     }
 
     pub async fn set_check_for_updates(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.check_for_updates = enabled;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.check_for_updates = enabled)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_sync_interval_minutes(&self, minutes: i64) -> Result<(), String> {
@@ -2155,33 +2373,21 @@ impl CoreMailSource {
         &self,
         choice: flectar_mail_core::models::MarkRead,
     ) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.mark_read = choice;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.mark_read = choice)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_message_view(
         &self,
         view: flectar_mail_core::models::MessageView,
     ) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.message_view = view;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.message_view = view)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_plain_text_fixed_width(&self, fixed_width: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.plain_text_fixed_width = fixed_width;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.plain_text_fixed_width = fixed_width)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_contact_discovery_settings(
@@ -2191,15 +2397,13 @@ impl CoreMailSource {
         suggest_all_accounts: bool,
         suggest_learned: bool,
     ) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.collect_outgoing_contacts = collect_outgoing;
-        settings.collect_incoming_contacts = collect_incoming;
-        settings.contact_suggest_all_accounts = suggest_all_accounts;
-        settings.suggest_learned_contacts = suggest_learned;
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
+        self.update_settings(move |settings| {
+            settings.collect_outgoing_contacts = collect_outgoing;
+            settings.collect_incoming_contacts = collect_incoming;
+            settings.contact_suggest_all_accounts = suggest_all_accounts;
+            settings.suggest_learned_contacts = suggest_learned;
+        })
+        .await
     }
 
     pub async fn clear_contact_suggestions(&self) -> Result<usize, String> {
@@ -2210,30 +2414,23 @@ impl CoreMailSource {
     }
 
     pub async fn set_theme(&self, theme: &str) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.theme = match theme {
+        let theme = match theme {
             "dark" => "carbon",
             "light" => "snow",
             _ => "system",
-        }
-        .to_owned();
-        self.core
-            .set_settings(settings)
+        };
+        self.update_settings(move |settings| settings.theme = theme.to_owned())
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_theme_preset(&self, preset: &str) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.theme_preset = match preset {
+        let preset = match preset {
             "teal" | "green" | "purple" | "custom" => preset,
             _ => "default",
         }
         .to_owned();
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.theme_preset = preset)
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// Stores the directory desktop save dialogs open in. The path is not
@@ -2242,23 +2439,16 @@ impl CoreMailSource {
     /// of failing.
     #[cfg(desktop)]
     pub async fn set_download_directory(&self, directory: &str) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.download_directory = directory.trim().to_owned();
-        self.core
-            .set_settings(settings)
+        let directory = directory.trim().to_owned();
+        self.update_settings(move |settings| settings.download_directory = directory)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_message_appearance(&self, preference: &str) -> Result<(), String> {
         let preference = flectar_mail_core::models::MessageAppearance::parse(preference)
             .ok_or("Unknown message appearance")?;
-        let mut settings = self.load_settings().await?;
-        settings.message_appearance = preference;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.message_appearance = preference)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn answer_read_receipt(
@@ -2275,45 +2465,29 @@ impl CoreMailSource {
     pub async fn set_read_receipts(&self, policy: &str) -> Result<(), String> {
         let policy = flectar_mail_core::models::ReadReceiptPolicy::parse(policy)
             .ok_or("Unknown read receipt preference")?;
-        let mut settings = self.load_settings().await?;
-        settings.read_receipts = policy;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.read_receipts = policy)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_interface_text_size(&self, size: &str) -> Result<(), String> {
         let size = flectar_mail_core::models::InterfaceTextSize::parse(size)
             .ok_or("Unknown interface text size")?;
-        let mut settings = self.load_settings().await?;
-        settings.interface_text_size = size;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.interface_text_size = size)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_corners(&self, corners: &str) -> Result<(), String> {
         let corners =
             flectar_mail_core::models::Corners::parse(corners).ok_or("Unknown corners")?;
-        let mut settings = self.load_settings().await?;
-        settings.corners = corners;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.corners = corners)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_reduce_motion(&self, preference: &str) -> Result<(), String> {
         let preference = flectar_mail_core::models::ReduceMotion::parse(preference)
             .ok_or("Unknown reduce motion preference")?;
-        let mut settings = self.load_settings().await?;
-        settings.reduce_motion = preference;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.reduce_motion = preference)
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// Which invitations found in mail join the calendar before an answer:
@@ -2321,60 +2495,59 @@ impl CoreMailSource {
     pub async fn set_add_invitations(&self, choice: &str) -> Result<(), String> {
         let choice = flectar_mail_core::models::AddInvitations::parse(choice)
             .ok_or("Unknown invitations choice")?;
-        let mut settings = self.load_settings().await?;
-        settings.add_invitations = choice;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.add_invitations = choice)
             .await
-            .map_err(|error| error.to_string())
+    }
+
+    /// Keep this device's reminder settings. Turning the sound back on
+    /// keeps a sound already chosen.
+    pub async fn set_event_reminders(
+        &self,
+        enabled: bool,
+        defaults: Vec<i64>,
+        snooze_minutes: i64,
+        sound: bool,
+    ) -> Result<(), String> {
+        self.update_settings(move |settings| {
+            settings.event_reminders = enabled;
+            settings.default_reminders = defaults;
+            settings.reminder_snooze_minutes = snooze_minutes;
+            if !sound {
+                settings.reminder_sound = "none".into();
+            } else if settings.reminder_sound == "none" {
+                settings.reminder_sound.clear();
+            }
+        })
+        .await
     }
 
     pub async fn set_custom_theme(&self, custom_theme: CustomTheme) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.custom_theme = custom_theme;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.custom_theme = custom_theme)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_language(&self, language: &str) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.language = crate::normalized_language_preference(language).to_owned();
-        self.core
-            .set_settings(settings)
+        let language = crate::normalized_language_preference(language).to_owned();
+        self.update_settings(move |settings| settings.language = language)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_app_icon(
         &self,
         icon: flectar_mail_core::models::AppIcon,
     ) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.app_icon = icon;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.app_icon = icon)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_monochrome_sidebar_icons(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.monochrome_sidebar_icons = enabled;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.monochrome_sidebar_icons = enabled)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_show_avatars(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.show_avatars = enabled;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.show_avatars = enabled)
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// How tightly the mail list packs its rows, and how many lines of each
@@ -2384,13 +2557,12 @@ impl CoreMailSource {
         density: flectar_mail_core::models::ListDensity,
         preview_lines: u8,
     ) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.list_density = density;
-        settings.preview_lines = preview_lines.min(flectar_mail_core::models::MAX_PREVIEW_LINES);
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
+        self.update_settings(move |settings| {
+            settings.list_density = density;
+            settings.preview_lines =
+                preview_lines.min(flectar_mail_core::models::MAX_PREVIEW_LINES);
+        })
+        .await
     }
 
     pub async fn set_spelling(
@@ -2398,60 +2570,38 @@ impl CoreMailSource {
         enabled: bool,
         languages: Option<Vec<String>>,
     ) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.spelling_enabled = enabled;
-        settings.spelling_languages = languages;
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
+        self.update_settings(move |settings| {
+            settings.spelling_enabled = enabled;
+            settings.spelling_languages = languages;
+        })
+        .await
     }
 
     pub async fn set_show_tabs(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.show_tabs = enabled;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.show_tabs = enabled)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_compose_in_window(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.compose_in_window = enabled;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.compose_in_window = enabled)
             .await
-            .map_err(|error| error.to_string())
     }
 
     /// Start new mail from `account` on this device, or from the account the mail view
     /// shows when there is none (#571).
     pub async fn set_new_mail_account(&self, account: Option<i64>) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.new_mail_account = account;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.new_mail_account = account)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_conversation_view(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.conversation_view = enabled;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.conversation_view = enabled)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_keep_messages_open(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.keep_messages_open = enabled;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.keep_messages_open = enabled)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn set_group_mail_by_date(&self, enabled: bool) -> Result<(), String> {
@@ -2471,26 +2621,30 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
-    pub async fn set_workspace_layout(&self, layout: &str) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.workspace_layout = match layout {
-            "minimal" => "minimal",
-            _ => "default",
-        }
-        .to_owned();
+    pub async fn set_first_weekday(
+        &self,
+        first_weekday: flectar_mail_core::models::FirstWeekday,
+    ) -> Result<(), String> {
         self.core
-            .set_settings(settings)
+            .set_first_weekday(first_weekday)
             .await
             .map_err(|error| error.to_string())
     }
 
-    pub async fn set_workspace_list_pane_width(&self, width: i64) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.workspace_list_pane_width = normalized_workspace_list_pane_width(width);
-        self.core
-            .set_settings(settings)
+    pub async fn set_workspace_layout(&self, layout: &str) -> Result<(), String> {
+        let layout = match layout {
+            "minimal" => "minimal",
+            _ => "default",
+        };
+        self.update_settings(move |settings| settings.workspace_layout = layout.to_owned())
             .await
-            .map_err(|error| error.to_string())
+    }
+
+    pub async fn set_workspace_list_pane_width(&self, width: i64) -> Result<(), String> {
+        self.update_settings(move |settings| {
+            settings.workspace_list_pane_width = normalized_workspace_list_pane_width(width)
+        })
+        .await
     }
 
     pub async fn save_mail_profile(
@@ -2551,22 +2705,24 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
-    pub async fn set_close_to_tray(&self, enabled: bool) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.close_to_tray = enabled;
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
+    pub async fn set_tray_settings(
+        &self,
+        show_icon: bool,
+        close_to_tray: bool,
+        start_minimized: bool,
+    ) -> Result<(), String> {
+        self.update_settings(move |settings| {
+            settings.show_tray_icon = show_icon;
+            settings.close_to_tray = close_to_tray;
+            settings.start_minimized = Some(start_minimized);
+        })
+        .await
     }
 
     pub async fn set_window_frame(&self, frame: &str) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.window_frame = frame.to_owned();
-        self.core
-            .set_settings(settings)
+        let frame = frame.to_owned();
+        self.update_settings(move |settings| settings.window_frame = frame)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn reorder_account(
@@ -2577,6 +2733,20 @@ impl CoreMailSource {
     ) -> Result<(), String> {
         self.core
             .reorder_account(source_id, target_id, after)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Add the Microsoft 365 shared mailbox at `address` to the Outlook
+    /// account `owner_id`, whose sign-in opens it.
+    pub async fn add_microsoft_shared_mailbox(
+        &self,
+        owner_id: i64,
+        address: &str,
+    ) -> Result<Result<Account, flectar_mail_core::shared_mailboxes::SharedMailboxRefusal>, String>
+    {
+        self.core
+            .add_microsoft_shared_mailbox(owner_id, address)
             .await
             .map_err(|error| error.to_string())
     }
@@ -2708,6 +2878,12 @@ impl CoreMailSource {
             .map_err(|e| e.to_string())
     }
 
+    /// Check the address books with their servers now, and return once each
+    /// check has finished or the time for them is up.
+    pub async fn sync_contacts_now(&self) {
+        let _ = tokio::time::timeout(REFRESH_LIMIT, self.core.sync_contacts_now()).await;
+    }
+
     pub async fn contact_photo(&self, hash: String) -> Result<Option<Vec<u8>>, String> {
         self.core
             .contact_photo(hash)
@@ -2821,6 +2997,51 @@ impl CoreMailSource {
             })
             .await
             .map(|result| result.action_ids)
+            .map_err(|error| error.to_string())
+    }
+
+    /// What each move or permanent deletion would keep back because it waits
+    /// to be sent: its kind, the mail it acts on and the folder of a move to
+    /// one (see `Core::kept_for_sending`).
+    pub async fn kept_for_sending(
+        &self,
+        moves: Vec<(ActionKind, MailTarget, Option<i64>)>,
+    ) -> Result<Vec<Option<KeptForSending>>, String> {
+        let moves = moves
+            .into_iter()
+            .map(|(kind, target, folder)| {
+                let params = folder.map(|folder| ActionParams {
+                    wake_at: None,
+                    target_folder_id: Some(folder),
+                    label_id: None,
+                });
+                (kind, target.action_target(), params)
+            })
+            .collect();
+        self.core
+            .kept_for_sending(moves)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The drafts in Trash, of one account or of every account, that wait to
+    /// be sent, which emptying it can't keep back (see
+    /// `Core::waiting_in_trash`).
+    pub async fn waiting_in_trash(
+        &self,
+        account_id: Option<i64>,
+    ) -> Result<Option<KeptForSending>, String> {
+        self.core
+            .waiting_in_trash(account_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Stop the scheduled send of a draft, which stays.
+    pub async fn cancel_scheduled_send(&self, draft_id: i64) -> Result<CancelledSend, String> {
+        self.core
+            .cancel_scheduled_send(draft_id)
+            .await
             .map_err(|error| error.to_string())
     }
 
@@ -3304,6 +3525,56 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
+    pub async fn event_editor_details(
+        &self,
+        id: i64,
+        occurrence: Option<i64>,
+    ) -> Result<flectar_mail_core::calendar::editor::EventEditorDetails, String> {
+        self.core
+            .event_editor_details(id, occurrence)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn event_category_suggestions(
+        &self,
+        account_id: i64,
+        calendar_id: Option<i64>,
+    ) -> Result<Vec<String>, String> {
+        self.core
+            .event_category_suggestions(account_id, calendar_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn create_event_with_details(
+        &self,
+        args: CreateEventArgs,
+        details: flectar_mail_core::calendar::editor::EventEditorPatch,
+    ) -> Result<CalendarEvent, String> {
+        if details.is_empty() {
+            return self.create_event(args).await;
+        }
+        self.core
+            .create_event_with_details(args, details)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn update_event_with_details(
+        &self,
+        args: flectar_mail_core::models::UpdateEventArgs,
+        details: flectar_mail_core::calendar::editor::EventEditorPatch,
+    ) -> Result<CalendarEvent, String> {
+        if details.is_empty() {
+            return self.update_event(args).await;
+        }
+        self.core
+            .update_event_with_details(args, details)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// The card above a message that carries a calendar. One that can't be
     /// read leaves the message without a card.
     pub async fn invitation_card(&self, message_id: i64) -> Option<InvitationCard> {
@@ -3340,6 +3611,51 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
+    /// Change the calendar's event as a message says, although its sender
+    /// wasn't confirmed: the user chose to trust it.
+    pub async fn trust_invitation(&self, message_id: i64) -> Result<(), String> {
+        self.core
+            .trust_invitation(message_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// What an event made from a message starts with (#260): from the
+    /// message itself, or a conversation's newest one.
+    pub async fn event_from_message(
+        &self,
+        target: MailTarget,
+    ) -> Result<flectar_mail_core::models::EventFromMessage, String> {
+        let message_id = match target {
+            MailTarget::Message { id, .. } => id,
+            MailTarget::Thread(thread_id) => {
+                self.core
+                    .get_latest_thread_body(thread_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .id
+            }
+        };
+        self.core
+            .event_from_message(message_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The message here that an event's `mid:` link names, looked for in the
+    /// event's account first.
+    pub async fn message_for_link(
+        &self,
+        link: String,
+        account_id: i64,
+    ) -> Result<Option<flectar_mail_core::models::LinkedMessage>, String> {
+        self.core
+            .message_for_link(&link, account_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Answer an invitation, or with `occurrence` (a RECURRENCE-ID) one
     /// occurrence of it; the core tells its organizer.
     pub async fn rsvp_event(
@@ -3361,11 +3677,54 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
+    /// The reminders of an event, or of `occurrence` (a RECURRENCE-ID) of
+    /// it, and whether the user can change them.
+    pub async fn event_reminder_choice(
+        &self,
+        event_id: i64,
+        occurrence: Option<i64>,
+    ) -> Result<ReminderChoice, String> {
+        self.core
+            .event_reminder_choice(event_id, occurrence)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Choose an event's reminders, in minutes before it starts, for every
+    /// occurrence of it; the core sends them to its calendar's server. What
+    /// it, or `occurrence` of it, has then comes back.
+    pub async fn choose_event_reminders(
+        &self,
+        event_id: i64,
+        occurrence: Option<i64>,
+        minutes: Vec<i64>,
+    ) -> Result<ReminderChoice, String> {
+        self.core
+            .choose_event_reminders(event_id, occurrence, minutes)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn delete_event(&self, event_id: i64) -> Result<(), String> {
         self.core
             .delete_event(event_id, false)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Delete one occurrence of a repeating event, the one with this
+    /// RECURRENCE-ID.
+    pub async fn delete_occurrence(&self, event_id: i64, occurrence: i64) -> Result<(), String> {
+        self.core
+            .delete_occurrence(event_id, occurrence)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Check the calendars with their servers now, and return once each check
+    /// has finished or the time for them is up.
+    pub async fn sync_calendars_now(&self) {
+        let _ = tokio::time::timeout(REFRESH_LIMIT, self.core.sync_calendars_now()).await;
     }
 
     pub async fn load_calendar_connections(&self) -> Result<Vec<CalendarConnection>, String> {
@@ -3575,13 +3934,11 @@ impl CoreMailSource {
     }
 
     pub async fn set_compose_text_style(&self, font: String, size: String) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.compose_font = font;
-        settings.compose_text_size = size;
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
+        self.update_settings(move |settings| {
+            settings.compose_font = font;
+            settings.compose_text_size = size;
+        })
+        .await
     }
 
     /// How many days links to files sent by link work, 0 for as long as the file is kept, and
@@ -3591,22 +3948,16 @@ impl CoreMailSource {
         expiry_days: u32,
         password: bool,
     ) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.link_expiry_days = expiry_days;
-        settings.link_password = password;
-        self.core
-            .set_settings(settings)
-            .await
-            .map_err(|error| error.to_string())
+        self.update_settings(move |settings| {
+            settings.link_expiry_days = expiry_days;
+            settings.link_password = password;
+        })
+        .await
     }
 
     pub async fn set_undo_send_seconds(&self, seconds: i64) -> Result<(), String> {
-        let mut settings = self.load_settings().await?;
-        settings.undo_send_seconds = seconds;
-        self.core
-            .set_settings(settings)
+        self.update_settings(move |settings| settings.undo_send_seconds = seconds)
             .await
-            .map_err(|error| error.to_string())
     }
 
     pub async fn wait_for_send(&self, action_id: i64) -> Result<(), String> {
@@ -3748,10 +4099,13 @@ const fn standard_mailbox_role(mailbox: StandardMailbox) -> Option<&'static str>
     }
 }
 
-fn is_standard_folder(folder: &FolderInfo) -> bool {
+/// Whether the sidebar shows the folder as one of its own mailboxes rather
+/// than in the folder tree: a standard mailbox, or the account's Scheduled
+/// mailbox (RFC 9979), whose mail Scheduled shows.
+fn is_built_in_folder(folder: &FolderInfo) -> bool {
     matches!(
         folder.role.as_deref(),
-        Some("inbox" | "sent" | "archive" | "spam" | "trash" | "drafts")
+        Some("inbox" | "sent" | "archive" | "spam" | "trash" | "drafts" | "scheduled")
     )
 }
 
@@ -3944,7 +4298,7 @@ fn append_mailboxes(
     let mut tree_folders = account_folders
         .into_iter()
         .filter(|folder| {
-            role_folder_ids.contains(&folder.id) || (!gmail && !is_standard_folder(folder))
+            role_folder_ids.contains(&folder.id) || (!gmail && !is_built_in_folder(folder))
         })
         .collect::<Vec<_>>();
     // Lowercase once per folder: `sort_by_key` would re-allocate the key on
@@ -4430,10 +4784,14 @@ fn shown_times(mut message: MailMessage, view: View, sends: &[ScheduledSend]) ->
         })
         .min_by_key(|send| send.send_at);
     message.send_at = send.map(|send| send.send_at);
+    // A send that was tried and waits to be tried again keeps the reason it
+    // hasn't gone out yet.
+    let waiting = send.is_some_and(|send| send.state == "pending" && send.error.is_some());
     message.send_error = send
-        .filter(|send| matches!(send.state.as_str(), "failed" | "uncertain"))
+        .filter(|send| waiting || matches!(send.state.as_str(), "failed" | "uncertain"))
         .map(|send| send.error.clone().unwrap_or_default());
     message.send_uncertain = send.is_some_and(|send| send.state == "uncertain");
+    message.send_waiting = waiting;
     message
 }
 
@@ -4487,6 +4845,7 @@ fn summary_to_message(
         send_at: None,
         send_error: None,
         send_uncertain: false,
+        send_waiting: false,
         reply_reminder_at: thread.reply_reminder_at,
         reply_reminder_due: thread.reply_reminder_due,
         to: String::new(),
@@ -4522,6 +4881,7 @@ fn summary_to_message(
             .is_some_and(|account| account.mail_protocol == MailProtocol::Gmail),
         first_attachment: thread.first_attachment,
         attachment_total: thread.attachment_total,
+        detached: false,
     })
 }
 
@@ -4615,6 +4975,7 @@ fn message_summary_to_message(
         send_at: None,
         send_error: None,
         send_uncertain: false,
+        send_waiting: false,
         reply_reminder_at: message.reply_reminder_at,
         reply_reminder_due: message.reply_reminder_due,
         to: recipients_line(&message.to, &[]),
@@ -4652,6 +5013,7 @@ fn message_summary_to_message(
             .is_some_and(|account| account.mail_protocol == MailProtocol::Gmail),
         first_attachment: message.first_attachment,
         attachment_total: message.attachment_total,
+        detached: false,
     })
 }
 
@@ -4732,6 +5094,7 @@ fn detail_to_message(row: &MailMessage, message: &MessageDetail, body_loaded: bo
         send_at: row.send_at.filter(|_| scheduled),
         send_error: row.send_error.clone().filter(|_| scheduled),
         send_uncertain: row.send_uncertain && scheduled,
+        send_waiting: row.send_waiting && scheduled,
         reply_reminder_at: row.reply_reminder_at,
         reply_reminder_due: row.reply_reminder_due,
         to: recipients_line(&message.to, &message.cc),
@@ -4788,6 +5151,7 @@ fn detail_to_message(row: &MailMessage, message: &MessageDetail, body_loaded: bo
         account_uses_labels: row.account_uses_labels,
         first_attachment: row.first_attachment.clone(),
         attachment_total: row.attachment_total,
+        detached: false,
     }
 }
 
@@ -5027,13 +5391,13 @@ mod tests {
         ComposeMessage, MailTarget, SidebarBadges, compose_args, display_thread_subject,
         mailbox_entries, mailbox_entries_with_counts, markdown_to_html, markdown_to_plain_text,
         message_summary_to_message, readable_message_html, recipients_line, resolve_scope,
-        server_only_folders, sidebar_badges, summary_to_message, unified_mailbox_entries,
-        validated_startup_scope, with_local_mail,
+        server_only_folders, shown_times, sidebar_badges, summary_to_message,
+        unified_mailbox_entries, validated_startup_scope, with_local_mail,
     };
     use crate::mail_scope::{LabelKind, Scope, StandardMailbox};
     use flectar_mail_core::models::{
         Account, ActionTarget, Address, AuthKind, FolderInfo, Importance, Label, MailProtocol,
-        MailboxBadgeCounts, MessageSummary, Provider, ThreadSummary, View,
+        MailboxBadgeCounts, MessageSummary, Provider, ScheduledSend, ThreadSummary, View,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -5149,6 +5513,7 @@ mod tests {
                 // The Inbox row counts its view, which leaves out snoozes.
                 folders: vec![(1, 9), (2, 3), (3, 2)],
                 labels: vec![(20, 2)],
+                non_empty: Default::default(),
             },
             MailboxBadgeCounts {
                 account_id: 2,
@@ -5210,6 +5575,39 @@ mod tests {
                 other: 2,
             }
         );
+    }
+
+    #[test]
+    fn a_jmap_scheduled_mailbox_is_scheduled_rather_than_a_folder() {
+        let folder = |id, name: &str, role: Option<&str>| FolderInfo {
+            id,
+            account_id: 1,
+            parent_id: None,
+            display_name: name.into(),
+            is_jmap: true,
+            path: name.into(),
+            delimiter: None,
+            role: role.map(str::to_owned),
+            selectable: true,
+            can_create_children: true,
+            can_rename: true,
+            can_delete: true,
+        };
+        let folders = [
+            folder(1, "Inbox", Some("inbox")),
+            folder(2, "Scheduled", Some("scheduled")),
+            folder(3, "Projects", None),
+        ];
+        let entries = mailbox_entries_with_counts(&[test_account()], &folders, None, &[]);
+        let shown = entries
+            .iter()
+            .filter_map(|entry| match entry.scope {
+                Some(Scope::Folder(id)) => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(shown, [3]);
+        assert!(entries.iter().all(|entry| entry.folder_id != 2));
     }
 
     #[test]
@@ -5444,6 +5842,41 @@ mod tests {
         assert_eq!(row.address, "maya@example.com");
     }
 
+    /// A scheduled draft says when it goes out, why it hasn't yet while its
+    /// send is tried again, or why it didn't.
+    #[test]
+    fn a_scheduled_draft_says_why_its_send_waits() {
+        let shown = |state: &str, error: Option<&str>| {
+            let mut draft = message_summary("person@example.com", &["maya@example.com"], true);
+            draft.is_draft = true;
+            let row = message_summary_to_message(draft, &[test_account()], "Scheduled").unwrap();
+            let send = ScheduledSend {
+                action_id: 9,
+                draft_id: 41,
+                thread_id: Some(22),
+                account_id: 1,
+                send_at: 1_000,
+                state: state.into(),
+                error: error.map(str::to_owned),
+            };
+            shown_times(row, View::Scheduled, &[send])
+        };
+        let refused = "smtp.example.com rejected the username person or its password";
+        let waiting = shown("pending", Some(refused));
+        assert_eq!(waiting.send_at, Some(1_000));
+        assert_eq!(waiting.send_error.as_deref(), Some(refused));
+        assert!(waiting.send_waiting && !waiting.send_uncertain);
+        // Not tried yet, or being tried right now: only its time.
+        for (state, error) in [("pending", None), ("inflight", Some(refused))] {
+            let row = shown(state, error);
+            assert_eq!((row.send_error, row.send_waiting), (None, false), "{state}");
+        }
+        // A send that failed waits for the user instead.
+        let failed = shown("failed", Some(refused));
+        assert_eq!(failed.send_error.as_deref(), Some(refused));
+        assert!(!failed.send_waiting);
+    }
+
     #[test]
     fn the_reader_names_everyone_a_message_went_to() {
         let person = |name: Option<&str>, email: &str| Address {
@@ -5508,6 +5941,7 @@ mod tests {
                 mime_type: Some("application/pdf".into()),
                 size: Some(2048),
                 is_inline: false,
+                in_body: false,
             }),
             attachment_total: 2,
         };
@@ -6167,6 +6601,100 @@ mod search_pagination_adapter_tests {
                 .collect::<Vec<_>>();
             assert_eq!(ids, (1..=27).rev().collect::<Vec<_>>());
         }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_looks_for_the_open_conversation_past_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source_with_27_threads(dir.path()).await;
+        let inbox = Scope::UNIFIED_INBOX;
+        let refresh = |query: &'static str, limit: i64, open: Option<i32>| {
+            let source = source.clone();
+            async move {
+                source
+                    .refresh_page(inbox, query, None, limit, open)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Ten rows, 27 down to 18: a conversation among them needs no look.
+        let page = refresh("", 10, Some(20)).await;
+        assert_eq!(page.messages.len(), 10);
+        assert!(page.open_row.is_none());
+        // One further down is still in the list, as the row says.
+        let found = refresh("", 10, Some(5)).await.open_row.expect("looked");
+        assert_eq!(found.id, 5);
+        assert_eq!(found.row.map(|row| row.id), Some(5));
+        // One that is gone, or in another folder by now, is not.
+        let found = refresh("", 10, Some(404)).await.open_row.expect("looked");
+        assert_eq!((found.id, found.row.is_none()), (404, true));
+        source
+            .core
+            .db
+            .write(|conn| {
+                conn.execute(
+                    "INSERT INTO folders (id,account_id,path,role) VALUES (2,1,'Archive','archive')",
+                    [],
+                )?;
+                conn.execute("UPDATE messages SET folder_id = 2 WHERE id = 5", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let found = refresh("", 10, Some(5)).await.open_row.expect("looked");
+        assert_eq!((found.id, found.row.is_none()), (5, true));
+        // A list read to its end leaves nothing to look past, and a reader
+        // that shows nothing does not ask.
+        let page = refresh("", 50, Some(404)).await;
+        assert!(page.next_cursor.is_none() && page.open_row.is_none());
+        assert!(refresh("", 10, None).await.open_row.is_none());
+        assert!(refresh("needle", 10, None).await.open_row.is_none());
+
+        // A search looks among what it finds, which is mail of any folder,
+        // for as long as it finds the conversation.
+        let page = refresh("needle", 10, Some(20)).await;
+        assert!(page.next_cursor.is_some() && page.open_row.is_none());
+        let found = refresh("needle", 10, Some(5))
+            .await
+            .open_row
+            .expect("looked");
+        assert_eq!(found.row.map(|row| row.id), Some(5));
+        let found = refresh("needle", 10, Some(404))
+            .await
+            .open_row
+            .expect("looked");
+        assert_eq!((found.id, found.row.is_none()), (404, true));
+        source
+            .core
+            .db
+            .write(|conn| {
+                conn.execute("UPDATE messages SET subject = 'Other' WHERE id = 4", [])?;
+                flectar_mail_core::db::repo::search::index_message(conn, 4)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let found = refresh("needle", 10, Some(4))
+            .await
+            .open_row
+            .expect("looked");
+        assert_eq!((found.id, found.row.is_none()), (4, true));
+
+        // A list of single messages looks for a message's row.
+        assert!(source.set_grouping(MailGrouping::Messages));
+        let found = refresh("", 10, Some(4)).await.open_row.expect("looked");
+        assert_eq!(found.row.map(|row| row.id), Some(4));
+        let found = refresh("needle", 10, Some(5))
+            .await
+            .open_row
+            .expect("looked");
+        assert_eq!(found.row.map(|row| row.id), Some(5));
+        let found = refresh("needle", 10, Some(4))
+            .await
+            .open_row
+            .expect("looked");
+        assert_eq!((found.id, found.row.is_none()), (4, true));
     }
 
     #[tokio::test]

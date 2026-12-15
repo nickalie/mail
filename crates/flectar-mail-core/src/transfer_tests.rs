@@ -47,7 +47,9 @@ async fn import(core: &crate::Core, source: &MailSource, destination: Destinatio
     .account_id
 }
 
-async fn accounts(directory: tempfile::TempDir) -> Accounts {
+/// A POP3 account with a read and starred receipt and an unread itinerary
+/// in its Inbox, and no local mail yet.
+async fn pop3_mail(directory: &tempfile::TempDir) -> (crate::Core, i64) {
     let core = crate::Core::start_mail_ui(Paths::for_tests(directory.path()))
         .await
         .unwrap();
@@ -66,6 +68,7 @@ async fn accounts(directory: tempfile::TempDir) -> Accounts {
                     username: "me",
                     jmap_url: "",
                     jmap_account_id: None,
+                    ews_url: "",
                     incoming_host: "pop.example.com",
                     incoming_port: 995,
                     smtp_host: "smtp.example.com",
@@ -91,6 +94,11 @@ async fn accounts(directory: tempfile::TempDir) -> Accounts {
         Destination::Account(pop3),
     )
     .await;
+    (core, pop3)
+}
+
+async fn accounts(directory: tempfile::TempDir) -> Accounts {
+    let (core, pop3) = pop3_mail(&directory).await;
     let local_files = tempfile::tempdir().unwrap();
     std::fs::write(
         local_files.path().join("Trips"),
@@ -238,6 +246,98 @@ async fn a_move_to_another_account_keeps_the_message_and_its_state() {
     );
     assert_eq!(accounts.transfers().await, 0);
     assert_eq!(accounts.transfer_files(), 0);
+}
+
+#[tokio::test]
+async fn mail_moves_to_a_folder_made_on_this_device_before_it_held_any() {
+    let directory = tempfile::tempdir().unwrap();
+    let (core, pop3) = pop3_mail(&directory).await;
+    assert_eq!(core.local_mail().await.unwrap(), None);
+
+    // A folder that can't be made leaves no local mail behind. Its Trash
+    // comes with it, so that name is taken.
+    for name in ["Trash", "  ", "Bills/2024"] {
+        assert!(
+            core.create_device_folder(name.into()).await.is_err(),
+            "{name:?} is refused"
+        );
+    }
+    assert_eq!(core.local_mail().await.unwrap(), None);
+
+    let kept = core.create_device_folder("Kept".into()).await.unwrap();
+    let local = core
+        .local_mail()
+        .await
+        .unwrap()
+        .expect("local mail started");
+    assert_eq!((local.messages, local.bytes), (0, 0));
+    core.create_device_folder("Receipts".into()).await.unwrap();
+    assert!(core.create_device_folder("Kept".into()).await.is_err());
+    let events = core.bus.subscribe();
+    let mut accounts = Accounts {
+        _directory: directory,
+        core,
+        pop3,
+        local: local.account_id,
+        events,
+    };
+    let folders = accounts
+        .core
+        .db
+        .read(move |conn| repo::folders::list(conn, Some(local.account_id)))
+        .await
+        .unwrap();
+    let mut paths = folders
+        .iter()
+        .map(|folder| folder.path.as_str())
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+    assert_eq!(paths, ["Kept", "Receipts", "Trash"]);
+
+    let receipt = accounts.message(accounts.pop3, "Receipt").await.unwrap();
+    accounts
+        .core
+        .transfer_mail(ActionTarget::Messages(vec![receipt]), kept, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        accounts.report().await,
+        TransferReport {
+            moved: 1,
+            ..TransferReport::default()
+        }
+    );
+    assert_eq!(
+        accounts.mail(accounts.local).await,
+        [("Kept".into(), "Receipt".into(), true, true, DATE)]
+    );
+    assert_eq!(
+        accounts.mail(accounts.pop3).await,
+        [("Inbox".into(), "Itinerary".into(), false, false, DATE)]
+    );
+
+    // Its worker runs as after an import: emptying its Trash finishes on
+    // this device.
+    let moved = accounts.message(accounts.local, "Receipt").await.unwrap();
+    accounts
+        .core
+        .perform_action(PerformActionArgs {
+            kind: ActionKind::Trash,
+            target: ActionTarget::Messages(vec![moved]),
+            params: None,
+        })
+        .await
+        .unwrap();
+    accounts
+        .core
+        .empty_trash(Some(accounts.local))
+        .await
+        .unwrap();
+    let deadline = now_ms() + 10_000;
+    while !accounts.mail(accounts.local).await.is_empty() && now_ms() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(accounts.mail(accounts.local).await.is_empty());
 }
 
 #[tokio::test]
@@ -407,6 +507,46 @@ async fn a_transfer_that_cannot_happen_is_reported_and_leaves_the_original() {
     assert!(accounts.message(accounts.pop3, "Receipt").await.is_some());
     assert!(accounts.message(accounts.local, "Receipt").await.is_none());
     assert_eq!(accounts.transfers().await, 0);
+}
+
+/// An IMAP message the server says is larger than this app keeps isn't
+/// fetched to move, as its bytes would all be in memory first.
+#[tokio::test]
+async fn a_message_too_large_to_keep_is_not_fetched_to_move() {
+    let mut accounts = accounts(tempfile::tempdir().unwrap()).await;
+    let receipt = accounts.message(accounts.pop3, "Receipt").await.unwrap();
+    let trips = accounts.folder(accounts.local, "Trips").await;
+    // As on an IMAP server, with no copy on this device.
+    let account = accounts.pop3;
+    let size = i64::try_from(crate::MAX_CACHED_MESSAGE_BYTES).unwrap() + 1;
+    accounts
+        .core
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE accounts SET mail_protocol = 'imap' WHERE id = ?1",
+                [account],
+            )?;
+            conn.execute(
+                "UPDATE messages SET raw_path = NULL, size = ?2 WHERE id = ?1",
+                params![receipt, size],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    accounts
+        .core
+        .transfer_mail(ActionTarget::Messages(vec![receipt]), trips, true)
+        .await
+        .unwrap();
+
+    let report = accounts.report().await;
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.error.as_deref(), Some("the message is too large"));
+    assert!(accounts.message(accounts.pop3, "Receipt").await.is_some());
+    assert!(accounts.message(accounts.local, "Receipt").await.is_none());
 }
 
 #[tokio::test]

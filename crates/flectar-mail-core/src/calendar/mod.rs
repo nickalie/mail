@@ -4,9 +4,19 @@
 //! calendar-level METHOD, and building REQUEST (new invite) / REPLY (RSVP)
 //! calendars for outbound mail.
 
-use crate::models::Address;
+use crate::models::{Address, EventAttendee};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 use std::{borrow::Cow, collections::HashMap};
+
+pub mod alarms;
+pub(crate) mod edit;
+pub mod editor;
+mod timezones;
+pub use timezones::{WrittenZone, written_zone};
+mod windows_zones;
+
+#[cfg(test)]
+pub(crate) use timezones::test_zone;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IcsAttendee {
@@ -23,6 +33,27 @@ pub struct IcsAttendee {
     pub cutype: Option<String>,
 }
 
+impl From<&IcsAttendee> for EventAttendee {
+    /// The guest as the calendar keeps them. A role and type that are RFC
+    /// 5545's defaults, REQ-PARTICIPANT and INDIVIDUAL, are left out.
+    fn from(attendee: &IcsAttendee) -> Self {
+        Self {
+            email: attendee.email.clone(),
+            name: attendee.name.clone(),
+            partstat: attendee.partstat.clone(),
+            answered_at: None,
+            role: attendee
+                .role
+                .clone()
+                .filter(|role| !role.eq_ignore_ascii_case("REQ-PARTICIPANT")),
+            cutype: attendee
+                .cutype
+                .clone()
+                .filter(|cutype| !cutype.eq_ignore_ascii_case("INDIVIDUAL")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IcsEvent {
     pub uid: String,
@@ -37,9 +68,13 @@ pub struct IcsEvent {
     pub dtstamp_ms: Option<i64>,
     pub description: Option<String>,
     pub attendees: Vec<IcsAttendee>,
-    /// Video-call link: explicit URL/X-GOOGLE-CONFERENCE property, or the
-    /// first meeting-service URL found in location/description.
+    /// The link that joins the event's video call: from its CONFERENCE
+    /// property (RFC 7986 §5.11) or a meeting service's own property, else
+    /// the first link to a meeting found in its URL, location or
+    /// description.
     pub join_url: Option<String>,
+    /// The event's web page (URL, RFC 5545 §3.8.4.6), when it is one.
+    pub url: Option<String>,
     pub sequence: i64,
     /// Raw RRULE value (e.g. "FREQ=WEEKLY;BYDAY=MO"); None = one-off event.
     pub rrule: Option<String>,
@@ -52,6 +87,20 @@ pub struct IcsEvent {
     pub ends_at_ms: Option<i64>,
     pub all_day: bool,
     pub status: Option<String>,
+    /// The one reminder Microsoft Graph gives an event, in minutes before
+    /// it starts; `None` when it has none. iCalendar text keeps its
+    /// reminders in VALARMs instead (see [`alarms`]).
+    pub reminder_minutes: Option<i64>,
+}
+
+impl IcsEvent {
+    /// Whether this is the VEVENT of the occurrence that `original` names
+    /// (its RECURRENCE-ID), as one of a repeating event changed on its own
+    /// has. It describes that occurrence wholly (RFC 5545 section 3.8.4.4).
+    pub fn is_occurrence(&self, original: i64) -> bool {
+        self.recurrence_id_ms
+            .is_some_and(|id| (id - original).abs() < 60_000)
+    }
 }
 
 /// Unfold RFC 5545 folded lines (continuations start with space or tab).
@@ -171,19 +220,24 @@ pub(crate) fn parse_dt(value: &str) -> Option<(i64, bool)> {
     ))
 }
 
-/// One STANDARD/DAYLIGHT observance from a VTIMEZONE: the UTC offset it applies
-/// and, for zones with DST, the yearly rule for when it takes effect.
+/// One STANDARD/DAYLIGHT observance from a VTIMEZONE: its initial transition,
+/// explicit RDATE transitions and optional yearly transition rule.
 #[derive(Debug, Clone)]
 struct TzObservance {
+    offset_from: Option<i32>,
     /// Offset from UTC in seconds (TZOFFSETTO). Wall clock = UTC + this.
     offset_to: i32,
-    /// Transition month (BYMONTH), 1-12. None for a fixed, ruleless observance.
+    /// Transition month (BYMONTH), 1-12. None when it has no yearly rule.
     month: Option<u32>,
     /// Nth weekday of the month (BYDAY): 1..=5, or -1 for "last".
     nth: i32,
     weekday: Option<Weekday>,
     /// Seconds past midnight the switch happens (from the observance DTSTART).
     time_sec: u32,
+    start: Option<NaiveDateTime>,
+    rdates: Vec<NaiveDateTime>,
+    until: Option<NaiveDateTime>,
+    monthdays: Vec<i32>,
 }
 
 /// Parse "+0700" / "-0430" (±HHMM) to an offset in seconds.
@@ -193,17 +247,25 @@ fn parse_offset(v: &str) -> Option<i32> {
         Some(r) => (-1, r),
         None => (1, v.strip_prefix('+').unwrap_or(v)),
     };
-    if rest.len() < 4 {
+    if !matches!(rest.len(), 4 | 6) || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let h: i32 = rest[0..2].parse().ok()?;
     let m: i32 = rest[2..4].parse().ok()?;
-    Some(sign * (h * 3600 + m * 60))
+    let s = if rest.len() == 6 {
+        rest[4..6].parse().ok()?
+    } else {
+        0
+    };
+    (h < 24 && m < 60 && s < 60).then_some(sign * (h * 3600 + m * 60 + s))
 }
 
 /// Parse a BYDAY token like "2SU" or "-1SU" into (nth, weekday).
 fn parse_byday(v: &str) -> Option<(i32, Weekday)> {
     let v = v.trim();
+    if !v.is_ascii() {
+        return None;
+    }
     let split = v.len().saturating_sub(2);
     let (num, day) = v.split_at(split);
     let weekday = match day.to_ascii_uppercase().as_str() {
@@ -233,7 +295,8 @@ fn nth_weekday(year: i32, month: u32, weekday: Weekday, nth: i32) -> Option<Naiv
         while d.weekday() != weekday {
             d = d.pred_opt()?;
         }
-        return Some(d);
+        let d = d.checked_sub_signed(Duration::days((i64::from(nth).abs() - 1) * 7))?;
+        return (d.month() == month).then_some(d);
     }
     let first = NaiveDate::from_ymd_opt(year, month, 1)?;
     let shift = (7 + weekday.num_days_from_sunday() as i64
@@ -265,20 +328,27 @@ fn parse_vtimezones(lines: &[Cow<'_, str>]) -> HashMap<String, Vec<TzObservance>
             {
                 in_sub = true;
                 cur = Some(TzObservance {
+                    offset_from: None,
                     offset_to: 0,
                     month: None,
                     nth: 1,
                     weekday: None,
                     time_sec: 0,
+                    start: None,
+                    rdates: Vec::new(),
+                    until: None,
+                    monthdays: Vec::new(),
                 });
             }
             "END"
                 if value.eq_ignore_ascii_case("STANDARD")
                     || value.eq_ignore_ascii_case("DAYLIGHT") =>
             {
-                if let (Some(id), Some(obs)) = (tzid.as_deref(), cur.take())
+                if let (Some(id), Some(mut obs)) = (tzid.as_deref(), cur.take())
                     && !id.is_empty()
                 {
+                    obs.rdates.sort_unstable();
+                    obs.rdates.dedup();
                     map.entry(id.to_string()).or_default().push(obs);
                 }
                 in_sub = false;
@@ -288,7 +358,15 @@ fn parse_vtimezones(lines: &[Cow<'_, str>]) -> HashMap<String, Vec<TzObservance>
                     c.offset_to = off;
                 }
             }
+            "TZOFFSETFROM" if in_sub => {
+                if let Some(c) = cur.as_mut() {
+                    c.offset_from = parse_offset(value);
+                }
+            }
             "DTSTART" if in_sub => {
+                if let Some(c) = cur.as_mut() {
+                    c.start = NaiveDateTime::parse_from_str(value.trim(), "%Y%m%dT%H%M%S").ok();
+                }
                 if let (Some(c), Some(t)) = (cur.as_mut(), value.trim().split_once('T')) {
                     let hms = t.1;
                     if hms.len() >= 6 {
@@ -297,6 +375,13 @@ fn parse_vtimezones(lines: &[Cow<'_, str>]) -> HashMap<String, Vec<TzObservance>
                         let s: u32 = hms[4..6].parse().unwrap_or(0);
                         c.time_sec = h * 3600 + m * 60 + s;
                     }
+                }
+            }
+            "RDATE" if in_sub => {
+                if let Some(c) = cur.as_mut() {
+                    c.rdates.extend(value.split(',').filter_map(|v| {
+                        NaiveDateTime::parse_from_str(v.trim(), "%Y%m%dT%H%M%S").ok()
+                    }));
                 }
             }
             "RRULE" if in_sub => {
@@ -308,9 +393,19 @@ fn parse_vtimezones(lines: &[Cow<'_, str>]) -> HashMap<String, Vec<TzObservance>
                             }
                             Some((k, v)) if k.eq_ignore_ascii_case("BYDAY") => {
                                 if let Some((n, wd)) = parse_byday(v) {
-                                    c.nth = n;
+                                    c.nth = if v.len() == 2 { 0 } else { n };
                                     c.weekday = Some(wd);
                                 }
+                            }
+                            Some((k, v)) if k.eq_ignore_ascii_case("BYMONTHDAY") => {
+                                c.monthdays = v.split(',').filter_map(|v| v.parse().ok()).collect();
+                            }
+                            Some((k, v)) if k.eq_ignore_ascii_case("UNTIL") => {
+                                c.until = NaiveDateTime::parse_from_str(
+                                    v.trim_end_matches('Z'),
+                                    "%Y%m%dT%H%M%S",
+                                )
+                                .ok();
                             }
                             _ => {}
                         }
@@ -323,42 +418,126 @@ fn parse_vtimezones(lines: &[Cow<'_, str>]) -> HashMap<String, Vec<TzObservance>
     map
 }
 
-/// The UTC offset (seconds) a zone applies at a given wall-clock instant. For a
-/// no-DST zone (one observance, or all offsets equal) this is constant; for a
-/// DST zone we pick the observance whose yearly transition most recently
-/// preceded `local`, which is the standard "which side of the boundary" rule.
-fn offset_for(obs: &[TzObservance], local: NaiveDateTime) -> Option<i32> {
-    match obs.len() {
-        0 => None,
-        1 => Some(obs[0].offset_to),
-        _ => {
-            let year = local.year();
-            // Transition wall-clock time for each observance in this year.
-            let mut with_trans: Vec<(NaiveDateTime, i32)> = obs
-                .iter()
-                .filter_map(|o| {
-                    let (month, wd) = (o.month?, o.weekday?);
-                    let date = nth_weekday(year, month, wd, o.nth)?;
-                    let dt = date.and_hms_opt(0, 0, 0)? + Duration::seconds(o.time_sec as i64);
-                    Some((dt, o.offset_to))
-                })
-                .collect();
-            if with_trans.len() < 2 {
-                // Missing rules: fall back to the first offset.
-                return Some(obs[0].offset_to);
-            }
-            with_trans.sort_by_key(|(dt, _)| *dt);
-            // Latest transition at or before `local`; before the year's first
-            // transition, the last one (previous year's) is still in effect.
+impl TzObservance {
+    fn offset_before(&self, all: &[Self]) -> i32 {
+        self.offset_from.unwrap_or_else(|| {
+            all.iter()
+                .find(|o| o.offset_to != self.offset_to)
+                .map_or(self.offset_to, |o| o.offset_to)
+        })
+    }
 
-            with_trans
+    fn yearly(&self, year: i32) -> Option<NaiveDateTime> {
+        let month = self.month?;
+        let date = match self.weekday.filter(|_| self.nth != 0) {
+            Some(day) => nth_weekday(year, month, day, self.nth)?,
+            None => self
+                .monthdays
                 .iter()
-                .rev()
-                .find(|(dt, _)| *dt <= local)
-                .or_else(|| with_trans.last())
-                .map(|(_, off)| *off)
+                .filter_map(|&day| {
+                    let date = if day > 0 {
+                        NaiveDate::from_ymd_opt(year, month, day as u32)?
+                    } else {
+                        let next = if month == 12 {
+                            NaiveDate::from_ymd_opt(year + 1, 1, 1)?
+                        } else {
+                            NaiveDate::from_ymd_opt(year, month + 1, 1)?
+                        };
+                        let date = next.checked_add_signed(Duration::days(day.into()))?;
+                        if date.month() != month {
+                            return None;
+                        }
+                        date
+                    };
+                    self.weekday
+                        .is_none_or(|day| date.weekday() == day)
+                        .then_some(date)
+                })
+                .min()?,
+        };
+        let at = date.and_hms_opt(0, 0, 0)? + Duration::seconds(self.time_sec.into());
+        (self.start.is_none_or(|start| at >= start)).then_some(at)
+    }
+
+    /// Only dates close to a query and the latest explicit RDATE matter.
+    fn near(&self, local: NaiveDateTime) -> Vec<NaiveDateTime> {
+        let mut dates = Vec::with_capacity(6);
+        dates.extend(self.start);
+        let at = self.rdates.partition_point(|date| *date <= local);
+        dates.extend(self.rdates.get(at.wrapping_sub(1)).copied());
+        dates.extend(self.rdates.get(at).copied());
+        for year in local.year() - 1..=local.year() + 1 {
+            dates.extend(self.yearly(year));
+        }
+        // A bounded historical RRULE still supplies the last offset after
+        // its UNTIL, even when the query is many years later.
+        if let Some(until) = self.until {
+            dates.extend(self.yearly(until.year()));
+            dates.extend(self.yearly(until.year() - 1));
+        }
+        dates
+    }
+}
+
+fn offset_at(obs: &[TzObservance], utc: NaiveDateTime) -> Option<i32> {
+    let mut latest = None;
+    let mut earliest = None;
+    for o in obs {
+        let from = o.offset_before(obs);
+        let local = utc.checked_add_signed(Duration::seconds(from.into()))?;
+        for at in o.near(local) {
+            let instant = at.checked_sub_signed(Duration::seconds(from.into()))?;
+            if o.until.is_some_and(|until| instant > until)
+                && o.start != Some(at)
+                && !o.rdates.contains(&at)
+            {
+                continue;
+            }
+            if earliest.is_none_or(|(first, _)| instant < first) {
+                earliest = Some((instant, from));
+            }
+            if instant <= utc && latest.is_none_or(|(last, _)| instant >= last) {
+                latest = Some((instant, o.offset_to));
+            }
         }
     }
+    latest
+        .or(earliest)
+        .map(|(_, offset)| offset)
+        .or_else(|| obs.first().map(|o| o.offset_to))
+}
+
+/// Resolve a wall clock against actual UTC transitions, with RFC 5545's
+/// earlier-fold and pre-gap disambiguation (including non-hour changes).
+fn offset_for(obs: &[TzObservance], local: NaiveDateTime) -> Option<i32> {
+    // Test possible offsets against the UTC transition timeline. In a fold
+    // choose the larger offset, which is the earlier of the two instants.
+    if let Some(offset) = obs
+        .iter()
+        .flat_map(|o| [o.offset_to, o.offset_before(obs)])
+        .filter(|&offset| {
+            local
+                .checked_sub_signed(Duration::seconds(offset.into()))
+                .is_some_and(|utc| offset_at(obs, utc) == Some(offset))
+        })
+        .max()
+    {
+        return Some(offset);
+    }
+    // In a gap RFC 5545 uses the offset before the transition.
+    for o in obs {
+        let from = o.offset_before(obs);
+        if o.offset_to <= from {
+            continue;
+        }
+        for at in o.near(local) {
+            let end = at.checked_add_signed(Duration::seconds((o.offset_to - from).into()))?;
+            if local >= at && local < end {
+                return Some(from);
+            }
+        }
+    }
+    None
 }
 
 /// Resolve a DTSTART/DTEND value honoring its TZID against the invite's
@@ -381,6 +560,11 @@ fn resolve_dt(
     {
         let as_utc = Utc.from_utc_datetime(&naive).timestamp_millis();
         return Some((as_utc - off as i64 * 1000, false));
+    }
+    if let Some(zone) = tzid.and_then(|id| jiff::tz::db().get(id).ok())
+        && let Ok(wall) = NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S")
+    {
+        return iana_instant(&zone, wall).map(|ms| (ms, false));
     }
     parse_dt(v)
 }
@@ -464,34 +648,94 @@ fn unescape(v: &str) -> String {
     out
 }
 
-/// Hosts whose URLs are treated as video-call join links.
+/// Video-call services, by the host their meeting links are on, which also
+/// stands for its subdomains.
 const MEETING_HOSTS: &[&str] = &[
     "zoom.us",
+    "zoomgov.com",
     "meet.google.com",
     "teams.microsoft.com",
+    "teams.microsoft.us",
     "teams.live.com",
     "webex.com",
     "whereby.com",
     "meet.jit.si",
+    "meet.goto.com",
+    "gotomeeting.com",
+    "bluejeans.com",
+    "meetings.ringcentral.com",
+    "v.ringcentral.com",
+    "chime.aws",
+    "telemost.yandex.ru",
+    "telemost.yandex.com",
+    "telemost.360.yandex.ru",
+    "facetime.apple.com",
+    "8x8.vc",
 ];
 
-/// First meeting-service URL inside free text (location or description).
+/// `value` when it is a web address.
+pub(crate) fn web_address(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let scheme = value.get(..8).unwrap_or(value).to_ascii_lowercase();
+    let rest = if scheme.starts_with("https://") {
+        &value[8..]
+    } else if scheme.starts_with("http://") {
+        &value[7..]
+    } else {
+        return None;
+    };
+    (!rest.is_empty()).then_some(value)
+}
+
+/// Whether `url` joins a video call: it is a web address on a meeting
+/// service that names something there, not the service's home page.
+pub fn is_meeting_link(url: &str) -> bool {
+    let Some(url) = web_address(url) else {
+        return false;
+    };
+    let rest = &url[url.find("://").map_or(0, |at| at + 3)..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.split_once(':').map_or(host, |(host, _)| host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let path = rest[end..].split(['?', '#']).next().unwrap_or_default();
+    !path.trim_matches('/').is_empty()
+        && MEETING_HOSTS.iter().any(|known| {
+            host.strip_suffix(*known)
+                .is_some_and(|subdomain| subdomain.is_empty() || subdomain.ends_with('.'))
+        })
+}
+
+/// The first meeting link written in `text`, such as an event's location or
+/// description.
 pub fn find_join_url(text: &str) -> Option<String> {
-    for (idx, _) in text.match_indices("https://") {
-        let rest = &text[idx..];
+    text.match_indices("http").find_map(|(at, _)| {
+        let rest = &text[at..];
         let end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '>' | '"' | '\'' | ')' | ','))
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ','))
             .unwrap_or(rest.len());
-        let url = rest[..end].trim_end_matches(['.', ';']);
-        if MEETING_HOSTS.iter().any(|h| {
-            url.split('/')
-                .nth(2)
-                .is_some_and(|host| host == *h || host.ends_with(&format!(".{h}")))
-        }) {
-            return Some(url.to_string());
-        }
+        let url = rest[..end].trim_end_matches(['.', ';', ':', '!', '?']);
+        is_meeting_link(url).then(|| url.to_owned())
+    })
+}
+
+/// The first meeting link written in an event's location, else in its
+/// description.
+pub fn meeting_link_in(location: Option<&str>, description: Option<&str>) -> Option<String> {
+    location
+        .and_then(find_join_url)
+        .or_else(|| description.and_then(find_join_url))
+}
+
+/// Keep `url` as the event's meeting link unless a better one, of a lower
+/// `rank`, came first.
+fn offer_join_link(best: &mut Option<(u8, String)>, rank: u8, url: &str) {
+    if best.as_ref().is_none_or(|(kept, _)| rank < *kept) {
+        *best = Some((rank, url.to_owned()));
     }
-    None
 }
 
 pub fn parse_ics(text: &str) -> Vec<IcsEvent> {
@@ -504,6 +748,9 @@ pub fn parse_ics(text: &str) -> Vec<IcsEvent> {
     // properties are not the event's.
     let mut nested = 0usize;
     let mut duration_ms: Option<i64> = None;
+    // The best meeting link the event's properties give so far, and its
+    // rank: lower is better.
+    let mut join_link: Option<(u8, String)> = None;
 
     for line in &lines {
         let Some((key, params, value)) = split_prop(line) else {
@@ -514,6 +761,7 @@ pub fn parse_ics(text: &str) -> Vec<IcsEvent> {
                 current = Some(IcsEvent::default());
                 nested = 0;
                 duration_ms = None;
+                join_link = None;
             }
             "BEGIN" if current.is_some() => nested += 1,
             "END" if current.is_some() && nested > 0 => nested -= 1,
@@ -525,13 +773,9 @@ pub fn parse_ics(text: &str) -> Vec<IcsEvent> {
                     {
                         ev.ends_at_ms = ev.starts_at_ms.checked_add(duration);
                     }
-                    if ev.join_url.is_none() {
-                        ev.join_url = ev
-                            .location
-                            .as_deref()
-                            .and_then(find_join_url)
-                            .or_else(|| ev.description.as_deref().and_then(find_join_url));
-                    }
+                    ev.join_url = join_link.take().map(|(_, url)| url).or_else(|| {
+                        meeting_link_in(ev.location.as_deref(), ev.description.as_deref())
+                    });
                     // Answers and cancellations may name an event by its
                     // UID alone (RFC 5546 §3.2); anything else needs a start.
                     let names_only = matches!(
@@ -565,12 +809,43 @@ pub fn parse_ics(text: &str) -> Vec<IcsEvent> {
                         // Collected by the recurrence expander from the raw
                         // VCALENDAR; nothing to store on the master here.
                     }
-                    "URL" | "X-GOOGLE-CONFERENCE" => {
-                        if ev.join_url.is_none() {
-                            let v = value.trim();
-                            if v.starts_with("http") {
-                                ev.join_url = Some(v.to_string());
+                    "URL" => {
+                        if let Some(url) = web_address(value)
+                            && ev.url.is_none()
+                        {
+                            ev.url = Some(url.to_owned());
+                            if is_meeting_link(url) {
+                                offer_join_link(&mut join_link, 5, url);
                             }
+                        } else if ev.url.is_none() && crate::mid_url::message_id(value).is_some() {
+                            // The message an event was made from (#260).
+                            ev.url = Some(value.trim().to_owned());
+                        }
+                    }
+                    // RFC 7986 §5.11; it may come more than once, for
+                    // instance a video link and a dial-in.
+                    "CONFERENCE" => {
+                        if let Some(url) = web_address(value) {
+                            let video = param(&params, "FEATURE").is_some_and(|features| {
+                                features
+                                    .split(',')
+                                    .any(|feature| feature.trim().eq_ignore_ascii_case("VIDEO"))
+                            });
+                            offer_join_link(&mut join_link, if video { 0 } else { 1 }, url);
+                        }
+                    }
+                    // What Google and Exchange write the link in.
+                    "X-GOOGLE-CONFERENCE"
+                    | "X-MICROSOFT-SKYPETEAMSMEETINGURL"
+                    | "X-MICROSOFT-ONLINEMEETINGEXTERNALLINK" => {
+                        let value = unescape(value);
+                        if let Some(url) = web_address(&value) {
+                            let rank = match key.as_str() {
+                                "X-GOOGLE-CONFERENCE" => 2,
+                                "X-MICROSOFT-SKYPETEAMSMEETINGURL" => 3,
+                                _ => 4,
+                            };
+                            offer_join_link(&mut join_link, rank, url);
                         }
                     }
                     "ORGANIZER" => {
@@ -881,6 +1156,177 @@ impl Component {
             }
         })
     }
+
+    /// The dates this event leaves out of its series (EXDATE), each read in
+    /// the time zone it names.
+    fn left_out_dates(&self, zones: &HashMap<String, Vec<TzObservance>>) -> Vec<i64> {
+        self.own_lines()
+            .filter(|line| property_is(line, &["EXDATE"]))
+            .flat_map(|line| {
+                let tzid = line_tzid(line);
+                let value = split_value(line).map_or("", |(_, value)| value);
+                value
+                    .split(',')
+                    .filter_map(|date| resolve_dt(date, tzid.as_deref(), zones).map(|(ms, _)| ms))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+/// How the repeating event in the calendar `raw` repeats in time: on the
+/// clock of its start (see [`SeriesClock`]), and leaving out the dates its
+/// EXDATEs name, each read in the time zone it names.
+pub(crate) fn repetition(raw: &str) -> (SeriesClock, Vec<i64>) {
+    let parts = CalendarParts::parse(raw);
+    let zones = parts.zones();
+    let events = || {
+        parts
+            .components
+            .iter()
+            .filter(|component| component.kind == "VEVENT")
+    };
+    let clock = events()
+        .find(|event| {
+            !event
+                .own_lines()
+                .any(|line| property_is(line, &["RECURRENCE-ID"]))
+        })
+        .map_or(SeriesClock(Clock::Device), |series| {
+            SeriesClock::of(series, &zones)
+        });
+    let left_out = events()
+        .flat_map(|event| event.left_out_dates(&zones))
+        .collect();
+    (clock, left_out)
+}
+
+/// The clock a repeating event repeats on (RFC 5545 §3.3.10): the time zone
+/// of its start, so that a meeting at 10:00 stays at 10:00 there when clocks
+/// change, UTC for a start in UTC or on a date, and this device's for a
+/// floating start or a time zone the calendar doesn't define.
+pub(crate) struct SeriesClock(Clock);
+
+enum Clock {
+    Utc,
+    Zone(Vec<TzObservance>),
+    Iana(jiff::tz::TimeZone),
+    Device,
+}
+
+impl SeriesClock {
+    /// UTC, the clock of an all-day event's dates.
+    pub(crate) fn utc() -> Self {
+        Self(Clock::Utc)
+    }
+
+    /// This device's clock.
+    pub(crate) fn device() -> Self {
+        Self(Clock::Device)
+    }
+
+    /// The clock of the series `component`, in a calendar that defines the
+    /// time zones `zones`.
+    fn of(component: &Component, zones: &HashMap<String, Vec<TzObservance>>) -> Self {
+        let Some(start) = component
+            .own_lines()
+            .find(|line| property_is(line, &["DTSTART"]))
+        else {
+            return Self(Clock::Device);
+        };
+        let value = raw_parts(start).map_or("", |(_, _, value)| value).trim();
+        if value.ends_with('Z') || !value.contains('T') {
+            return Self(Clock::Utc);
+        }
+        line_tzid(start).map_or(Self(Clock::Device), |id| Self::named(&id, zones))
+    }
+
+    /// The clock of the time zone `id`, in a calendar that defines the time
+    /// zones `zones`.
+    fn named(id: &str, zones: &HashMap<String, Vec<TzObservance>>) -> Self {
+        // A time zone the calendar doesn't define is read as this device's
+        // (see `resolve_dt`).
+        match zones.get(id) {
+            Some(observances) => Self(Clock::Zone(observances.clone())),
+            None => jiff::tz::db()
+                .get(id)
+                .map_or(Self(Clock::Device), |zone| Self(Clock::Iana(zone))),
+        }
+    }
+
+    /// The time `ms` reads on this clock.
+    pub(crate) fn wall(&self, ms: i64) -> Option<NaiveDateTime> {
+        match &self.0 {
+            Clock::Utc => Some(Utc.timestamp_millis_opt(ms).single()?.naive_utc()),
+            Clock::Zone(observances) => zone_wall(observances, ms),
+            Clock::Iana(zone) => iana_wall(zone, ms),
+            Clock::Device => Some(
+                chrono::Local
+                    .timestamp_millis_opt(ms)
+                    .single()?
+                    .naive_local(),
+            ),
+        }
+    }
+
+    /// The instant at which this clock reads `wall`. The earlier one, when
+    /// it reads so twice as clocks go back.
+    pub(crate) fn instant(&self, wall: NaiveDateTime) -> Option<i64> {
+        match &self.0 {
+            Clock::Utc => Some(Utc.from_utc_datetime(&wall).timestamp_millis()),
+            Clock::Zone(observances) => zone_instant(observances, wall),
+            Clock::Iana(zone) => iana_instant(zone, wall),
+            Clock::Device => Some(
+                chrono::Local
+                    .from_local_datetime(&wall)
+                    .earliest()?
+                    .timestamp_millis(),
+            ),
+        }
+    }
+}
+
+pub(crate) fn iana_wall(zone: &jiff::tz::TimeZone, ms: i64) -> Option<NaiveDateTime> {
+    let at = jiff::Timestamp::from_millisecond(ms).ok()?;
+    Utc.timestamp_millis_opt(ms)
+        .single()?
+        .naive_utc()
+        .checked_add_signed(Duration::seconds(i64::from(zone.to_offset(at).seconds())))
+}
+
+fn iana_instant(zone: &jiff::tz::TimeZone, wall: NaiveDateTime) -> Option<i64> {
+    use chrono::Timelike;
+    let wall = jiff::civil::DateTime::new(
+        wall.year().try_into().ok()?,
+        wall.month().try_into().ok()?,
+        wall.day().try_into().ok()?,
+        wall.hour().try_into().ok()?,
+        wall.minute().try_into().ok()?,
+        wall.second().try_into().ok()?,
+        wall.nanosecond().try_into().ok()?,
+    )
+    .ok()?;
+    // RFC 5545: use the earlier instant in a fold and the offset before a
+    // gap, including non-hour and whole-day transitions.
+    Some(
+        zone.to_ambiguous_timestamp(wall)
+            .compatible()
+            .ok()?
+            .as_millisecond(),
+    )
+}
+
+/// The time `ms` reads in the zone `observances` describe: the one that zone
+/// reads back as `ms`. In the hour clocks go back over, the later offset's.
+fn zone_wall(observances: &[TzObservance], ms: i64) -> Option<NaiveDateTime> {
+    let utc = Utc.timestamp_millis_opt(ms).single()?.naive_utc();
+    utc.checked_add_signed(Duration::seconds(offset_at(observances, utc)?.into()))
+}
+
+/// The instant at which the zone `observances` describe reads `wall`.
+fn zone_instant(observances: &[TzObservance], wall: NaiveDateTime) -> Option<i64> {
+    let offset = offset_for(observances, wall)?;
+    Some(Utc.from_utc_datetime(&wall).timestamp_millis() - i64::from(offset) * 1000)
 }
 
 /// What identifies a VEVENT among the versions of an event, and orders
@@ -1019,36 +1465,18 @@ impl CalendarParts {
 }
 
 /// What an invitation leaves in the calendar: its events, without the
-/// METHOD that made it a message (RFC 4791 §4.1) and without the alarms they
-/// carry, since an organizer's reminders aren't the attendee's (RFC 9671 §4).
+/// METHOD that made it a message (RFC 4791 §4.1) and without the alarms it
+/// carries, since an organizer's reminders aren't the attendee's (RFC 9671
+/// §4). They go from every part of it, so that none reminds even where its
+/// components don't add up.
 pub(crate) fn stored_form(calendar: &str) -> String {
     let mut parts = CalendarParts::parse(calendar);
     parts
         .properties
         .retain(|line| !property_is(line, &["METHOD"]));
+    alarms::strip(&mut parts.properties);
     for component in &mut parts.components {
-        if component.kind != "VEVENT" {
-            continue;
-        }
-        let mut kept = Vec::with_capacity(component.lines.len());
-        let mut alarm_depth = 0usize;
-        for line in std::mem::take(&mut component.lines) {
-            let upper = line.to_ascii_uppercase();
-            if alarm_depth > 0 {
-                if upper.starts_with("BEGIN:") {
-                    alarm_depth += 1;
-                } else if upper.starts_with("END:") {
-                    alarm_depth -= 1;
-                }
-                continue;
-            }
-            if upper == "BEGIN:VALARM" {
-                alarm_depth = 1;
-                continue;
-            }
-            kept.push(line);
-        }
-        component.lines = kept;
+        alarms::strip(&mut component.lines);
     }
     parts.render()
 }
@@ -1277,10 +1705,25 @@ pub(crate) fn with_occurrence_partstat(
     let series = parse_ics(calendar)
         .into_iter()
         .find(|event| event.recurrence_id_ms.is_none())?;
-    let source = &parts.components[master];
-    // The occurrence's times are written as the series writes its start: a
-    // date, a floating local time, or else UTC, which RFC 5545 section
-    // 3.8.4.4 allows beside a start in a time zone.
+    let mut occurrence = occurrence_component(&parts.components[master], &series, original, now_ms);
+    if !set_partstat(&mut occurrence, attendee, partstat) {
+        return None;
+    }
+    parts.components.insert(master + 1, occurrence);
+    Some(parts.render())
+}
+
+/// A VEVENT of its own for the occurrence `original` names of `series`,
+/// whose VEVENT is `source`: the series' with the occurrence's times, and
+/// without what makes it repeat. The occurrence's times are written as the
+/// series writes its start: a date, a floating local time, or else UTC,
+/// which RFC 5545 section 3.8.4.4 allows beside a start in a time zone.
+fn occurrence_component(
+    source: &Component,
+    series: &IcsEvent,
+    original: i64,
+    now_ms: i64,
+) -> Component {
     let floating = source.own_lines().any(|line| {
         split_prop(line).is_some_and(|(name, params, value)| {
             name == "DTSTART"
@@ -1338,14 +1781,149 @@ pub(crate) fn with_occurrence_partstat(
             lines.extend(added.iter().cloned());
         }
     }
-    let mut occurrence = Component {
+    Component {
         kind: "VEVENT".into(),
         lines,
+    }
+}
+
+/// Who tells a guest of a meeting of changes to it, as the organizer's
+/// copy marks the guest (SCHEDULE-AGENT, RFC 6638 §7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduleAgent {
+    /// The organizer's calendar server, when it schedules: the default.
+    Server,
+    /// The organizer's calendar app, by mail.
+    Client,
+    /// No one.
+    None,
+}
+
+/// A guest of a meeting, as the organizer's copy lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Invitee {
+    pub address: Address,
+    pub agent: ScheduleAgent,
+}
+
+/// The guests of the meeting `calendar` holds that mail reaches, each once,
+/// those of its occurrences changed on their own too.
+pub(crate) fn invitees(calendar: &str) -> Vec<Invitee> {
+    let parts = CalendarParts::parse(calendar);
+    let mut out: Vec<Invitee> = Vec::new();
+    let lines = parts
+        .components
+        .iter()
+        .filter(|component| component.kind == "VEVENT")
+        .flat_map(Component::own_lines);
+    for line in lines {
+        let Some((name, params, value)) = split_prop(line) else {
+            continue;
+        };
+        let email = cal_address(value);
+        if name != "ATTENDEE"
+            || !email.contains('@')
+            || email.contains(':')
+            || out
+                .iter()
+                .any(|invitee| invitee.address.email.eq_ignore_ascii_case(&email))
+        {
+            continue;
+        }
+        let agent = match param(&params, "SCHEDULE-AGENT") {
+            Some(agent) if agent.eq_ignore_ascii_case("CLIENT") => ScheduleAgent::Client,
+            Some(agent) if agent.eq_ignore_ascii_case("NONE") => ScheduleAgent::None,
+            _ => ScheduleAgent::Server,
+        };
+        let name = param(&params, "CN")
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        out.push(Invitee {
+            address: Address { name, email },
+            agent,
+        });
+    }
+    out
+}
+
+/// The meeting `calendar` holds as the invitation with `method` (RFC 5546
+/// §3.2) that its guest `guest` is sent: the events of it they are invited
+/// to, and the occurrences they were taken off left out of its series
+/// (RFC 6638 §3.2.6). Without the alarms, which are the organizer's own
+/// (RFC 9671 §4), and without what only the organizer's calendar server
+/// reads, which a calendar app doesn't send (RFC 6638 §7). None when they
+/// are invited to none of it.
+pub(crate) fn invitation_for(calendar: &str, method: &str, guest: &str) -> Option<String> {
+    let mut parts = CalendarParts::parse(&stored_form(calendar));
+    let invites = |component: &Component| {
+        component.own_lines().any(|line| {
+            split_prop(line).is_some_and(|(name, _, value)| {
+                name == "ATTENDEE" && cal_address(value).eq_ignore_ascii_case(guest.trim())
+            })
+        })
     };
-    if !set_partstat(&mut occurrence, attendee, partstat) {
+    let recurrence_id = |component: &Component| {
+        component
+            .own_lines()
+            .find(|line| property_is(line, &["RECURRENCE-ID"]))
+            .map(str::to_owned)
+    };
+    let series = parts
+        .components
+        .iter()
+        .position(|component| component.kind == "VEVENT" && recurrence_id(component).is_none());
+    let in_series = series.is_some_and(|index| invites(&parts.components[index]));
+    let mut taken_off = Vec::new();
+    let mut kept = Vec::with_capacity(parts.components.len());
+    for (index, component) in std::mem::take(&mut parts.components)
+        .into_iter()
+        .enumerate()
+    {
+        if component.kind != "VEVENT" || invites(&component) {
+            kept.push(component);
+        } else if in_series
+            && Some(index) != series
+            && let Some(line) = recurrence_id(&component)
+            && let Some((name, _, _)) = raw_parts(&line)
+        {
+            // An occurrence they were taken off, which their series leaves
+            // out instead.
+            let date = format!("EXDATE{}", &line[name.len()..]);
+            taken_off.push(without_params(&date, |param| {
+                param.eq_ignore_ascii_case("RANGE")
+            }));
+        }
+    }
+    parts.components = kept;
+    if !parts
+        .components
+        .iter()
+        .any(|component| component.kind == "VEVENT")
+    {
         return None;
     }
-    parts.components.insert(master + 1, occurrence);
+    parts.properties.push(format!("METHOD:{method}"));
+    for component in &mut parts.components {
+        if component.kind != "VEVENT" {
+            continue;
+        }
+        for line in &mut component.lines {
+            if property_is(line, &["ORGANIZER", "ATTENDEE"]) {
+                *line = without_params(line, is_server_scheduling_param);
+            }
+        }
+        // When the organizer last dismissed or snoozed its reminders.
+        component.lines.retain(|line| {
+            !raw_parts(line).is_some_and(|(name, _, _)| {
+                let name = name.to_ascii_uppercase();
+                name == "X-MOZ-LASTACK" || name.starts_with("X-MOZ-SNOOZE-TIME")
+            })
+        });
+        if recurrence_id(component).is_none() && !taken_off.is_empty() {
+            let end = component.lines.len().saturating_sub(1);
+            component.lines.splice(end..end, taken_off.drain(..));
+        }
+    }
     Some(parts.render())
 }
 
@@ -1690,6 +2268,23 @@ mod tests {
                 .unwrap()
                 .timestamp_millis()
         );
+        // The clocks go from 02:00 EST to 03:00 EDT on March 8, 2026: 01:30
+        // is still EST, and 02:30, which that night skips, reads with the
+        // offset before the gap, 03:30 EDT (RFC 5545 §3.3.5).
+        for (wall, utc_hour, utc_minute) in
+            [("013000", 6, 30), ("023000", 7, 30), ("033000", 7, 30)]
+        {
+            let night = format!(
+                "BEGIN:VCALENDAR\r\n{vtz}BEGIN:VEVENT\r\nUID:e\r\nDTSTART;TZID=Eastern Standard Time:20260308T{wall}\r\nEND:VEVENT\r\nEND:VCALENDAR"
+            );
+            assert_eq!(
+                parse_ics(&night)[0].starts_at_ms,
+                Utc.with_ymd_and_hms(2026, 3, 8, utc_hour, utc_minute, 0)
+                    .unwrap()
+                    .timestamp_millis(),
+                "{wall}"
+            );
+        }
     }
 
     #[test]
@@ -1703,6 +2298,24 @@ mod tests {
                 .unwrap()
                 .timestamp_millis()
         );
+    }
+
+    #[test]
+    fn named_zones_without_vtimezone_follow_rfc_5545_at_gaps_and_folds() {
+        for (zone, wall, utc) in [
+            ("America/New_York", "20260308T023000", "20260308T073000Z"),
+            ("America/New_York", "20261101T013000", "20261101T053000Z"),
+            ("Australia/Lord_Howe", "20261004T021500", "20261003T154500Z"),
+            ("Pacific/Apia", "20111230T120000", "20111230T220000Z"),
+        ] {
+            let raw = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:named-zone\r\nDTSTART;TZID={zone}:{wall}\r\nEND:VEVENT\r\nEND:VCALENDAR"
+            );
+            assert_eq!(parse_ics(&raw)[0].starts_at_ms, parse_dt(utc).unwrap().0);
+            let (clock, _) = repetition(&raw);
+            let wall = NaiveDateTime::parse_from_str(wall, "%Y%m%dT%H%M%S").unwrap();
+            assert_eq!(clock.instant(wall), Some(parse_dt(utc).unwrap().0));
+        }
     }
 
     #[test]
@@ -1747,6 +2360,115 @@ mod tests {
             Some("https://acme.zoom.us/j/123456?pwd=x")
         );
         assert_eq!(find_join_url("call me at https://example.com/x"), None);
+    }
+
+    #[test]
+    fn a_meeting_link_names_a_meeting_on_a_meeting_service() {
+        for link in [
+            "https://acme.zoom.us/j/123456?pwd=x",
+            "https://meet.google.com/abc-defg-hij",
+            "http://teams.microsoft.com/l/meetup-join/19%3ameeting",
+            "https://gov.teams.microsoft.us/l/meetup-join/1",
+            "HTTPS://Telemost.Yandex.RU/j/12345678901234",
+            "https://telemost.360.yandex.ru/j/1",
+            "https://facetime.apple.com/join#v=1&p=abc",
+            "https://pat@acme.webex.com:443/meet/pat",
+            "https://8x8.vc/acme/room",
+        ] {
+            assert!(is_meeting_link(link), "{link}");
+        }
+        for other in [
+            "https://zoom.us",
+            "https://zoom.us/",
+            "https://zoom.us/?pwd=x",
+            "https://meet.google.com#abc",
+            "https://example.com/zoom.us/j/1",
+            "https://notzoom.us/j/1",
+            "https://zoom.us.example.com/j/1",
+            "https://zoom.us@example.com/j/1",
+            "ftp://zoom.us/j/1",
+            "zoom.us/j/1",
+        ] {
+            assert!(!is_meeting_link(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn finds_the_first_meeting_link_in_text() {
+        assert_eq!(
+            find_join_url(
+                "Help: https://zoom.us/\nClick here to join<https://teams.microsoft.com/l/meetup-join/19%3a1>"
+            )
+            .as_deref(),
+            Some("https://teams.microsoft.com/l/meetup-join/19%3a1")
+        );
+        assert_eq!(
+            find_join_url("Telemost: https://telemost.yandex.ru/j/12345678901234.").as_deref(),
+            Some("https://telemost.yandex.ru/j/12345678901234")
+        );
+        assert_eq!(
+            meeting_link_in(
+                Some("Room 4"),
+                Some("Join (https://meet.google.com/abc-defg-hij), or call.")
+            )
+            .as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+    }
+
+    #[test]
+    fn the_meeting_link_comes_first_from_properties_that_name_one() {
+        let event = |properties: &str| {
+            parse_ics(&format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:evt-7\r\nDTSTART:20260720T090000Z\r\n{properties}END:VEVENT\r\nEND:VCALENDAR"
+            ))
+            .remove(0)
+        };
+        // A video conference first, then any other on the web, then the
+        // vendors' own properties.
+        let ev = event(
+            "X-GOOGLE-CONFERENCE:https://meet.google.com/aaa-bbbb-ccc\r\n\
+             CONFERENCE;VALUE=URI;FEATURE=PHONE;LABEL=Dial-in:https://dial.example/1\r\n\
+             CONFERENCE;VALUE=URI;FEATURE=VIDEO:tel:+1-555-0100\r\n\
+             CONFERENCE;VALUE=URI;FEATURE=AUDIO,VIDEO:https://video.example/1\r\n",
+        );
+        assert_eq!(ev.join_url.as_deref(), Some("https://video.example/1"));
+        let ev = event(
+            "X-GOOGLE-CONFERENCE:https://meet.google.com/aaa-bbbb-ccc\r\n\
+             CONFERENCE;VALUE=URI;LABEL=Chat:https://chat.example/1\r\n",
+        );
+        assert_eq!(ev.join_url.as_deref(), Some("https://chat.example/1"));
+        // Exchange's, folded as it comes, ahead of a link in the text.
+        let ev = event(
+            "X-MICROSOFT-ONLINEMEETINGEXTERNALLINK:\r\n\
+             X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/19%3a\r\n \
+             meeting_1\r\n\
+             DESCRIPTION:https://acme.zoom.us/j/1\r\n",
+        );
+        assert_eq!(
+            ev.join_url.as_deref(),
+            Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting_1")
+        );
+        // The event's web page joins a call only on a meeting service, and
+        // the event keeps it either way.
+        let ev = event(
+            "URL:https://example.com/launch\r\n\
+             LOCATION:Telemost https://telemost.yandex.ru/j/12345678901234\r\n",
+        );
+        assert_eq!(ev.url.as_deref(), Some("https://example.com/launch"));
+        assert_eq!(
+            ev.join_url.as_deref(),
+            Some("https://telemost.yandex.ru/j/12345678901234")
+        );
+        let ev = event(
+            "LOCATION:https://meet.google.com/aaa-bbbb-ccc\r\nURL:https://acme.zoom.us/j/1\r\n",
+        );
+        assert_eq!(ev.join_url.as_deref(), Some("https://acme.zoom.us/j/1"));
+        assert_eq!(ev.url, ev.join_url);
+        // Neither a mail address nor a phone number is a web page or a call
+        // to join on the web.
+        let ev = event("URL:mailto:pat@example.com\r\nCONFERENCE;VALUE=URI:tel:+1-555-0100\r\n");
+        assert_eq!((ev.url, ev.join_url), (None, None));
     }
 
     #[test]
@@ -1943,6 +2665,64 @@ mod tests {
             2,
             "the series and its moved occurrence"
         );
+    }
+
+    #[test]
+    fn the_stored_form_drops_every_alarm_the_reminders_read() {
+        const ALARM: &str = "ACTION:DISPLAY\r\nDESCRIPTION:Now\r\nTRIGGER:-PT1H\r\n";
+        let no_alarms = alarms::EventAlarms::default();
+        let invitation = |inside: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:plan@example.com\r\n\
+                 DTSTART:20270104T090000Z\r\nSUMMARY:Planning\r\n{inside}END:VEVENT\r\n\
+                 END:VCALENDAR\r\n"
+            )
+        };
+        // However the alarm's lines are written, as long as the reminders
+        // read them.
+        let spellings = [
+            format!("BEGIN:VALARM \r\n{ALARM}END:VALARM\r\n"),
+            format!("BEGIN;X-A=1:VALARM\r\n{ALARM}END;X-A=1:VALARM\r\n"),
+            format!("begin:valarm\r\n{ALARM}end:valarm\r\n"),
+            format!(
+                "BEGIN:VALARM\r\n{ALARM}BEGIN:VLOCATION\r\nUID:near\r\nEND:VLOCATION\r\n\
+                 END:VALARM\r\n"
+            ),
+        ];
+        for spelling in &spellings {
+            let sent = invitation(spelling);
+            assert!(alarms::parse(&sent).series.is_some(), "{sent}");
+            let stored = stored_form(&sent);
+            assert_eq!(alarms::parse(&stored), no_alarms, "{stored}");
+            let events = parse_ics(&stored);
+            assert_eq!(events.len(), 1, "{stored}");
+            assert_eq!(events[0].summary.as_deref(), Some("Planning"));
+        }
+        // And wherever the reminders find it, even where the calendar's
+        // components don't add up.
+        let misplaced = [
+            invitation(&format!(
+                "BEGIN;X-A=1:X-NOTE\r\nEND:X-NOTE\r\nBEGIN:VALARM\r\n{ALARM}END:VALARM\r\n"
+            )),
+            invitation("").replace(
+                "END:VCALENDAR",
+                &format!(
+                    "BEGIN:X-WRAP\r\nBEGIN:VEVENT\r\nUID:plan@example.com\r\n\
+                     DTSTART:20270104T090000Z\r\nBEGIN:VALARM\r\n{ALARM}END:VALARM\r\n\
+                     END:VEVENT\r\nEND:X-WRAP\r\nEND:VCALENDAR"
+                ),
+            ),
+            format!(
+                "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN;X-A=1:VEVENT\r\n\
+                 UID:plan@example.com\r\nDTSTART:20270104T090000Z\r\nBEGIN:VALARM\r\n{ALARM}\
+                 END:VALARM\r\nEND:VCALENDAR\r\n"
+            ),
+        ];
+        for sent in &misplaced {
+            assert!(alarms::parse(sent).series.is_some(), "{sent}");
+            let stored = stored_form(sent);
+            assert_eq!(alarms::parse(&stored), no_alarms, "{stored}");
+        }
     }
 
     #[test]
@@ -2156,5 +2936,83 @@ mod tests {
         assert_eq!(stands_for(occurrences), Some(first));
         assert_eq!(occurrence_start(occurrences, first), Some(moved));
         assert_eq!(stands_for(WEEKLY), None);
+    }
+
+    #[test]
+    fn guests_are_read_with_who_tells_them() {
+        let calendar = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:g@example.com\r\n\
+            DTSTART:20261210T090000Z\r\nRRULE:FREQ=WEEKLY\r\nORGANIZER:mailto:me@example.com\r\n\
+            ATTENDEE;CN=\"Doe, Ann\";PARTSTAT=ACCEPTED:mailto:ann@example.com\r\n\
+            ATTENDEE;SCHEDULE-AGENT=CLIENT:MAILTO:Bob@example.com\r\n\
+            ATTENDEE;SCHEDULE-AGENT=NONE:mailto:carol@example.com\r\n\
+            ATTENDEE;CUTYPE=ROOM:urn:uuid:room-4\r\nBEGIN:VALARM\r\n\
+            ATTENDEE:mailto:alarm@example.com\r\nEND:VALARM\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:g@example.com\r\nRECURRENCE-ID:20261217T090000Z\r\n\
+            DTSTART:20261217T100000Z\r\nATTENDEE:mailto:ANN@example.com\r\n\
+            ATTENDEE:mailto:dan@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let guests: Vec<_> = invitees(calendar)
+            .into_iter()
+            .map(|guest| (guest.address.email, guest.address.name, guest.agent))
+            .collect();
+        assert_eq!(
+            guests,
+            [
+                (
+                    "ann@example.com".to_owned(),
+                    Some("Doe, Ann".to_owned()),
+                    ScheduleAgent::Server
+                ),
+                ("Bob@example.com".to_owned(), None, ScheduleAgent::Client),
+                ("carol@example.com".to_owned(), None, ScheduleAgent::None),
+                ("dan@example.com".to_owned(), None, ScheduleAgent::Server),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_guest_is_sent_the_events_they_are_invited_to() {
+        let calendar = "BEGIN:VCALENDAR\r\nPRODID:-//Example//EN\r\nVERSION:2.0\r\n\
+            BEGIN:VTIMEZONE\r\nTZID:Europe/Madrid\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\n\
+            TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+            BEGIN:VEVENT\r\nUID:w@example.com\r\nSEQUENCE:3\r\n\
+            DTSTART;TZID=Europe/Madrid:20261207T100000\r\nRRULE:FREQ=WEEKLY\r\n\
+            ORGANIZER;SCHEDULE-AGENT=SERVER:mailto:me@example.com\r\n\
+            ATTENDEE;PARTSTAT=ACCEPTED;SCHEDULE-STATUS=2.0:mailto:ann@example.com\r\n\
+            ATTENDEE:mailto:bob@example.com\r\nX-MOZ-LASTACK:20261207T090000Z\r\n\
+            BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:w@example.com\r\n\
+            RECURRENCE-ID;TZID=Europe/Madrid:20261214T100000\r\nSEQUENCE:4\r\n\
+            DTSTART;TZID=Europe/Madrid:20261214T120000\r\nORGANIZER:mailto:me@example.com\r\n\
+            ATTENDEE:mailto:ann@example.com\r\nATTENDEE:mailto:carol@example.com\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        // Ann is invited to all of it.
+        let ann = invitation_for(calendar, "REQUEST", "ANN@example.com").unwrap();
+        assert!(ann.contains("METHOD:REQUEST"), "{ann}");
+        assert_eq!(ann.matches("BEGIN:VEVENT").count(), 2, "{ann}");
+        assert!(
+            ann.contains("ATTENDEE;PARTSTAT=ACCEPTED:mailto:ann@example.com"),
+            "{ann}"
+        );
+        assert!(ann.contains("ORGANIZER:mailto:me@example.com"), "{ann}");
+        for gone in ["SCHEDULE-", "VALARM", "X-MOZ-LASTACK", "EXDATE"] {
+            assert!(!ann.contains(gone), "{gone}: {ann}");
+        }
+        // Bob to the series, but not to the occurrence he was taken off.
+        let bob = invitation_for(calendar, "REQUEST", "bob@example.com").unwrap();
+        assert_eq!(bob.matches("BEGIN:VEVENT").count(), 1, "{bob}");
+        assert!(
+            bob.contains("EXDATE;TZID=Europe/Madrid:20261214T100000\r\nEND:VEVENT"),
+            "{bob}"
+        );
+        assert!(bob.contains("TZID:Europe/Madrid"), "{bob}");
+        // Carol to that occurrence alone.
+        let carol = invitation_for(calendar, "REQUEST", "carol@example.com").unwrap();
+        assert_eq!(carol.matches("BEGIN:VEVENT").count(), 1, "{carol}");
+        assert!(
+            carol.contains("RECURRENCE-ID;TZID=Europe/Madrid:20261214T100000"),
+            "{carol}"
+        );
+        assert!(!carol.contains("RRULE"), "{carol}");
+        assert_eq!(invitation_for(calendar, "REQUEST", "dan@example.com"), None);
     }
 }

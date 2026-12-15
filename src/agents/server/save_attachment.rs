@@ -7,6 +7,7 @@ use super::{
     listed_attachments, readable_message, turned_off,
 };
 use crate::agents::{protocol::ANSWER_TIMEOUT, tools::MAX_PATH_CHARS};
+use crate::documents::without_shell_type;
 use flectar_mail_core::{
     Core,
     agents::is_end_to_end_encrypted,
@@ -15,7 +16,7 @@ use flectar_mail_core::{
 };
 use serde_json::json;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::ErrorKind,
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
@@ -67,14 +68,18 @@ pub(super) async fn save_attachment(
         })?
         .into_std()
         .await;
-    let typed_folder = destination.typed_folder.clone();
+    let Destination {
+        folder,
+        name,
+        typed_folder,
+        path,
+        renamed,
+    } = destination;
     let saved = tokio::task::spawn_blocking(move || {
-        let size = destination
-            .folder
-            .save_new(&destination.name, &mut source)?;
+        let size = folder.save_new(&name, &mut source)?;
         // While the folder is open, no other program can move it.
         #[cfg(windows)]
-        crate::documents::mark_of_the_web(&destination.folder.path().join(&destination.name));
+        crate::documents::mark_of_the_web(&folder.path().join(&name));
         Ok::<_, std::io::Error>(size)
     })
     .await
@@ -82,7 +87,7 @@ pub(super) async fn save_attachment(
     let size = match saved {
         Ok(size) => size,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            return Err(already_there(path));
+            return Err(already_there(&path));
         }
         Err(error) => {
             return Err(Failure::Failed(format!(
@@ -91,8 +96,14 @@ pub(super) async fn save_attachment(
             )));
         }
     };
+    let renamed = if renamed {
+        " Flectar Mail added .download to the name, because Windows reads files of this type \
+         when it shows their folder."
+    } else {
+        ""
+    };
     Ok(Answer {
-        text: format!("Saved the attachment at {path} ({size} bytes)."),
+        text: format!("Saved the attachment at {path} ({size} bytes).{renamed}"),
         structured: json!({ "path": path, "size": size }),
         account_id: Some(message.account_id),
         folder_id: folder_ids.first().copied(),
@@ -143,6 +154,10 @@ struct Destination {
     name: OsString,
     /// The folder as the agent typed it.
     typed_folder: PathBuf,
+    /// The path of the new file, as the agent typed it, with `name`.
+    path: String,
+    /// The new file has a name other than the agent gave: see `saved_name`.
+    renamed: bool,
 }
 
 /// The file to make at `path`, checked. Nothing is there, and its folder
@@ -162,13 +177,21 @@ async fn new_file(core: &Core, path: &str) -> Result<Destination, Failure> {
             "{path} is a folder. Add the name of the new file to it."
         ))
     };
-    let (Some(folder), Some(name), false) = (
+    let (Some(folder), Some(typed_name), false) = (
         given.parent(),
         given.file_name(),
         path.ends_with(std::path::is_separator),
     ) else {
         return Err(names_folder());
     };
+    let name = saved_name(typed_name, cfg!(windows));
+    let renamed = name != typed_name;
+    let path = if renamed {
+        folder.join(&name).to_string_lossy().into_owned()
+    } else {
+        path.to_owned()
+    };
+    let path = path.as_str();
     let no_folder = |kind: ErrorKind| {
         Failure::Failed(format!(
             "There's no folder at {}.{}",
@@ -215,7 +238,7 @@ async fn new_file(core: &Core, path: &str) -> Result<Destination, Failure> {
     // The sender controls the file. Programs read their settings, and the
     // system finds what it starts, in these places. The path as typed and the
     // path of the open folder must both pass.
-    if holds_settings(&opened.path().join(name)) || holds_settings(given) {
+    if holds_settings(&opened.path().join(&name)) || holds_settings(given) {
         return Err(Failure::Refused(format!(
             "Agents can't save files at {path}. Hidden files and folders, and folders where apps \
              keep their settings, are closed to them."
@@ -231,8 +254,10 @@ async fn new_file(core: &Core, path: &str) -> Result<Destination, Failure> {
     match entry {
         Entry::Nothing => Ok(Destination {
             folder: opened,
-            name: name.to_owned(),
+            name,
             typed_folder: folder.to_owned(),
+            path: path.to_owned(),
+            renamed,
         }),
         Entry::Folder => Err(names_folder()),
         Entry::Other => Err(already_there(path)),
@@ -333,6 +358,16 @@ fn share_hint(sandboxed: bool, app_id: &str, kind: ErrorKind, folder: &Path) -> 
          --filesystem=\"{}\" {app_id} and restart Flectar Mail, or use Flatseal.",
         folder.display()
     )
+}
+
+/// The name of the new file for the name that the agent typed. On Windows, a
+/// shell file, such as a `.lnk` or a `.library-ms`, gets `.download` added,
+/// as the files that the user saves do: see `without_shell_type`.
+fn saved_name(typed: &OsStr, windows: bool) -> OsString {
+    match typed.to_str() {
+        Some(name) if windows => without_shell_type(name).into(),
+        _ => typed.to_owned(),
+    }
 }
 
 /// Tells if `file`, in a resolved folder, is hidden or in a folder where apps
@@ -549,21 +584,40 @@ mod tests {
         );
     }
 
+    /// Windows reads a shell file when it shows the folder of the file. A
+    /// shell file can make Windows sign in to another computer as the user
+    /// (CVE-2025-24054). Thus an agent saves one as an ordinary file there.
+    #[test]
+    fn shell_files_save_as_ordinary_files_on_windows() {
+        for (typed, saved) in [
+            ("Q4 report.library-ms", "Q4 report.library-ms.download"),
+            ("Shortcut.LNK", "Shortcut.LNK.download"),
+            ("Invoice.url. .", "Invoice.url.download"),
+            ("invoice.pdf", "invoice.pdf"),
+        ] {
+            assert_eq!(saved_name(OsStr::new(typed), true), saved);
+        }
+        let shortcut = OsStr::new("Shortcut.lnk");
+        assert_eq!(saved_name(shortcut, false), shortcut);
+    }
+
     #[test]
     fn only_listed_attachments_of_downloaded_messages_are_saved() {
         let mut message = super::super::tests::message("Hello.");
-        let attachment = |id, filename: Option<&str>, is_inline| AttachmentMeta {
+        let attachment = |id, filename: Option<&str>, is_inline, in_body| AttachmentMeta {
             id,
             filename: filename.map(Into::into),
             mime_type: Some("application/pdf".into()),
             size: Some(10),
             is_inline,
+            in_body,
         };
-        // Some apps send a file with a name as an inline part.
+        // Some apps send a file with a name as an inline part. The body
+        // shows only the second part.
         message.attachments = vec![
-            attachment(1, Some("invoice.pdf"), false),
-            attachment(2, None, true),
-            attachment(4, Some("act.pdf"), true),
+            attachment(1, Some("invoice.pdf"), false, false),
+            attachment(2, None, true, true),
+            attachment(4, Some("act.pdf"), true, false),
         ];
         message.body_state = "cached".into();
         assert!(check_attachment(&message, 1).is_ok());

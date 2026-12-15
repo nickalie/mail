@@ -92,7 +92,7 @@ async fn open_until(
 
 /// The names of the files that the message shows.
 fn names(message: &MessageDetail) -> Vec<&str> {
-    let files = message.attachments.iter().filter(|file| file.is_file());
+    let files = message.attachments.iter().filter(|file| !file.in_body);
     files.filter_map(|file| file.filename.as_deref()).collect()
 }
 
@@ -146,7 +146,7 @@ fn sent_composer_drafts_show_their_text_and_files() {
         assert_eq!(names(&message), ["receipt.pdf"]);
         let text = message.text_body.as_deref().unwrap_or_default();
         assert!(text.contains("The receipt is attached."), "{text}");
-        let file = message.attachments.iter().find(|file| file.is_file());
+        let file = message.attachments.iter().find(|file| !file.in_body);
         let opened = core.get_attachment(file.unwrap().id).await.unwrap();
         assert_eq!(std::fs::read(opened).unwrap(), bytes);
         assert!(sent_thread(&core, "invoice").await.has_attachments);

@@ -126,6 +126,7 @@ pub(super) fn clear_reader_projection(host: &ReaderRef) {
     send_later.set_open_send_time(Default::default());
     send_later.set_open_send_error(Default::default());
     send_later.set_open_send_uncertain(false);
+    send_later.set_open_send_waiting(false);
     let reminder = host.reminder();
     reminder.set_open_remind_time(Default::default());
     reminder.set_open_due(false);
@@ -152,6 +153,7 @@ pub(super) fn clear_reader_projection(host: &ReaderRef) {
     reader.set_images(ModelRc::default());
     reader.set_selection_start(Default::default());
     reader.set_selection_end(Default::default());
+    reader.set_selection_rects(ModelRc::default());
     ui.set_email_tiles(ModelRc::default());
     ui.set_email_links(ModelRc::default());
     ui.set_selected_text("".into());
@@ -177,6 +179,21 @@ pub(super) fn mailbox_text(name: &str, address: &str) -> String {
         let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{quoted}\" <{address}>")
     }
+}
+
+/// In the Scheduled view: when the open draft goes out, or why it hasn't.
+pub(super) fn project_send_later(host: &ReaderRef, email: &MailMessage) {
+    let send_later = host.send_later();
+    send_later.set_open_send_time(
+        email
+            .send_at
+            .map(|at| mail_view_model::upcoming_time(at, &Local::now()))
+            .unwrap_or_default()
+            .into(),
+    );
+    send_later.set_open_send_error(email.send_error.clone().unwrap_or_default().into());
+    send_later.set_open_send_uncertain(email.send_uncertain);
+    send_later.set_open_send_waiting(email.send_waiting);
 }
 
 /// Who a message is from and to, each with their address, and when it was
@@ -234,17 +251,7 @@ pub(super) fn apply_email(
     ui.set_selected_is_draft(
         email.folder == "Drafts" || email.send_at.is_some() || email.label == "DRAFT",
     );
-    // In the Scheduled view: when the draft goes out, or why it did not.
-    let send_later = host.send_later();
-    send_later.set_open_send_time(
-        email
-            .send_at
-            .map(|at| mail_view_model::upcoming_time(at, &Local::now()))
-            .unwrap_or_default()
-            .into(),
-    );
-    send_later.set_open_send_error(email.send_error.clone().unwrap_or_default().into());
-    send_later.set_open_send_uncertain(email.send_uncertain);
+    project_send_later(host, &email);
     ui.set_selected_initials(email.initials.clone().into());
     ui.set_selected_avatar_tone(crate::avatar_tone::avatar_tone(&email.address));
     ui.set_selected_starred(email.starred);
@@ -316,7 +323,10 @@ pub(super) fn apply_email(
     }
     let blocked = renderer::has_remote_images(html) && !allow_remote_images;
     if same_message && ui.get_remote_images_blocked() != blocked {
-        scroll = (scroll + if blocked { -60.0 } else { 60.0 }).min(0.0);
+        // The pane measures the banner even while it's hidden, so this is
+        // the room it takes or gives back.
+        let banner = ui.get_email_banner_height();
+        scroll = (scroll + if blocked { -banner } else { banner }).min(0.0);
     }
     // The source is the message's own, translated or not.
     ui.set_selected_source(email.html.as_deref().unwrap_or(&fallback_html).into());
@@ -419,8 +429,9 @@ pub(super) fn slint_email_link(link: renderer::EmailLink) -> EmailLink {
         y: link.y,
         width: link.width,
         height: link.height,
-        url: link.url.into(),
+        url: crate::link_cleaning::shown(&link.url).as_ref().into(),
         name: link.name.into(),
+        text: link.text.into(),
     }
 }
 
@@ -481,15 +492,27 @@ pub(super) fn retain_email_tiles(host: &ReaderRef, tiles: Vec<renderer::Rendered
 }
 
 pub(super) fn open_email_link(opener: &ExternalUrlOpener, url: &str) -> Result<(), String> {
-    let Some((scheme, _)) = url.trim().split_once(':') else {
+    if !url.contains(':') {
         return Err("only absolute links can be opened".into());
-    };
+    }
+    let url = external_link(url).ok_or("unsupported link type")?;
+    opener.open_external(url)?;
+    Ok(())
+}
+
+/// `url` without the blanks around it, if it is a kind of link the app has
+/// the system open: a web page, an address to write to or a number to call.
+/// Not a web address that hides its site (see [`renderer::hides_its_site`]),
+/// or one that can't be read to tell.
+pub(crate) fn external_link(url: &str) -> Option<&str> {
+    let url = url.trim();
+    let (scheme, _) = url.split_once(':')?;
     match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" | "mailto" | "tel" => {
-            opener.open_external(url.trim())?;
-            Ok(())
-        }
-        _ => Err("unsupported link type".into()),
+        "http" | "https" => url::Url::parse(url)
+            .is_ok_and(|parsed| !renderer::hides_its_site(&parsed))
+            .then_some(url),
+        "mailto" | "tel" => Some(url),
+        _ => None,
     }
 }
 
@@ -516,6 +539,11 @@ pub(super) fn sync_reader_metadata(host: &ReaderRef, renderer: &Rc<RefCell<GpuEm
     let (start, end) = renderer.selection_carets();
     reader.set_selection_start(start);
     reader.set_selection_end(end);
+    if renderer.overlay_selection() {
+        reader.set_selection_rects(ModelRc::new(VecModel::from(renderer.selection_rects())));
+    } else {
+        reader.set_selection_rects(ModelRc::default());
+    }
     if reader.get_revision() == renderer.metadata_revision as i32 {
         return;
     }

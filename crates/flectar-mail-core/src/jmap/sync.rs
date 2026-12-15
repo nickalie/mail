@@ -7,6 +7,7 @@ use crate::error::{CoreError, Result};
 use crate::events::CoreEvent;
 use crate::jmap::client::{self, ConnectedClient};
 use crate::mime::AttachmentBytes;
+use crate::jmap::held::Standing;
 use crate::models::{
     AccountConfig, Address, DownloadPolicy, MailProtocol, SenderDeliveryStatus, ServerRulesState,
     ServerSearchCursor, now_ms, roles,
@@ -1566,11 +1567,13 @@ fn primary(folders: &[repo::folders::Folder]) -> Option<&repo::folders::Folder> 
     folders.iter().min_by_key(|f| match f.role.as_deref() {
         Some(roles::INBOX) => 0,
         Some(roles::DRAFTS) => 1,
-        Some(roles::SENT) => 2,
-        Some(roles::ARCHIVE) => 3,
-        Some(roles::TRASH) => 5,
-        Some(roles::SPAM) => 6,
-        _ => 4,
+        // Mail that waits to go out is at home there, labels or not.
+        Some(roles::SCHEDULED) => 2,
+        Some(roles::SENT) => 3,
+        Some(roles::ARCHIVE) => 4,
+        Some(roles::TRASH) => 6,
+        Some(roles::SPAM) => 7,
+        _ => 5,
     })
 }
 
@@ -1661,7 +1664,11 @@ async fn persist_emails(
                 let size = i64::try_from(email.size()).map_err(|_| {
                     CoreError::Jmap(format!("Email {remote_id} size exceeds local limits"))
                 })?;
-                let existing = match repo::messages::by_jmap_id(&tx, account_id, &remote_id)? {
+                let linked = repo::messages::by_jmap_id(&tx, account_id, &remote_id)?;
+                // An Email never changes, so a message linked to it holds what
+                // the server has.
+                let same_email = linked.is_some();
+                let existing = match linked {
                     Some(row) => Some(row),
                     None => match message_id.as_deref() {
                         Some(message_id) => repo::messages::jmap_adoption_candidate(
@@ -1700,7 +1707,7 @@ async fn persist_emails(
                             &tx,
                             account_id,
                             &remote_thread,
-                            &crate::mime::normalize_subject(&subject),
+                            &crate::mime::base_subject(&subject),
                         )?,
                     },
                 };
@@ -1712,11 +1719,23 @@ async fn persist_emails(
                 let is_read = keywords.iter().any(|value| value == "$seen");
                 let is_starred = keywords.iter().any(|value| value == "$flagged");
                 let receipt_answered = keywords.iter().any(|value| value == MDN_SENT);
+                // Mail in Scheduled has not gone out yet, though the app
+                // that scheduled it may take `$draft` away, as Fastmail does.
                 let is_draft = keywords.iter().any(|value| value == "$draft")
-                    || primary_folder.role.as_deref() == Some(roles::DRAFTS);
+                    || matches!(
+                        primary_folder.role.as_deref(),
+                        Some(roles::DRAFTS | roles::SCHEDULED)
+                    );
                 let is_outgoing = primary_folder.role.as_deref() == Some(roles::SENT);
                 let is_automated = automated_email(&email);
-                let references = email.references().unwrap_or_default().to_vec();
+                // In the order a reply passes them on: References, then what
+                // only In-Reply-To names.
+                let mut references = email.references().unwrap_or_default().to_vec();
+                for id in email.in_reply_to().unwrap_or_default() {
+                    if !references.contains(id) {
+                        references.push(id.clone());
+                    }
+                }
                 let from = addresses(email.from()).into_iter().next();
                 let to = addresses(email.to());
                 let cc = addresses(email.cc());
@@ -1820,7 +1839,10 @@ async fn persist_emails(
                            is_read=CASE WHEN ?22 THEN is_read ELSE ?12 END,
                            is_starred=CASE WHEN ?22 THEN is_starred ELSE ?13 END,
                            is_draft=?14, is_outgoing=?15, is_automated=?16,
-                           has_attachments=?17, size=?18, snippet=?19, jmap_blob_id=?20,
+                           has_attachments=CASE WHEN jmap_blob_id IS ?20
+                               AND (jmap_attachments_blob_id IS ?20 OR body_state='cached')
+                               THEN has_attachments ELSE ?17 END,
+                           size=?18, snippet=?19, jmap_blob_id=?20,
                            verification_code=CASE WHEN jmap_blob_id IS NOT ?20 THEN ?23 ELSE verification_code END,
                            body_state=CASE WHEN jmap_blob_id IS NOT ?20 THEN 'none' ELSE body_state END,
                            raw_path=CASE WHEN jmap_blob_id IS NOT ?20 THEN NULL ELSE raw_path END
@@ -1858,6 +1880,11 @@ async fn persist_emails(
                         &remote_id,
                         blob_id.as_deref(),
                     )?;
+                    // The server dates an agent's draft by its upload. Another
+                    // app that changes it writes a new Email.
+                    if same_email && is_draft {
+                        repo::agent_drafts::redate(&tx, local_id)?;
+                    }
                     // Another device sent or declined the read receipt.
                     if receipt_answered {
                         repo::messages::mark_receipt_handled(&tx, local_id)?;
@@ -1868,12 +1895,7 @@ async fn persist_emails(
                         changed_threads.insert(old_thread_id);
                     }
                     tx.execute("DELETE FROM message_refs WHERE message_id=?1", params![local_id])?;
-                    for reference in &references {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO message_refs(message_id,ref_message_id) VALUES(?1,?2)",
-                            params![local_id, reference],
-                        )?;
-                    }
+                    repo::messages::insert_references(&tx, local_id, &references)?;
                 } else {
                     let from_email = from
                         .as_ref()
@@ -2310,6 +2332,7 @@ async fn store_attachments(
         .write(move |conn| {
             let tx = conn.transaction()?;
             let mut changed_threads = HashSet::new();
+            let mut recount = HashSet::new();
             for message in &batch {
                 let current = tx
                     .query_row(
@@ -2337,12 +2360,21 @@ async fn store_attachments(
                         message.message_id,
                         email.attachments().unwrap_or_default(),
                     )?;
+                    // The files listed decide the paperclip, by the rule
+                    // the other protocols follow: RFC 8621 lets a server
+                    // count the images a body shows in hasAttachment or not.
+                    if repo::messages::set_has_attachments_from_rows(&tx, message.message_id)? {
+                        recount.extend(thread_id);
+                    }
                     changed_threads.extend(thread_id);
                 }
                 tx.execute(
                     "UPDATE messages SET jmap_attachments_blob_id=?2 WHERE id=?1",
                     params![message.message_id, message.blob_id],
                 )?;
+            }
+            for thread_id in recount {
+                repo::threads::recompute(&tx, thread_id)?;
             }
             tx.commit()?;
             Ok(changed_threads.into_iter().collect::<Vec<_>>())
@@ -2374,11 +2406,8 @@ fn persist_attachment_parts(
             continue;
         };
         // Shown in the message or as a file, as a MIME part read here is.
-        let is_inline = crate::mime::part_is_inline(
-            part.content_disposition(),
-            part.content_id().is_some(),
-            part.name().is_some_and(|name| !name.is_empty()),
-        );
+        let is_inline =
+            crate::mime::part_is_inline(part.content_disposition(), part.content_id().is_some());
         let existing: Option<i64> = db
             .query_row(
                 "SELECT id FROM attachments WHERE message_id=?1 AND part_id=?2 AND jmap_blob_id=?3",
@@ -2595,24 +2624,30 @@ async fn store_bodies(
             whole.push(message.message_id);
             continue;
         };
-        // Invitations are read from their calendar parts, each its own blob.
-        let mut calendar_parts = Vec::new();
+        // Invitations and calendar files are read from their parts, each its
+        // own blob. The parts of a message this one carries aren't among
+        // them (RFC 8621 section 4.1.4).
+        let mut calendars = crate::mime::Calendars::default();
         let mut calendars_failed = None;
-        for part in attachments.iter().filter(|part| {
-            part.content_type()
-                .is_some_and(|value| value.eq_ignore_ascii_case("text/calendar"))
+        for (part, calendar) in attachments.iter().filter_map(|part| {
+            let calendar =
+                crate::mime::calendar_part(part.content_type().unwrap_or_default(), part.name())?;
+            calendar
+                .reads(part.size() as u64)
+                .then_some((part, calendar))
         }) {
             let Some(blob) = part.blob_id() else {
                 continue;
             };
             match download_message_bounded(c, blob).await {
-                Ok(bytes) => calendar_parts.push(String::from_utf8_lossy(&bytes).into_owned()),
+                Ok(bytes) => calendars.add(calendar, String::from_utf8_lossy(&bytes).into_owned()),
                 Err(error) => {
                     calendars_failed = Some(error);
                     break;
                 }
             }
         }
+        let calendar_parts = calendars.into_vec();
         if let Some(error) = calendars_failed {
             failed.push((message.message_id, error.to_string()));
             continue;
@@ -2660,7 +2695,8 @@ fn part_format(part: &jmap_client::email::EmailBodyPart) -> crate::mime::flowed:
 /// An email's text as its body parts give it, plain and sanitized HTML, each
 /// part joined as IMAP's background download joins them; None when a text
 /// part didn't come whole. A format=flowed part's paragraphs are each back
-/// on one line (RFC 3676).
+/// on one line (RFC 3676), and an email without a plain part reads as its
+/// HTML.
 fn body_text(email: &Email) -> Option<(Option<String>, Option<String>)> {
     let mut seen = HashSet::new();
     let mut plain = Vec::new();
@@ -2689,10 +2725,11 @@ fn body_text(email: &Email) -> Option<(Option<String>, Option<String>)> {
             plain.push(part_format(part).read(value.value()).into_owned());
         }
     }
-    Some((
-        (!plain.is_empty()).then(|| plain.join("\n\n")),
-        (!html.is_empty()).then(|| html.join("\n")),
-    ))
+    let html = (!html.is_empty()).then(|| html.join("\n"));
+    let plain = (!plain.is_empty())
+        .then(|| plain.join("\n\n"))
+        .or_else(|| html.as_deref().map(crate::mime::html_to_text));
+    Some((plain, html))
 }
 
 /// Stores downloaded bodies whose messages still wait for them, as a
@@ -2712,13 +2749,13 @@ async fn persist_bodies(ctx: &SyncCtx, account_id: i64, bodies: Vec<DownloadedBo
                 // Changed or opened meanwhile: header sync or the open has it.
                 let current = tx
                     .query_row(
-                        "SELECT thread_id, has_attachments FROM messages
+                        "SELECT thread_id FROM messages
                          WHERE id=?1 AND jmap_id=?2 AND jmap_blob_id=?3 AND body_state='none'",
                         params![body.message_id, body.remote_id, body.blob_id],
-                        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?)),
+                        |row| row.get::<_, Option<i64>>(0),
                     )
                     .optional()?;
-                let Some((thread_id, has_attachments)) = current else {
+                let Some(thread_id) = current else {
                     continue;
                 };
                 let message_id = body.message_id;
@@ -2751,14 +2788,15 @@ async fn persist_bodies(ctx: &SyncCtx, account_id: i64, bodies: Vec<DownloadedBo
                         repo::messages::vouched(&tx, account_id, headers.sender_verification)?,
                     )?;
                 }
-                // The paperclip stays the server's call (RFC 8621 hasAttachment).
+                // The files listed with the body decide the paperclip, as
+                // when the attachments are listed on their own.
                 repo::messages::store_body(
                     &tx,
                     message_id,
                     body.text.as_deref(),
                     body.html.as_deref(),
                     None,
-                    has_attachments,
+                    repo::messages::carries_files(&tx, message_id)?,
                     Some(&body.snippet),
                 )?;
                 if let Some(headers) = &body.headers {
@@ -3121,15 +3159,16 @@ async fn execute_action(
             let remote_id = action.payload["jmapEmailId"]
                 .as_str()
                 .ok_or_else(|| CoreError::Jmap("draft deletion has no JMAP Email id".into()))?;
-            // Sent from another of the user's devices meanwhile: what went
-            // out stays.
             let drafts =
                 ensure_role_mailbox(ctx, config.id, c, roles::DRAFTS, "Drafts", Role::Drafts)
                     .await?;
-            if super::held::left_drafts(c, remote_id, &drafts).await? {
-                return Ok(());
+            match super::held::standing(ctx, config.id, c, remote_id, &drafts).await? {
+                // Sent from another of the user's devices meanwhile: what
+                // went out stays.
+                Standing::Sent | Standing::Gone => Ok(()),
+                Standing::Scheduled => destroy_in_scheduled(c, remote_id).await.map(|_| ()),
+                Standing::Draft => destroy_email_if_present(c, remote_id).await,
             }
-            destroy_email_if_present(c, remote_id).await
         }
         "snooze" | "unsnooze" | "show_in" => Ok(()),
         other => Err(CoreError::Jmap(format!(
@@ -3250,11 +3289,68 @@ async fn apply_message_mutation<T>(
 }
 
 async fn destroy_email_if_present(c: &ConnectedClient, remote_id: &str) -> Result<()> {
+    destroy_email(c, remote_id).await.map(|_| ())
+}
+
+/// Destroy Email `remote_id`, and say whether it was still there.
+async fn destroy_email(c: &ConnectedClient, remote_id: &str) -> Result<bool> {
     match c.email_destroy(remote_id).await {
-        Ok(()) => Ok(()),
-        Err(jmap_client::Error::Set(error)) if error.type_ == SetErrorType::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(jmap_client::Error::Set(error)) if error.type_ == SetErrorType::NotFound => Ok(false),
         Err(error) => Err(client::map_error(error)),
     }
+}
+
+/// Destroy Email `remote_id`, which waits in Scheduled with no submission
+/// to send it, and say whether it was still there. Cyrus lets only a
+/// submission take mail out of Scheduled, and refuses: the message stays on
+/// the server, out of the way of the draft's new Email.
+async fn destroy_in_scheduled(c: &ConnectedClient, remote_id: &str) -> Result<bool> {
+    match c.email_destroy(remote_id).await {
+        Err(jmap_client::Error::Set(error)) if error.type_ == SetErrorType::Forbidden => {
+            tracing::info!(%error, "the JMAP server keeps a message in Scheduled");
+            Ok(true)
+        }
+        Ok(()) => Ok(true),
+        Err(jmap_client::Error::Set(error)) if error.type_ == SetErrorType::NotFound => Ok(false),
+        Err(error) => Err(client::map_error(error)),
+    }
+}
+
+/// The Email of draft `draft_id` while the draft is an agent's.
+async fn agent_upload(ctx: &SyncCtx, draft_id: i64) -> Result<Option<String>> {
+    ctx.db
+        .read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT m.jmap_id
+                     FROM agent_drafts d JOIN messages m ON m.id = d.draft_id
+                     WHERE d.draft_id = ?1 AND m.jmap_id IS NOT NULL",
+                    params![draft_id],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .await
+}
+
+/// Whether Email `email_id` is in Drafts, `drafts`, still. Another app that
+/// changes a draft writes a new Email, and one that sends it files it.
+async fn in_drafts(c: &ConnectedClient, email_id: &str, drafts: &str) -> Result<bool> {
+    let mut request = c.request();
+    request
+        .get_email()
+        .account_id(&c.account_id)
+        .ids([email_id])
+        .properties([jmap_client::email::Property::MailboxIds]);
+    let mut response = c
+        .send_single::<jmap_client::core::response::EmailGetResponse>(request)
+        .await
+        .map_err(client::map_error)?;
+    Ok(response
+        .take_list()
+        .first()
+        .is_some_and(|email| email.mailbox_ids().contains(&drafts)))
 }
 
 async fn query_draft_by_message_id(
@@ -3336,7 +3432,7 @@ async fn build_draft_message(
     c: &ConnectedClient,
     draft_id: i64,
 ) -> Result<(String, Vec<u8>)> {
-    let (detail, reply_to, bcc, mut references, in_reply_to, stored_message_id, attachments) = ctx
+    let (detail, reply_to, bcc, references, in_reply_to, stored_message_id, attachments) = ctx
         .db
         .read(move |conn| {
             let detail = repo::messages::detail(conn, draft_id)?;
@@ -3373,8 +3469,6 @@ async fn build_draft_message(
             ))
         })
         .await?;
-    references.sort();
-    references.dedup();
 
     let server_max_upload = c
         .client
@@ -3528,6 +3622,7 @@ async fn save_draft_action(
         .read(move |conn| Ok(repo::messages::get_row(conn, draft_id)?.and_then(|row| row.jmap_id)))
         .await?;
     let discovered = query_draft_by_message_id(c, &draft_mailbox, &message_id).await?;
+    let saving = action.kind == "save_draft";
     if let Some(discovered) = discovered
         && existing_remote.as_deref() != Some(discovered.as_str())
     {
@@ -3535,7 +3630,22 @@ async fn save_draft_action(
             destroy_email_if_present(c, &discovered).await?;
             return Ok(());
         }
+        // Another app saved the draft, or an earlier upload's answer was
+        // lost. Either way, the server's version stays, not an agent's.
+        if saving {
+            crate::sync::drop_agent_save(ctx, draft_id).await?;
+        }
         persist_remote_draft(ctx, draft_id, discovered, None, None).await?;
+        return Ok(());
+    }
+    // An agent changes only its own draft. Another app that changed it wrote
+    // a new Email, and one that sent, discarded or moved it took it out of
+    // Drafts: the user's version stays.
+    if saving
+        && let Some(known) = agent_upload(ctx, draft_id).await?
+        && !in_drafts(c, &known, &draft_mailbox).await?
+    {
+        crate::sync::drop_agent_save(ctx, draft_id).await?;
         return Ok(());
     }
 
@@ -3548,16 +3658,22 @@ async fn save_draft_action(
         return Ok(());
     }
     if let Some(existing) = existing_remote {
-        // An Email that left Drafts went out, from another of the user's
-        // devices: it stays as the message that was sent, never replaced.
-        // A send of this draft then finds it sent, and a save keeps the
-        // draft as a new Email.
-        if super::held::left_drafts(c, &existing, &draft_mailbox).await? {
-            if action.kind == "send" {
-                return Ok(());
-            }
-        } else {
-            destroy_email_if_present(c, &existing).await?;
+        let standing = super::held::standing(ctx, config.id, c, &existing, &draft_mailbox).await?;
+        let there = match standing {
+            // An Email that left Drafts went out, from another of the user's
+            // devices: it stays as the message that was sent, never
+            // replaced. A send of this draft then finds it sent, and a save
+            // keeps the draft as a new Email.
+            Standing::Sent if action.kind == "send" => return Ok(()),
+            Standing::Sent => true,
+            Standing::Scheduled => destroy_in_scheduled(c, &existing).await?,
+            Standing::Draft => destroy_email(c, &existing).await?,
+            Standing::Gone => false,
+        };
+        // Gone since the check above: the user sent or discarded the agent's
+        // draft in another app.
+        if !there && saving && crate::sync::drop_agent_save(ctx, draft_id).await? {
+            return Ok(());
         }
     }
     if !action_is_inflight(ctx, action.id).await? {
@@ -3670,7 +3786,8 @@ pub(super) async fn send_action(
         || super::held::live_submission(c, &remote_email)
             .await?
             .is_some()
-        || super::held::left_drafts(c, &remote_email, &drafts).await?;
+        || super::held::standing(ctx, config.id, c, &remote_email, &drafts).await?
+            == Standing::Sent;
     if !already_submitted {
         let (sender_email, identity_id) = draft_sending_identity(ctx, c, draft_id).await?;
         let (request, create_id) = submission_request(
@@ -3852,7 +3969,7 @@ async fn went_out(
     }
     for email in emails {
         if super::held::live_submission(c, &email).await?.is_some()
-            || super::held::left_drafts(c, &email, &drafts).await?
+            || super::held::standing(ctx, config.id, c, &email, &drafts).await? == Standing::Sent
         {
             return Ok(Some(email));
         }
@@ -4131,14 +4248,7 @@ fn submission_request<'a>(
 /// one of the send: the next sync shows the Email where the server keeps
 /// it.
 pub(super) async fn file_sent_email(c: &ConnectedClient, remote_email: &str, sent_mailbox: &str) {
-    let mut request = c.request();
-    request
-        .set_email()
-        .account_id(&c.account_id)
-        .update(remote_email)
-        .mailbox_ids([sent_mailbox])
-        .keyword("$draft", false)
-        .keyword("$seen", true);
+    let request = filing_request(c, remote_email, sent_mailbox);
     let filed = match c.send_single::<EmailSetResponse>(request).await {
         Ok(mut response) => match response.updated(remote_email) {
             Ok(_) => Ok(()),
@@ -4150,6 +4260,23 @@ pub(super) async fn file_sent_email(c: &ConnectedClient, remote_email: &str, sen
     if let Err(error) = filed {
         tracing::warn!(email_id = remote_email, %error, "could not file a sent message in Sent");
     }
+}
+
+/// The Email/set that files Email `remote_email` in Sent, no longer a draft.
+pub(super) fn filing_request<'a>(
+    c: &'a ConnectedClient,
+    remote_email: &str,
+    sent_mailbox: &str,
+) -> jmap_client::core::request::Request<'a> {
+    let mut request = c.request();
+    request
+        .set_email()
+        .account_id(&c.account_id)
+        .update(remote_email)
+        .mailbox_ids([sent_mailbox])
+        .keyword("$draft", false)
+        .keyword("$seen", true);
+    request
 }
 
 fn identity_matches(identity: &str, from: &str) -> bool {
@@ -4441,10 +4568,14 @@ async fn fetch_body_over(
     let raw = download_message_bounded(connected, &expected_blob).await?;
     let parsed = crate::mime::parse_message(&raw)?;
     let calendar_events = crate::sync::ingest::calendar_parts(&parsed);
-    let dir = ctx.paths.mail_dir(config.id);
-    tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join(format!("{message_id}.jmap.eml"));
-    crate::file_io::write_atomic(&path, &raw, "JMAP message cache").await?;
+    let path = crate::mail_files::write(
+        &ctx.paths,
+        config.id,
+        &format!("{message_id}.jmap.eml"),
+        &raw,
+        "JMAP message cache",
+    )
+    .await?;
     let path_string = path.to_string_lossy().into_owned();
     let guarded_remote = remote_id.clone();
     let guarded_blob = expected_blob.clone();

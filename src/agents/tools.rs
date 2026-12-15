@@ -167,9 +167,10 @@ Agents can't send. Only works when the user lets agents write drafts.",
     Tool {
         name: "update_draft",
         title: "Change a draft",
-        description: "Changes a draft an agent wrote, while the user hasn't changed it. Only the \
-fields given change. attach adds files from the user's computer, when the user lets agents attach \
-files, and remove_attachments takes attachments off.",
+        description: "Changes a draft an agent wrote, while the user hasn't changed it or moved \
+it to Trash or Spam. If the user changed or discarded it in another app, the change can still be \
+dropped. Only the fields given change. attach adds files from the user's computer, when the \
+user lets agents attach files, and remove_attachments takes attachments off.",
         input_schema: update_draft,
         effect: Effect {
             read_only: false,

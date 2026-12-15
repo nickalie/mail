@@ -77,6 +77,8 @@ fn accordion_changed(before: &[SidebarRow], after: &[SidebarRow]) -> bool {
                     | SidebarRowKind::CategoriesSection
                     | SidebarRowKind::GlobalLabelsSection
                     | SidebarRowKind::AccountLabelsSection
+                    | SidebarRowKind::AccountLabelsMore
+                    | SidebarRowKind::MailboxesMore
             ) && old.open != row.open)
                 || (row.kind == SidebarRowKind::Folder
                     && old.mailbox.expanded != row.mailbox.expanded)
@@ -137,7 +139,7 @@ impl SidebarModel {
     }
 }
 
-fn collapse_new_account_label_sections(
+fn collapse_new_account_sections(
     account_ids: impl IntoIterator<Item = i64>,
     initialized: &mut HashSet<i64>,
     collapsed: &mut HashSet<String>,
@@ -147,6 +149,8 @@ fn collapse_new_account_label_sections(
             collapsed.insert(format!("account-labels:{account_id}"));
             // A Gmail account's labels under More, as in Gmail (#253).
             collapsed.insert(format!("account-labels-more:{account_id}"));
+            // The account's mailboxes under More (#665).
+            collapsed.insert(crate::sidebar_views::account_more_key(account_id));
         }
     }
 }
@@ -193,10 +197,12 @@ fn same_row(a: &SidebarRow, b: &SidebarRow) -> bool {
         color,
         has_custom_color,
         status,
+        opens_shared_mailboxes,
     } = &a.mailbox;
     let other = &b.mailbox;
     a.key == b.key
         && a.kind == b.kind
+        && a.view == b.view
         && a.open == b.open
         && a.show_row == b.show_row
         && a.reveal_row == b.reveal_row
@@ -226,6 +232,7 @@ fn same_row(a: &SidebarRow, b: &SidebarRow) -> bool {
         && *color == other.color
         && *has_custom_color == other.has_custom_color
         && *status == other.status
+        && *opens_shared_mailboxes == other.opens_shared_mailboxes
         && (!has_avatar || *avatar_image == other.avatar_image)
 }
 
@@ -302,7 +309,7 @@ pub(super) fn refresh_sidebar_with_motion(state: &Rc<RefCell<InboxState>>, anima
         collapsed_folder_ids,
         ..
     } = &mut *state;
-    collapse_new_account_label_sections(
+    collapse_new_account_sections(
         account_ids,
         initialized_sidebar_accounts,
         collapsed_sidebar_sections,
@@ -330,6 +337,9 @@ pub(super) fn refresh_sidebar_with_motion(state: &Rc<RefCell<InboxState>>, anima
         if let Some(status) = statuses.get(&mailbox.account_id) {
             mailbox.status = status.clone();
         }
+        mailbox.opens_shared_mailboxes = state.account_configs.iter().any(|config| {
+            config.id == i64::from(mailbox.account_id) && config.opens_shared_mailboxes()
+        });
     }
     let account_names = mailboxes
         .iter()
@@ -373,7 +383,15 @@ pub(super) fn refresh_sidebar_with_motion(state: &Rc<RefCell<InboxState>>, anima
                 .and_then(|local| i32::try_from(local.account_id).ok()),
         )
     };
+    crate::sidebar_views::annotate(&mut rows, &state.sidebar_views);
     if !filtering {
+        crate::sidebar_views::place(
+            &mut rows,
+            &state.sidebar_views,
+            &state.non_empty_views,
+            &state.scope.to_string(),
+            &state.collapsed_sidebar_sections,
+        );
         crate::saved_searches::place(
             &mut rows,
             &state.saved_searches,
@@ -608,12 +626,10 @@ fn account_label_rows(
         .partition(|label| more.contains(&label.id));
     let mut rows = label_tree_rows(listed, account_id, collapsed);
     if !under_more.is_empty() {
-        // Shut at first, and below the labels it shows, as in Gmail.
+        // Shut at first, below the labels it shows, and the others open
+        // below it, as in Gmail.
         let key = format!("account-labels-more:{account_id}");
         let open = !collapsed.contains(&key);
-        if open {
-            rows.extend(label_tree_rows(under_more, account_id, collapsed));
-        }
         rows.push(SidebarRow {
             open,
             mailbox: MailboxRow {
@@ -622,6 +638,9 @@ fn account_label_rows(
             },
             ..row(Kind::AccountLabelsMore, &key)
         });
+        if open {
+            rows.extend(label_tree_rows(under_more, account_id, collapsed));
+        }
     }
     rows
 }
@@ -915,6 +934,8 @@ fn account_rows(
                     mailbox: MailboxRow {
                         account_id,
                         folder_id: -1,
+                        // The New folder dialog can offer it as the place.
+                        context: account_name.clone(),
                         ..Default::default()
                     },
                     ..row(Kind::NewFolder, format!("new-folder:{account_id}"))
@@ -1227,14 +1248,14 @@ mod tests {
     fn new_account_labels_start_collapsed_without_collapsing_accounts() {
         let mut initialized = HashSet::new();
         let mut collapsed = defaults();
-        collapse_new_account_label_sections([1, 2], &mut initialized, &mut collapsed);
+        collapse_new_account_sections([1, 2], &mut initialized, &mut collapsed);
         assert!(!collapsed.contains("account:1"));
         assert!(collapsed.contains("account-labels:1"));
         assert!(!collapsed.contains("account:2"));
         assert!(collapsed.contains("account-labels:2"));
 
         collapsed.remove("account-labels:1");
-        collapse_new_account_label_sections([1, 2, 3], &mut initialized, &mut collapsed);
+        collapse_new_account_sections([1, 2, 3], &mut initialized, &mut collapsed);
         assert!(!collapsed.contains("account:1"));
         assert!(!collapsed.contains("account-labels:1"));
         assert!(!collapsed.contains("account:3"));
@@ -1378,10 +1399,12 @@ mod tests {
                 .iter()
                 .any(|row| { row.kind == Kind::NewFolder && row.mailbox.account_id == 1 })
         );
-        assert!(
-            rows.iter()
-                .any(|row| { row.kind == Kind::NewFolder && row.mailbox.account_id == 2 })
-        );
+        // It names the account, which New folder can offer as the place.
+        assert!(rows.iter().any(|row| {
+            row.kind == Kind::NewFolder
+                && row.mailbox.account_id == 2
+                && row.mailbox.context == "Same display name"
+        }));
         assert!(
             !rows
                 .iter()
@@ -1572,16 +1595,16 @@ mod tests {
             rows(&HashSet::from(["account-labels-more:1".to_owned()])),
             ["Work", "Travel", "account-labels-more:1 open=false"]
         );
-        // Open, the rest show above it, as a tree of their own.
+        // Open, the rest show below it, as a tree of their own.
         assert_eq!(
             rows(&HashSet::new()),
             [
                 "Work",
                 "Travel",
+                "account-labels-more:1 open=true",
                 "Old",
                 "2019",
                 "Receipts",
-                "account-labels-more:1 open=true"
             ]
         );
         // Other accounts' labels show whatever their listing.
@@ -1604,15 +1627,18 @@ mod tests {
     }
 
     #[test]
-    fn a_new_accounts_more_starts_shut() {
+    fn a_new_accounts_more_rows_start_shut() {
         let mut initialized = HashSet::new();
         let mut collapsed = HashSet::new();
-        collapse_new_account_label_sections([1], &mut initialized, &mut collapsed);
+        collapse_new_account_sections([1], &mut initialized, &mut collapsed);
         assert!(collapsed.contains("account-labels-more:1"));
-        // Opened later, it stays open.
+        assert!(collapsed.contains("mailboxes-more:1"));
+        // Opened later, they stay open.
         collapsed.remove("account-labels-more:1");
-        collapse_new_account_label_sections([1], &mut initialized, &mut collapsed);
+        collapsed.remove("mailboxes-more:1");
+        collapse_new_account_sections([1], &mut initialized, &mut collapsed);
         assert!(!collapsed.contains("account-labels-more:1"));
+        assert!(!collapsed.contains("mailboxes-more:1"));
     }
 
     #[test]
@@ -2453,6 +2479,7 @@ mod interaction_tests {
                 enabled: true,
                 is_default: id == 1,
                 last_synced_at: None,
+                connection_id: 1,
             })
             .collect();
         let calendar = Rc::new(RefCell::new(calendar));
