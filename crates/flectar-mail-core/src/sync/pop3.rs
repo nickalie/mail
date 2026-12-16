@@ -92,18 +92,21 @@ pub(crate) async fn run(ctx: SyncCtx, mut config: AccountConfig, mut inputs: Inp
                     backoff.reset();
                     refused = false;
                     unexplained_refusal = false;
-                    set_state(&ctx, account_id, "idle").await;
                     ctx.bus.emit(CoreEvent::NetworkState { online: true });
                     match synced {
                         Synced::Complete => {
+                            set_state(&ctx, account_id, "idle").await;
                             caught_up(&ctx, account_id, started).await;
                             finish(&mut waiters, Ok(()));
                             next_check()
                         }
+                        // The download goes on in the next session, so the
+                        // account does not show as idle with mail to come.
                         Synced::Partial => {
                             finish(&mut waiters, Ok(()));
                             Some(Instant::now() + CONTINUE_AFTER)
                         }
+                        // Nothing was checked, so the state stays as it was.
                         Synced::NotBefore(at) => {
                             finish(&mut waiters, Err(wait_message(at)));
                             Some(instant_at(at))

@@ -110,24 +110,28 @@ fn coverage(
         return Err(CoreError::NotFound(format!("account {account_id}")));
     };
     let protocol = account.mail_protocol;
-    let settings = repo::accounts::get_config(conn, account_id)?
-        .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?
-        .settings;
+    let config = repo::accounts::get_config(conn, account_id)?
+        .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?;
+    let settings = config.settings;
 
-    // A server's own All Mail repeats the mail of the other folders, and an
-    // IMAP account does not sync it.
-    let repeats = |folder: &repo::folders::Folder| {
+    // An IMAP account does not sync All Mail. It usually repeats the mail of
+    // the other folders, but on Gmail archived mail with no label is only
+    // there.
+    let all_mail = |folder: &repo::folders::Folder| {
         protocol == MailProtocol::Imap && folder.role.as_deref() == Some(roles::ALL)
     };
+    let gmail = ["imap.gmail.com", "imap.googlemail.com"]
+        .iter()
+        .any(|host| config.incoming_host.eq_ignore_ascii_case(host));
     let refused = repo::folders::sync_refusals(conn, Some(account_id))?;
     let (synced, left_out): (Vec<_>, Vec<_>) = folders.iter().copied().partition(|folder| {
-        !repeats(folder)
+        !all_mail(folder)
             && repo::folders::syncs(folder, &settings.unsynced_folders)
             && !refused.contains_key(&folder.id)
     });
     let folder_not_synced = left_out
         .iter()
-        .any(|folder| folders.len() == 1 || !repeats(folder));
+        .any(|folder| folders.len() == 1 || gmail || !all_mail(folder));
 
     let downloading = || -> Result<bool> {
         Ok(match protocol {
@@ -159,9 +163,18 @@ fn coverage(
                 .iter()
                 .filter(|state| synced.iter().any(|folder| folder.id == state.id))
                 .any(|state| state.item_state.is_none() || state.listing),
-            MailProtocol::Pop3 => repo::pop3::sync_state(conn, account_id)?
-                .first_synced_at
-                .is_none(),
+            // A message that did not download is still on the server.
+            MailProtocol::Pop3 => {
+                repo::pop3::sync_state(conn, account_id)?
+                    .first_synced_at
+                    .is_none()
+                    || conn
+                        .prepare(
+                            "SELECT 1 FROM pop3_uidls WHERE account_id = ?1
+                             AND state = 'failed' AND missing_since IS NULL",
+                        )?
+                        .exists(params![account_id])?
+            }
             MailProtocol::Local => false,
         })
     };
@@ -277,6 +290,13 @@ mod tests {
                 "INSERT INTO pop3_sync_state (account_id) VALUES (1)",
                 "UPDATE pop3_sync_state SET first_synced_at = 1",
             ),
+            (
+                "pop3",
+                "INSERT INTO pop3_sync_state (account_id, first_synced_at) VALUES (1, 1);
+                 INSERT INTO pop3_uidls (account_id, uidl, state, size, attempts)
+                 VALUES (1, 'too-large', 'failed', 1, 1)",
+                "UPDATE pop3_uidls SET missing_since = 1",
+            ),
         ] {
             let conn = account(protocol);
             conn.execute_batch(downloading).unwrap();
@@ -287,6 +307,38 @@ mod tests {
             let after = inbox_coverage(&conn);
             assert_eq!(after.state, CoverageState::UpToDate, "{protocol}");
             assert_eq!(after.inbox_server_only_unread, Some(Some(3)), "{protocol}");
+        }
+    }
+
+    /// An IMAP account does not sync All Mail. Only on Gmail does All Mail
+    /// have mail that no other folder has.
+    #[test]
+    fn all_mail_counts_only_where_it_has_its_own_mail() {
+        for (host, account_state) in [
+            ("imap.example", CoverageState::UpToDate),
+            (
+                "imap.gmail.com",
+                CoverageState::Unknown(CoverageProblem::FolderNotSynced),
+            ),
+        ] {
+            let conn = account("imap");
+            conn.execute_batch(&format!(
+                "UPDATE accounts SET incoming_host = '{host}';
+                 INSERT INTO folders (id, account_id, path, role) VALUES (2, 1, 'All', 'all')"
+            ))
+            .unwrap();
+            let readable = HashSet::from([1, 2]);
+            let state = |folders: &[i64]| {
+                coverage(&conn, 1, folders, &readable, None, CAUGHT_UP)
+                    .unwrap()
+                    .state
+            };
+            assert_eq!(state(&[1, 2]), account_state, "{host}");
+            assert_eq!(
+                state(&[2]),
+                CoverageState::Unknown(CoverageProblem::FolderNotSynced),
+                "{host}"
+            );
         }
     }
 }

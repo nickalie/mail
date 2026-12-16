@@ -2269,6 +2269,9 @@ async fn run_cycle(
     }
 
     let mut left_inbox = false;
+    // A folder with more new mail than one pass fetches reads on at once, so
+    // the account does not show as idle with mail still to come.
+    let mut forward_remaining = false;
     let mut refused = Vec::new();
     // The folders the server turned down before, which show what it said
     // until a sync of them goes through (#979).
@@ -2301,7 +2304,8 @@ async fn run_cycle(
         )
         .await
         {
-            Ok(_) => {
+            Ok(more) => {
+                forward_remaining |= more;
                 listing.refused_but_listed.remove(&folder.id);
                 if refusals.remove(&folder.id).is_some() {
                     note_refusal(ctx, account_id, folder.id, None).await?;
@@ -2375,7 +2379,7 @@ async fn run_cycle(
         .write(move |conn| repo::actions::gc(conn, now_ms() - 7 * 24 * 3600 * 1000))
         .await;
 
-    Ok(listed_new)
+    Ok(listed_new || forward_remaining)
 }
 
 /// Notes on a folder what the server said when it turned down its sync, or
