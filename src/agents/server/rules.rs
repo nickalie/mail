@@ -254,7 +254,11 @@ fn only_known(what: &str, given: &Map<String, Value>, known: &[&str]) -> Result<
 
 /// One line of text, without what surrounds it.
 fn line(name: &str, text: &str, longest: usize) -> Result<String, Failure> {
-    let text = text.trim();
+    exact_line(name, text.trim(), longest)
+}
+
+/// One line of text, as written.
+fn exact_line(name: &str, text: &str, longest: usize) -> Result<String, Failure> {
     if text.chars().count() > longest {
         return failed(format!("{name} takes {longest} characters at most."));
     }
@@ -368,7 +372,13 @@ fn condition(number: usize, given: &Map<String, Value>) -> Result<RuleCondition,
         Some(Value::Number(number)) if field == RuleField::Size => number.to_string(),
         _ => given.string("value")?.unwrap_or_default().to_owned(),
     };
-    let text = line(&format!("{what}: value"), &value, MAX_VALUE_CHARS)?;
+    let name = format!("{what}: value");
+    // A pattern is kept as written, as the rule editor keeps it: spaces can
+    // matter in it.
+    let text = match op {
+        RuleOp::Matches => exact_line(&name, &value, MAX_VALUE_CHARS)?,
+        _ => line(&name, &value, MAX_VALUE_CHARS)?,
+    };
     let value = match op {
         RuleOp::Exists if text.is_empty() => text,
         RuleOp::Exists => {
@@ -381,8 +391,7 @@ fn condition(number: usize, given: &Map<String, Value>) -> Result<RuleCondition,
         RuleOp::Over | RuleOp::Under => {
             return failed(format!("{what}: value must be a size in KB, such as 500."));
         }
-        // Trimmed as the rule editor saves it.
-        RuleOp::Matches if !text.is_empty() && is_valid_pattern(&text) => text,
+        RuleOp::Matches if !text.trim().is_empty() && is_valid_pattern(&text) => text,
         RuleOp::Matches => {
             return failed(format!(
                 "{what}: value is not a regular expression Flectar Mail can use. It takes no \
@@ -465,6 +474,17 @@ fn action(number: usize, given: &Map<String, Value>) -> Result<RuleAction, Failu
 
 // What agents read.
 
+/// The value of `condition` as agents read it: cleaned, but a pattern keeps
+/// the spaces around it, as `condition` takes them.
+fn shown(condition: &RuleCondition) -> String {
+    let clean = one_line(&condition.value);
+    if condition.op == RuleOp::Matches && clean == condition.value.trim_matches(' ') {
+        condition.value.clone()
+    } else {
+        clean
+    }
+}
+
 /// `given`, with the conditions that came back as agents read them as they
 /// are in `before`: what was cleaned away for agents stays in the rule.
 fn kept(before: &[RuleCondition], given: Vec<RuleCondition>) -> Vec<RuleCondition> {
@@ -477,7 +497,7 @@ fn kept(before: &[RuleCondition], given: Vec<RuleCondition>) -> Vec<RuleConditio
                     given
                         == RuleCondition {
                             header: one_line(&condition.header),
-                            value: one_line(&condition.value),
+                            value: shown(condition),
                             ..(*condition).clone()
                         }
                 })
@@ -615,7 +635,7 @@ fn rule_json(scope: &Scope, labels: &[Label], servers: &[ServerRules], rule: &Ma
                 given["header"] = one_line(&condition.header).into();
             }
             if condition.op != RuleOp::Exists {
-                given["value"] = one_line(&condition.value).into();
+                given["value"] = shown(condition).into();
             }
             given
         })
@@ -707,7 +727,7 @@ fn rule_text(
             }
             words.push(comparison_word(condition.op, condition.negate).to_owned());
             if condition.op != RuleOp::Exists {
-                words.push(format!("\"{}\"", one_line(&condition.value)));
+                words.push(format!("\"{}\"", shown(condition)));
             }
             words.join(" ")
         })
@@ -1017,6 +1037,7 @@ pub(super) async fn delete_rule(
     arguments: Arguments<'_>,
 ) -> Result<Answer, Failure> {
     allowed(access)?;
+    only_known("delete_rule", arguments.0, &["rule_id"])?;
     let rule_id = arguments.required_integer("rule_id")?;
     let rules = Rules::load(core).await?;
     let rule = rules.find_to_change(scope, rule_id)?.clone();
@@ -1044,6 +1065,7 @@ pub(super) async fn reorder_rules(
     arguments: Arguments<'_>,
 ) -> Result<Answer, Failure> {
     allowed(access)?;
+    only_known("reorder_rules", arguments.0, &["rule_ids"])?;
     let wanted = arguments.ids("rule_ids")?.unwrap_or_default();
     let rules = Rules::load(core).await?;
     for &rule_id in &wanted {
@@ -1217,6 +1239,7 @@ pub(super) async fn run_rule(
     arguments: Arguments<'_>,
 ) -> Result<Answer, Failure> {
     allowed(access)?;
+    only_known("run_rule", arguments.0, &["rule_id", "limit", "cursor"])?;
     let rule_id = arguments.required_integer("rule_id")?;
     let limit = match arguments.integer("limit")? {
         None => None,

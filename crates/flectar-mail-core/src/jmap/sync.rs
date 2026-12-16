@@ -1658,7 +1658,7 @@ fn addresses(values: Option<&[jmap_client::email::EmailAddress]>) -> Vec<Address
         .collect()
 }
 
-fn primary(folders: &[repo::folders::Folder]) -> Option<&repo::folders::Folder> {
+pub(crate) fn primary(folders: &[repo::folders::Folder]) -> Option<&repo::folders::Folder> {
     folders.iter().min_by_key(|f| match f.role.as_deref() {
         Some(roles::INBOX) => 0,
         Some(roles::DRAFTS) => 1,

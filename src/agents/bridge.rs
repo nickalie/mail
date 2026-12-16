@@ -3015,7 +3015,7 @@ mod tests {
                         false
                     ),
                     condition(RuleField::Subject, RuleOp::Contains, "offer", true),
-                    condition(RuleField::Subject, RuleOp::Matches, "invoice \\d+", false),
+                    condition(RuleField::Subject, RuleOp::Matches, "invoice \\d+ ", false),
                     condition(RuleField::Size, RuleOp::Over, "500", false),
                     RuleCondition {
                         header: "X-Bill".into(),
@@ -3621,6 +3621,10 @@ mod tests {
                 "regular expression",
             ),
             (
+                condition(json!({ "field": "subject", "comparison": "matches", "value": "ad\n" })),
+                "must be one line",
+            ),
+            (
                 condition(json!({ "field": "header", "comparison": "exists" })),
                 "X-Spam-Flag",
             ),
@@ -3694,6 +3698,21 @@ mod tests {
                 "from 1 to 100",
             ),
             ("preview_rule", json!({}), "Pass only a rule_id"),
+            (
+                "run_rule",
+                json!({ "rule_id": one, "dry_run": true }),
+                "run_rule takes no dry_run",
+            ),
+            (
+                "delete_rule",
+                json!({ "rule_id": one, "force": true }),
+                "takes no force",
+            ),
+            (
+                "reorder_rules",
+                json!({ "rule_ids": [two, one], "account_id": 1 }),
+                "takes no account_id",
+            ),
         ] {
             let error = host.call(tool, arguments).await.unwrap_err();
             assert!(error.contains(words), "{tool}: {error}");

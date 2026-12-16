@@ -17439,30 +17439,57 @@ fn revert_action(
                 }
             }
         }
-        // The copy leaves the folder, unless the mail moved there since. The
-        // actions after it that go back with it are already back.
+        // The copy leaves the folder, unless the mail moved there since: then
+        // that folder is the only one it is in. Its main folder alone cannot
+        // tell, as a sync makes the copy the main folder of mail in Trash or
+        // Spam. The actions after it that go back with it are already back.
         "copy" => {
             if let (Some(mid), Some(target)) =
                 (action.message_id, action.payload["targetFolderId"].as_i64())
-                && repo::messages::get_row(&tx, mid)?
-                    .is_some_and(|row| row.folder_id != Some(target))
             {
-                tx.execute(
-                    "DELETE FROM message_folders WHERE message_id = ?1 AND folder_id = ?2",
-                    rusqlite::params![mid, target],
-                )?;
-                if !was_pending {
-                    // On the server a copy sets the folders the mail is in
-                    // here, so the same action takes the copy away.
-                    repo::actions::enqueue(
-                        &tx,
-                        action.account_id,
-                        "copy",
-                        Some(mid),
-                        thread_id,
-                        &action.payload,
-                        None,
-                    )?;
+                let left = tx
+                    .prepare(
+                        "SELECT folder_id FROM message_folders
+                         WHERE message_id = ?1 AND folder_id <> ?2",
+                    )?
+                    .query_map(rusqlite::params![mid, target], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let removed = !left.is_empty()
+                    && tx.execute(
+                        "DELETE FROM message_folders WHERE message_id = ?1 AND folder_id = ?2",
+                        rusqlite::params![mid, target],
+                    )? > 0;
+                if removed {
+                    if repo::messages::get_row(&tx, mid)?
+                        .is_some_and(|row| row.folder_id == Some(target))
+                    {
+                        let folders = left
+                            .into_iter()
+                            .map(|id| repo::folders::get(&tx, id))
+                            .collect::<Result<Vec<_>>>()?
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>();
+                        if let Some(main) = jmap::sync::primary(&folders) {
+                            tx.execute(
+                                "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
+                                rusqlite::params![mid, main.id],
+                            )?;
+                        }
+                    }
+                    if !was_pending {
+                        // On the server a copy sets the folders the mail is in
+                        // here, so the same action takes the copy away.
+                        repo::actions::enqueue(
+                            &tx,
+                            action.account_id,
+                            "copy",
+                            Some(mid),
+                            thread_id,
+                            &action.payload,
+                            None,
+                        )?;
+                    }
                 }
             }
         }
