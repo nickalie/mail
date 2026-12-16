@@ -8648,9 +8648,8 @@ impl Core {
         }
         let unread = stored.unpacked.is_none()
             && crate::mime::tnef::is_tnef(stored.mime_type.as_deref(), stored.filename.as_deref());
-        // A winmail.dat is not text, also if its part gives no type.
         let path = self
-            .cached_attachment(attachment_id, stored, original || unread)
+            .cached_attachment(attachment_id, stored, original)
             .await?;
         if unread {
             self.unpack(attachment_id, &path).await;
@@ -8717,7 +8716,7 @@ impl Core {
 
     /// The cached copy of attachment `attachment_id`, whose row is `stored`,
     /// downloaded or extracted first if need be. With `original`, the copy has
-    /// the bytes of its sender.
+    /// the bytes of its sender. The copy of a winmail.dat always has them.
     async fn cached_attachment(
         &self,
         attachment_id: i64,
@@ -8732,10 +8731,14 @@ impl Core {
             mime_type,
             file_path,
             jmap_blob_id,
+            unpacked,
             converted,
             ..
         } = stored;
-        if original && converted {
+        let winmail = crate::mime::tnef::is_tnef(mime_type.as_deref(), filename.as_deref());
+        if winmail && converted && unpacked.is_none() {
+            // An older version can have cached it as text. Read it again.
+        } else if original && converted && !winmail {
             // A file that an older version cached has no original. Read it
             // again.
             if let Some(path) = &file_path {
@@ -8787,7 +8790,7 @@ impl Core {
             }
             _ => None,
         };
-        let (file, parsed_name) = if let Some(value) = legacy {
+        let (mut file, parsed_name) = if let Some(value) = legacy {
             value
         } else {
             let handle = self
@@ -8799,6 +8802,10 @@ impl Core {
                 .ok_or_else(|| CoreError::NotFound(format!("account {}", row.account_id)))?;
             (handle.fetch_attachment(attachment_id).await?, None)
         };
+        // A winmail.dat is not text, also if its part gives no type.
+        if winmail && let Some(bytes) = file.original.take() {
+            file.bytes = bytes;
+        }
         self.store_attachment_file(
             attachment_id,
             row.account_id,
@@ -8843,7 +8850,7 @@ impl Core {
             let fetch_lock = self.attachment_lock(container_id).await;
             let _fetch_guard = fetch_lock.lock().await;
             let stored = self.stored_attachment(container_id).await?;
-            self.cached_attachment(container_id, stored, true).await?
+            self.cached_attachment(container_id, stored, false).await?
         };
         let stream =
             crate::file_io::read(&container, MAX_CACHED_MESSAGE_BYTES, "attachment cache").await?;
@@ -22552,12 +22559,17 @@ mod winmail_tests {
     }
 
     /// A message of account 1 kept on this device, carrying a winmail.dat
-    /// of `stream`: its thread, its id and the winmail.dat's.
+    /// of `stream`, whose part gives the type `mime_type`: its thread, its id
+    /// and the winmail.dat's.
     async fn kept_with_winmail(
         core: &Core,
         dir: &std::path::Path,
         stream: &[u8],
+        mime_type: Option<&'static str>,
     ) -> (i64, i64, i64) {
+        let content_type = mime_type
+            .map(|value| format!("Content-Type: {value}; name=winmail.dat\r\n"))
+            .unwrap_or_default();
         let raw = format!(
             "From: sender@example.com\r\n\
              To: me@test.dev\r\n\
@@ -22570,8 +22582,7 @@ mod winmail_tests {
              \r\n\
              See attached.\r\n\
              --b\r\n\
-             Content-Type: application/ms-tnef; name=winmail.dat\r\n\
-             Content-Disposition: attachment; filename=winmail.dat\r\n\
+             {content_type}Content-Disposition: attachment; filename=winmail.dat\r\n\
              Content-Transfer-Encoding: base64\r\n\
              \r\n\
              {}\r\n\
@@ -22598,8 +22609,8 @@ mod winmail_tests {
                 )?;
                 conn.execute(
                     "INSERT INTO attachments (message_id, part_id, filename, mime_type, size, is_inline)
-                     VALUES (?1, '0', 'winmail.dat', 'application/ms-tnef', ?2, 0)",
-                    rusqlite::params![id, size],
+                     VALUES (?1, '0', 'winmail.dat', ?3, ?2, 0)",
+                    rusqlite::params![id, size, mime_type],
                 )?;
                 Ok((thread_id, id, conn.last_insert_rowid()))
             })
@@ -22634,7 +22645,7 @@ mod winmail_tests {
             ("data", b"\x00\x01"),
         ]);
         let (thread_id, message_id, container) =
-            kept_with_winmail(&core, temp.path(), &stream).await;
+            kept_with_winmail(&core, temp.path(), &stream, Some("application/ms-tnef")).await;
         let mut events = core.bus.subscribe();
 
         let opened = core.get_body(message_id).await.unwrap();
@@ -22692,54 +22703,75 @@ mod winmail_tests {
         assert_eq!(names(&thread.messages[0].attachments), names(&listed));
     }
 
-    /// A saved or downloaded file has the bytes of its sender, also if it is
-    /// a winmail.dat whose part gives no type, or a text file inside it.
+    /// The MIME parser reads a part that gives no type as text. A winmail.dat
+    /// in such a part opens as the files inside it too, and a saved file has
+    /// the bytes of its sender.
     #[tokio::test]
-    async fn the_original_of_a_winmail_dat_and_of_the_files_inside_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
-            .await
-            .unwrap();
+    async fn a_winmail_dat_without_a_type_opens_as_the_files_inside_it() {
         let notes = b"caf\xe9\r\n";
         let stream = crate::mime::tnef::winmail(&[("notes.txt", notes)]);
-        let (_, message_id, container) = kept_with_winmail(&core, temp.path(), &stream).await;
-        core.db
-            .write(move |conn| {
-                conn.execute(
-                    "UPDATE attachments SET mime_type = NULL WHERE id = ?1",
-                    [container],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        // Gmail mail records a type for such a part, and an older version can
+        // have cached the part as text.
+        for (recorded, cached_as_text) in [
+            (None, false),
+            (None, true),
+            (Some("application/octet-stream"), false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+                .await
+                .unwrap();
+            let (_, _, container) = kept_with_winmail(&core, temp.path(), &stream, None).await;
+            let cached = cached_as_text.then(|| {
+                let path = temp.path().join("winmail.dat");
+                std::fs::write(&path, String::from_utf8_lossy(&stream).as_bytes()).unwrap();
+                path.to_string_lossy().into_owned()
+            });
+            core.db
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE attachments SET mime_type = ?2, file_path = ?3 WHERE id = ?1",
+                        rusqlite::params![container, recorded, cached],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
 
-        let path = core.original_attachment(container).await.unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), stream);
-        let listed = core.get_body(message_id).await.unwrap().attachments;
-        assert_eq!(
-            names(&listed),
-            [(Some("notes.txt"), Some("text/plain"), false)]
-        );
-        let path = core.original_attachment(listed[0].id).await.unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), notes);
+            let listed = core.files_inside(container).await.unwrap();
+            assert_eq!(
+                names(&listed),
+                [(Some("notes.txt"), Some("text/plain"), false)]
+            );
+            let path = core.original_attachment(listed[0].id).await.unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), notes);
+            for path in [
+                core.get_attachment(container).await.unwrap(),
+                core.original_attachment(container).await.unwrap(),
+            ] {
+                assert_eq!(std::fs::read(path).unwrap(), stream);
+            }
+        }
     }
 
     /// A winmail.dat that holds no files, or isn't one, is a file itself,
     /// as other mail apps show it (#257).
     #[tokio::test]
     async fn a_winmail_dat_without_files_stays_a_file() {
-        for stream in [crate::mime::tnef::winmail(&[]), b"not a stream".to_vec()] {
+        let tnef = Some("application/ms-tnef");
+        for (stream, mime_type) in [
+            (crate::mime::tnef::winmail(&[]), tnef),
+            (crate::mime::tnef::winmail(&[]), None),
+            (b"not a stream".to_vec(), tnef),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
                 .await
                 .unwrap();
-            let (_, message_id, container) = kept_with_winmail(&core, temp.path(), &stream).await;
+            let (_, message_id, container) =
+                kept_with_winmail(&core, temp.path(), &stream, mime_type).await;
             let files = core.files_inside(container).await.unwrap();
-            assert_eq!(
-                names(&files),
-                [(Some("winmail.dat"), Some("application/ms-tnef"), false)]
-            );
+            assert_eq!(names(&files), [(Some("winmail.dat"), mime_type, false)]);
             assert_eq!(
                 std::fs::read(core.get_attachment(container).await.unwrap()).unwrap(),
                 stream
