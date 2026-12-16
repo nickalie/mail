@@ -3,6 +3,7 @@
 //! [`CoreEvent`]s to the Slint UI.
 
 pub mod accounts;
+pub mod agent_coverage;
 pub mod agents;
 pub mod ai;
 mod auto_replies;
@@ -1299,6 +1300,9 @@ pub struct Core {
     /// background tells of it instead (see [`Core::announce_missed`]).
     /// `None` once the user has seen the Inbox.
     missed_since: Arc<std::sync::Mutex<Option<std::collections::BTreeMap<i64, i64>>>>,
+    /// The same times, kept while the app runs. An account that still has the
+    /// time from here was not checked since this start.
+    caught_up_before_start: Arc<std::collections::BTreeMap<i64, i64>>,
     /// What searches of the servers found, so that the same search here shows
     /// it with its own matches. Only the last few searches are kept, and none
     /// past a restart.
@@ -1446,6 +1450,7 @@ impl Core {
             metered: Arc::default(),
             device_sync: Arc::new(device_sync::Service::new()),
             accounts_started: Arc::new(tokio::sync::watch::Sender::new(false)),
+            caught_up_before_start: Arc::new(missed_since.clone()),
             missed_since: Arc::new(std::sync::Mutex::new(Some(missed_since))),
             server_found: Arc::default(),
         };

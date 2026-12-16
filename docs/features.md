@@ -1496,6 +1496,17 @@ out when any folder or label it's in is hidden from agents, even if it's also
 in one they can read, such as Gmail's All Mail. Encrypted messages are
 withheld, and passwords, sign-in tokens and keys never reach an agent.
 
+Agents see only the mail on this device, and each list and search tells them if
+that mail is complete. It says if the account is up to date, still syncing or
+unknown, for example offline or waiting for you to sign in, and when it was last
+up to date. An account counts as syncing from the start of Flectar Mail until
+its first check is complete. The answer also tells where the account's mail
+history starts, and for an Inbox how many unread messages are only on the
+server. This number is unknown until the account is up to date. It's also unknown
+while a folder or label is hidden from agents, in accounts where a message can
+be in more than one, because the number could tell of hidden mail. Spam and
+Trash don't count for this.
+
 With Save attachments on, an agent can save an attachment of a message it can
 read as a new file on your computer, for example to file invoices. It gives the
 path, and Flectar Mail never replaces a file there, also when another program

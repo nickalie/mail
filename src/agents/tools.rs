@@ -62,7 +62,8 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "list_accounts",
         title: "List email accounts",
-        description: "The email accounts the user lets agents read, with their ids.",
+        description: "The email accounts the user lets agents read, with their ids. coverage \
+tells if the mail of each is complete on this device.",
         input_schema: no_arguments,
         effect: READS,
     },
@@ -85,7 +86,10 @@ sent, drafts or archive.",
         name: "list_messages",
         title: "List messages in a folder",
         description: "Messages in a folder, newest first: sender, subject, date, a short \
-preview and their ids. Pass the cursor from the result to get older ones.",
+preview and their ids. Pass the cursor from the result to get older ones. Only mail on this \
+device is listed. Read coverage in the result before you report a count or say that a list is \
+complete: while its state is syncing or unknown, the mail server can have more. Tell the user \
+what can be missing.",
         input_schema: list_messages,
         effect: READS,
     },
@@ -97,7 +101,9 @@ takes words and phrases in quotes, OR in capitals, parentheses, a dash to leave 
 from:, to:, subject:, filename:, has:attachment, is:unread, is:starred, after: and before: \
 with YYYY/MM/DD dates, newer_than: and older_than: with 7d, 2m or 1y, and larger: and \
 smaller: with sizes such as 5M, as in Gmail. Pass the cursor from the result to get older \
-matches.",
+matches. Only mail on this device is searched. Read coverage in the result before you report a \
+count or say that the matches are complete: while its state is syncing or unknown, the mail \
+server can have more. Tell the user what can be missing.",
         input_schema: search_messages,
         effect: READS,
     },

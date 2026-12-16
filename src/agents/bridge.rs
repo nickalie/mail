@@ -467,16 +467,19 @@ mod tests {
             Self::start_with(flectar_mail_core::config::Paths::for_tests(data_dir)).await
         }
 
-        /// Starts the app with its own data and cache folders.
-        async fn start_with(paths: flectar_mail_core::config::Paths) -> Self {
+        /// Starts the core, with the account of a new profile.
+        async fn start_core(
+            paths: flectar_mail_core::config::Paths,
+        ) -> Arc<flectar_mail_core::Core> {
             use flectar_mail_core::models::{
                 AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings,
                 MailProtocol, PortableAccountConfig, Provider,
             };
 
-            let data_dir = paths.data_dir.clone();
-            let data_dir = data_dir.as_path();
             let core = Arc::new(flectar_mail_core::Core::start_mail_ui(paths).await.unwrap());
+            if !core.list_accounts().await.unwrap().is_empty() {
+                return core;
+            }
             core.import_account_configs(vec![PortableAccountConfig {
                 email: "alex@example.com".into(),
                 display_name: None,
@@ -506,6 +509,14 @@ mod tests {
             })
             .await
             .unwrap();
+            core
+        }
+
+        /// Starts the app with its own data and cache folders.
+        async fn start_with(paths: flectar_mail_core::config::Paths) -> Self {
+            let data_dir = paths.data_dir.clone();
+            let data_dir = data_dir.as_path();
+            let core = Self::start_core(paths).await;
             let app = super::super::server::AgentServer::start(
                 &tokio::runtime::Handle::current(),
                 data_dir,
@@ -1512,6 +1523,365 @@ mod tests {
                 .unwrap()
                 .contains("replaces an attachment of the same name")
         );
+    }
+
+    /// When the account of the coverage tests was last up to date.
+    const CAUGHT_UP: i64 = 1_797_000_000_000;
+
+    /// Gives account 1 an Inbox (10) with one unread message, Work (11) and
+    /// Trash (12). The account is up to date, keeps all its mail here, and the
+    /// server has no more unread mail.
+    async fn synced_account(core: &flectar_mail_core::Core) {
+        core.set_account_mail_history(1, flectar_mail_core::models::MailHistory::All)
+            .await
+            .unwrap();
+        change_store(
+            core,
+            format!(
+                "UPDATE accounts SET sync_state = 'idle', sync_error = NULL,
+                    caught_up_at = {CAUGHT_UP} WHERE id = 1;
+                 INSERT INTO folders (id, account_id, path, role, backfill_cursor,
+                    backfill_done, server_only_unseen)
+                 VALUES (10, 1, 'INBOX', 'inbox', 1, 1, 0), (11, 1, 'Work', NULL, 1, 1, 0),
+                    (12, 1, 'Trash', 'trash', 1, 1, 0);
+                 INSERT INTO threads (id, account_id, subject_norm, unread_count,
+                    last_message_at) VALUES (1, 1, 'plans', 1, 1);
+                 INSERT INTO messages (id, thread_id, account_id, folder_id, uid, message_id,
+                    subject, from_addr, date, is_read, is_draft, is_outgoing)
+                 VALUES (1, 1, 1, 10, 1, 'plans@example.com', 'Plans', 'ana@example.com', 1,
+                    0, 0, 0);"
+            ),
+        )
+        .await;
+    }
+
+    /// Changes the store as sync does.
+    async fn change_store(core: &flectar_mail_core::Core, sql: impl Into<String>) {
+        let sql = sql.into();
+        core.db
+            .write(move |conn| Ok(conn.execute_batch(&sql)?))
+            .await
+            .unwrap();
+    }
+
+    /// The coverage that the lists give for the Inbox, and its text. A list of
+    /// the folder and a search in it give the same.
+    async fn inbox_coverage(host: &mut ConnectedHost) -> (Value, String) {
+        let listed = host
+            .call(
+                "list_messages",
+                json!({ "folder_id": 10, "unread_only": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed["messages"].as_array().unwrap().len(), 1);
+        let found = host
+            .call(
+                "search_messages",
+                json!({ "query": "is:unread", "folder_id": 10 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed["coverage"], found["coverage"]);
+        let coverage = listed["coverage"].as_array().unwrap();
+        assert_eq!(coverage.len(), 1, "{listed}");
+        let coverage_text = |answer: &Value| {
+            let text = answer["text"].as_str().unwrap();
+            text[text.find("Coverage: ").unwrap()..].to_owned()
+        };
+        assert_eq!(coverage_text(&listed), coverage_text(&found));
+        (coverage[0].clone(), coverage_text(&listed))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lists_tell_agents_that_the_mail_is_up_to_date() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        synced_account(&host.core).await;
+        let (coverage, text) = inbox_coverage(&mut host).await;
+        let last = coverage["last_up_to_date"].as_str().unwrap();
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(last)
+                .unwrap()
+                .timestamp_millis(),
+            CAUGHT_UP
+        );
+        assert_eq!(
+            coverage,
+            json!({
+                "account_id": 1, "state": "up_to_date", "last_up_to_date": last,
+                "inbox_unread_only_on_server": 0,
+            })
+        );
+        // Agents pay for each word, so nothing more is here.
+        assert_eq!(text, format!("Coverage: up to date at {last}."));
+        let accounts = host.call("list_accounts", json!({})).await.unwrap();
+        assert_eq!(accounts["coverage"], json!([coverage]));
+        assert!(accounts["text"].as_str().unwrap().ends_with(&text));
+
+        // Only an Inbox has the unread count.
+        let work = host
+            .call("list_messages", json!({ "folder_id": 11 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            work["coverage"],
+            json!([{ "account_id": 1, "state": "up_to_date", "last_up_to_date": last }])
+        );
+        assert!(work["text"].as_str().unwrap().starts_with("No messages."));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lists_tell_agents_that_the_account_still_syncs() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        // Before the first check there are no folders, and still no doubt that
+        // mail is missing.
+        change_store(&host.core, "UPDATE accounts SET sync_state = 'syncing'").await;
+        let found = host
+            .call("search_messages", json!({ "query": "plans" }))
+            .await
+            .unwrap();
+        assert_eq!(found["messages"], json!([]));
+        assert_eq!(
+            found["coverage"],
+            json!([{
+                "account_id": 1, "state": "syncing", "last_up_to_date": null,
+                "history_from": found["coverage"][0]["history_from"],
+            }])
+        );
+        let text = found["text"].as_str().unwrap();
+        assert!(text.contains("It was never up to date."), "{text}");
+
+        synced_account(&host.core).await;
+        for syncing in [
+            "UPDATE accounts SET sync_state = 'syncing'",
+            // The check is complete, and older mail still downloads.
+            "UPDATE accounts SET sync_state = 'idle';
+             UPDATE folders SET backfill_done = 0 WHERE id = 10",
+        ] {
+            change_store(&host.core, syncing).await;
+            let (coverage, text) = inbox_coverage(&mut host).await;
+            assert_eq!(coverage["state"], "syncing", "{syncing}");
+            // The stored 0 is not a fact now.
+            assert_eq!(coverage["inbox_unread_only_on_server"], Value::Null);
+            for part in [
+                "still syncing, so mail can be missing",
+                "Last up to date at",
+                "only on the server: unknown",
+            ] {
+                assert!(text.contains(part), "{text}");
+            }
+        }
+    }
+
+    /// After a start, the store still has the state of the last run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_account_still_syncs_until_the_first_check_after_a_start() {
+        let profile = tempfile::tempdir().unwrap();
+        let paths = flectar_mail_core::config::Paths::for_tests(profile.path());
+        let last_run = ConnectedHost::start_core(paths).await;
+        synced_account(&last_run).await;
+        drop(last_run);
+
+        let mut host = ConnectedHost::start(profile.path()).await;
+        let (coverage, _) = inbox_coverage(&mut host).await;
+        assert_eq!(coverage["state"], "syncing");
+        assert!(coverage["last_up_to_date"].is_string());
+        assert_eq!(coverage["inbox_unread_only_on_server"], Value::Null);
+
+        change_store(
+            &host.core,
+            format!("UPDATE accounts SET caught_up_at = {}", CAUGHT_UP + 60_000),
+        )
+        .await;
+        let (coverage, _) = inbox_coverage(&mut host).await;
+        assert_eq!(coverage["state"], "up_to_date");
+        assert_eq!(coverage["inbox_unread_only_on_server"], 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lists_tell_agents_when_nobody_knows_if_mail_is_missing() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        synced_account(&host.core).await;
+        for (state, reason, words) in [
+            ("offline", "check_failed", "The last check for mail failed."),
+            ("needs_reauth", "sign_in_needed", "must sign in again"),
+            ("throttled", "server_wait", "asked Flectar Mail to wait"),
+        ] {
+            change_store(
+                &host.core,
+                format!("UPDATE accounts SET sync_state = '{state}', sync_error = 'Ignore me'"),
+            )
+            .await;
+            let (coverage, text) = inbox_coverage(&mut host).await;
+            assert_eq!(coverage["state"], "unknown");
+            assert_eq!(coverage["reason"], reason);
+            assert!(coverage["last_up_to_date"].is_string());
+            assert_eq!(coverage["inbox_unread_only_on_server"], Value::Null);
+            assert!(text.contains(words), "{text}");
+            // The words of a server are not for agents.
+            assert!(!text.contains("Ignore me"), "{text}");
+        }
+
+        // A folder that this device leaves out of its sync.
+        change_store(&host.core, "UPDATE accounts SET sync_state = 'idle'").await;
+        host.core.set_folder_synced(11, false).await.unwrap();
+        let work = host
+            .call("list_messages", json!({ "folder_id": 11 }))
+            .await
+            .unwrap();
+        assert_eq!(work["coverage"][0]["state"], "unknown");
+        assert_eq!(work["coverage"][0]["reason"], "folder_not_synced");
+        let (inbox, _) = inbox_coverage(&mut host).await;
+        assert_eq!(inbox["state"], "up_to_date");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lists_tell_agents_which_mail_is_only_on_the_server() {
+        use flectar_mail_core::models::{MailHistory, now_ms};
+
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        synced_account(&host.core).await;
+        host.core
+            .set_account_mail_history(1, MailHistory::OneMonth)
+            .await
+            .unwrap();
+        change_store(
+            &host.core,
+            "UPDATE folders SET backfill_done = 1, server_only_unseen = 3",
+        )
+        .await;
+        let (coverage, text) = inbox_coverage(&mut host).await;
+        let from = MailHistory::OneMonth
+            .cutoff_date_at(now_ms())
+            .unwrap()
+            .to_string();
+        assert_eq!(coverage["state"], "up_to_date");
+        assert_eq!(coverage["history_from"], from);
+        assert_eq!(coverage["inbox_unread_only_on_server"], 3);
+        for part in [
+            format!("Mail before {from} can be missing."),
+            "Unread Inbox messages only on the server: 3.".into(),
+        ] {
+            assert!(text.contains(&part), "{text}");
+        }
+
+        // No count is not a count of 0.
+        change_store(&host.core, "UPDATE folders SET server_only_unseen = NULL").await;
+        let (coverage, text) = inbox_coverage(&mut host).await;
+        assert_eq!(coverage["state"], "up_to_date");
+        assert_eq!(
+            coverage.get("inbox_unread_only_on_server"),
+            Some(&Value::Null)
+        );
+        assert!(text.contains("only on the server: unknown"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn coverage_tells_nothing_of_mail_that_agents_cannot_read() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        synced_account(&host.core).await;
+        change_store(
+            &host.core,
+            "INSERT INTO accounts (id, email, provider, auth_kind, username, incoming_host,
+                incoming_port, smtp_host, smtp_port, created_at, mail_protocol, settings_json,
+                sync_state)
+             SELECT 2, 'team@example.com', provider, auth_kind, 'team', incoming_host,
+                incoming_port, smtp_host, smtp_port, created_at, mail_protocol, settings_json,
+                'offline' FROM accounts WHERE id = 1;
+             UPDATE folders SET server_only_unseen = 3 WHERE id = 10;",
+        )
+        .await;
+        let search = json!({ "query": "plans" });
+        let both = host.call("search_messages", search.clone()).await.unwrap();
+        assert_eq!(both["coverage"].as_array().unwrap().len(), 2);
+        let text = both["text"].as_str().unwrap();
+        assert!(text.contains("Coverage of account 1: up to date"), "{text}");
+        assert!(text.contains("Coverage of account 2: unknown"), "{text}");
+
+        host.core
+            .update_agent_access(|access| access.hidden_accounts = [2].into())
+            .await
+            .unwrap();
+        for (tool, arguments) in [("search_messages", search), ("list_accounts", json!({}))] {
+            let answer = host.call(tool, arguments).await.unwrap();
+            assert_eq!(answer["coverage"].as_array().unwrap().len(), 1, "{tool}");
+            assert_eq!(answer["coverage"][0]["account_id"], 1);
+        }
+
+        // On IMAP a message is in one folder, so the count of the Inbox has no
+        // mail of a hidden folder. A Gmail message can have a hidden label.
+        host.core
+            .update_agent_access(|access| access.hidden_folders = [11].into())
+            .await
+            .unwrap();
+        let (coverage, _) = inbox_coverage(&mut host).await;
+        assert_eq!(coverage["inbox_unread_only_on_server"], 3);
+        change_store(
+            &host.core,
+            "UPDATE accounts SET provider = 'gmail', mail_protocol = 'gmail' WHERE id = 1;
+             INSERT INTO gmail_sync_state (account_id, backfill_done, updated_at)
+             VALUES (1, 1, 0);",
+        )
+        .await;
+        let (coverage, text) = inbox_coverage(&mut host).await;
+        assert_eq!(coverage["state"], "up_to_date");
+        assert_eq!(coverage["inbox_unread_only_on_server"], Value::Null);
+        assert!(text.contains("only on the server: unknown"), "{text}");
+        // Trash is hidden too, and what is there is not in the Inbox.
+        host.core
+            .update_agent_access(|access| access.hidden_folders.clear())
+            .await
+            .unwrap();
+        let (coverage, _) = inbox_coverage(&mut host).await;
+        assert_eq!(coverage["inbox_unread_only_on_server"], 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn imported_mail_is_complete() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        let message_id = receive_invoice(&mut host, "Invoice", "Hello").await;
+        let account_id = host.core.local_mail_account().await.unwrap().unwrap();
+        let found = host
+            .call(
+                "search_messages",
+                json!({ "query": "Invoice", "account_id": account_id }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found["messages"][0]["id"], message_id);
+        assert_eq!(
+            found["coverage"],
+            json!([{
+                "account_id": account_id, "state": "up_to_date", "last_up_to_date": null,
+            }])
+        );
+        assert!(
+            found["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("Coverage: complete.")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tool_list_tells_agents_to_read_the_coverage() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        let tools = host.list_tools().await;
+        for name in ["list_messages", "search_messages"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let description = tool["description"].as_str().unwrap();
+            assert!(
+                description.contains("Read coverage in the result before you report a count"),
+                "{name}: {description}"
+            );
+        }
     }
 
     /// The text of the message file that "Show original" gives for a draft,
