@@ -1487,8 +1487,8 @@ stays off until you turn it on. The agent's app starts `flectar-mail mcp`, which
 Flectar Mail while it runs, so mail still syncs in one place.
 
 Agents can list your accounts, folders and labels, list and search messages,
-read messages and conversations as plain text, search contacts and list
-calendar events, and nothing more unless you allow it. You choose which
+read messages and conversations as plain text, search contacts, list
+calendar events and list your mail rules, and nothing more unless you allow it. You choose which
 accounts they can read, mail imported to this device among them, and for each
 account which folders. Spam and Trash stay out until you add them, since junk
 mail is where hostile instructions are most likely to hide. A message stays

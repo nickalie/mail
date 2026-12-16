@@ -341,18 +341,7 @@ impl Core {
         label_id: i64,
     ) -> Result<Vec<i64>> {
         self.db
-            .read(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT 1 FROM message_labels WHERE message_id = ?1 AND label_id = ?2",
-                )?;
-                let mut labelled = Vec::new();
-                for message_id in message_ids {
-                    if stmt.exists(rusqlite::params![message_id, label_id])? {
-                        labelled.push(message_id);
-                    }
-                }
-                Ok(labelled)
-            })
+            .read(move |conn| labelled(conn, &message_ids, label_id))
             .await
     }
 
@@ -361,6 +350,23 @@ impl Core {
             .write(move |conn| repo::agent_activity::clear(conn))
             .await
     }
+}
+
+/// Which of `message_ids` have label `label_id`.
+pub(crate) fn labelled(
+    conn: &rusqlite::Connection,
+    message_ids: &[i64],
+    label_id: i64,
+) -> Result<Vec<i64>> {
+    let mut stmt =
+        conn.prepare("SELECT 1 FROM message_labels WHERE message_id = ?1 AND label_id = ?2")?;
+    let mut labelled = Vec::new();
+    for &message_id in message_ids {
+        if stmt.exists(rusqlite::params![message_id, label_id])? {
+            labelled.push(message_id);
+        }
+    }
+    Ok(labelled)
 }
 
 /// Which of an account's `folders` that hold mail are its own rather than

@@ -3015,7 +3015,7 @@ mod tests {
                         false
                     ),
                     condition(RuleField::Subject, RuleOp::Contains, "offer", true),
-                    condition(RuleField::Subject, RuleOp::Matches, "invoice \\d+ ", false),
+                    condition(RuleField::Subject, RuleOp::Matches, "invoice \\d+", false),
                     condition(RuleField::Size, RuleOp::Over, "500", false),
                     RuleCondition {
                         header: "X-Bill".into(),

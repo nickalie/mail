@@ -4,11 +4,12 @@
 //! what its activity log entry keeps for undo.
 
 use crate::Core;
+use crate::agents::labelled;
 use crate::db::repo::{self, agent_activity::LabelChange};
 use crate::error::Result;
 use crate::models::{MailRule, MessageCursor, RuleAction, now_ms};
 use crate::rules;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 /// What an agent did to the rules, kept for undo.
@@ -182,76 +183,61 @@ impl Core {
             .await
     }
 
-    /// Runs `rule` on `message_ids`, Inbox mail it matches, for an agent.
+    /// Runs `rule` on `message_ids`, Inbox mail it matches, for an agent. The
+    /// run and what undo needs of it commit together.
     pub async fn run_agent_rule(
         &self,
         rule: MailRule,
         message_ids: Vec<i64>,
     ) -> Result<AgentRuleRun> {
-        let mut label_ids = Vec::new();
-        for action in &rule.actions {
-            if let RuleAction::Label { label } = action
-                && !label_ids.contains(label)
-            {
-                label_ids.push(*label);
-            }
-        }
-        let mut had = Vec::new();
-        for &label_id in &label_ids {
-            had.push(
-                self.messages_with_label(message_ids.clone(), label_id)
-                    .await?,
-            );
-        }
-        let mut action_ids = self
-            .run_mail_rule_on(rule, Some(message_ids.clone()))
-            .await?;
-        if label_ids.is_empty() {
-            return Ok(AgentRuleRun {
-                action_ids,
-                label_changes: Vec::new(),
-            });
-        }
-        // Labels are undone message by message: those of this device change
-        // without a queued action, and others queue one even for a message
-        // that had the label before.
-        action_ids = self
+        let (run, ran) = self
             .db
-            .read(move |conn| {
-                let mut kept = Vec::with_capacity(action_ids.len());
-                for action_id in action_ids {
-                    let kind: Option<String> = conn
-                        .query_row(
-                            "SELECT kind FROM pending_actions WHERE id = ?1",
-                            [action_id],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if kind.is_some_and(|kind| kind != "add_label") {
-                        kept.push(action_id);
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                rules::check(&tx, &rule)?;
+                let mut label_ids = Vec::new();
+                for action in &rule.actions {
+                    if let RuleAction::Label { label } = action
+                        && !label_ids.contains(label)
+                    {
+                        label_ids.push(*label);
                     }
                 }
-                Ok(kept)
+                let mut had = Vec::new();
+                for &label_id in &label_ids {
+                    had.push(labelled(&tx, &message_ids, label_id)?);
+                }
+                let ran = rules::run_on(&tx, &rule, &message_ids)?;
+                // Labels are undone message by message: those of this device
+                // change without a queued action, and others queue one even
+                // for a message that had the label before.
+                let mut run = AgentRuleRun::default();
+                for &action_id in &ran.action_ids {
+                    if label_ids.is_empty()
+                        || repo::actions::get(&tx, action_id)?
+                            .is_some_and(|action| action.kind != "add_label")
+                    {
+                        run.action_ids.push(action_id);
+                    }
+                }
+                for (label_id, had) in label_ids.into_iter().zip(had) {
+                    run.label_changes.extend(
+                        labelled(&tx, &message_ids, label_id)?
+                            .into_iter()
+                            .filter(|message_id| !had.contains(message_id))
+                            .map(|message_id| LabelChange {
+                                message_id,
+                                label_id,
+                                added: true,
+                            }),
+                    );
+                }
+                tx.commit()?;
+                Ok((run, ran))
             })
             .await?;
-        let mut label_changes = Vec::new();
-        for (label_id, had) in label_ids.into_iter().zip(had) {
-            label_changes.extend(
-                self.messages_with_label(message_ids.clone(), label_id)
-                    .await?
-                    .into_iter()
-                    .filter(|message_id| !had.contains(message_id))
-                    .map(|message_id| LabelChange {
-                        message_id,
-                        label_id,
-                        added: true,
-                    }),
-            );
-        }
-        Ok(AgentRuleRun {
-            action_ids,
-            label_changes,
-        })
+        self.rule_ran(&ran).await;
+        Ok(run)
     }
 
     /// Forgets what agents did to the rules once that is too old to undo.

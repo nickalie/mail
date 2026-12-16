@@ -655,10 +655,11 @@ fn a_rule_counts_and_runs_on_the_inbox_mail_it_matches_now() {
     assert_eq!((found.message_ids, found.unknown), (vec![note], 1));
 
     let tx = conn.transaction().unwrap();
-    let queued = run_on(&tx, &from_news, &[digest, archived]).unwrap();
+    let ran = run_on(&tx, &from_news, &[digest, archived]).unwrap();
     tx.commit().unwrap();
     // Marked, then moved; mail that wasn't in the Inbox is left alone.
-    assert_eq!(queued.len(), 2);
+    assert_eq!(ran.action_ids.len(), 2);
+    assert_eq!(ran.accounts, vec![1]);
     assert_eq!(
         state(&conn, digest),
         (5, true, false, vec!["mark_read".into(), "move".into()])

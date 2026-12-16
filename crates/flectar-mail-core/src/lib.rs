@@ -5664,55 +5664,31 @@ impl Core {
     /// Run `rule` on the Inbox mail it matches now, as the user would act on
     /// each message: the actions it queued, for Undo.
     pub async fn run_mail_rule(&self, rule: MailRule) -> Result<Vec<i64>> {
-        self.run_mail_rule_on(rule, None).await
-    }
-
-    /// [`Self::run_mail_rule`] on `message_ids`, which the rule matched, or
-    /// for None on all the Inbox mail it matches now.
-    pub(crate) async fn run_mail_rule_on(
-        &self,
-        rule: MailRule,
-        message_ids: Option<Vec<i64>>,
-    ) -> Result<Vec<i64>> {
-        let (action_ids, thread_ids, accounts) = self
+        let ran = self
             .db
             .write(move |conn| {
                 rules::check(conn, &rule)?;
-                let message_ids = match message_ids {
-                    Some(message_ids) => message_ids,
-                    None => rules::inbox_matches(conn, &rule)?.message_ids,
-                };
+                let found = rules::inbox_matches(conn, &rule)?;
                 let tx = conn.transaction()?;
-                let action_ids = rules::run_on(&tx, &rule, &message_ids)?;
-                let mut thread_ids = Vec::new();
-                let mut accounts = Vec::new();
-                for &message_id in &message_ids {
-                    let found: Option<(Option<i64>, i64)> = tx
-                        .query_row(
-                            "SELECT thread_id, account_id FROM messages WHERE id = ?1",
-                            [message_id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .optional()?;
-                    let Some((thread_id, account_id)) = found else {
-                        continue;
-                    };
-                    thread_ids.extend(thread_id.filter(|id| !thread_ids.contains(id)));
-                    if !accounts.contains(&account_id) {
-                        accounts.push(account_id);
-                    }
-                }
+                let ran = rules::run_on(&tx, &rule, &found.message_ids)?;
                 tx.commit()?;
-                Ok((action_ids, thread_ids, accounts))
+                Ok(ran)
             })
             .await?;
-        if !thread_ids.is_empty() {
-            self.bus.emit(CoreEvent::MailUpdated { thread_ids });
+        self.rule_ran(&ran).await;
+        Ok(ran.action_ids)
+    }
+
+    /// Shows the mail that a run of a rule changed, and sends its actions.
+    pub(crate) async fn rule_ran(&self, ran: &rules::Ran) {
+        if !ran.thread_ids.is_empty() {
+            self.bus.emit(CoreEvent::MailUpdated {
+                thread_ids: ran.thread_ids.clone(),
+            });
         }
-        for account_id in accounts {
+        for &account_id in &ran.accounts {
             self.nudge(Some(account_id), || SyncCmd::RunActions).await;
         }
-        Ok(action_ids)
     }
 
     /// A new rule for mail like `message_id`, not saved yet: for the list
@@ -17458,6 +17434,32 @@ fn revert_action(
                             rusqlite::params![mid, src],
                         )?;
                     }
+                }
+            }
+        }
+        // The copy leaves the folder, unless the mail moved there since.
+        "copy" => {
+            if let (Some(mid), Some(target)) =
+                (action.message_id, action.payload["targetFolderId"].as_i64())
+                && repo::messages::get_row(&tx, mid)?
+                    .is_some_and(|row| row.folder_id != Some(target))
+            {
+                tx.execute(
+                    "DELETE FROM message_folders WHERE message_id = ?1 AND folder_id = ?2",
+                    rusqlite::params![mid, target],
+                )?;
+                if !was_pending {
+                    // On the server a copy sets the folders the mail is in
+                    // here, so the same action takes the copy away.
+                    repo::actions::enqueue(
+                        &tx,
+                        action.account_id,
+                        "copy",
+                        Some(mid),
+                        thread_id,
+                        &action.payload,
+                        None,
+                    )?;
                 }
             }
         }

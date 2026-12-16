@@ -104,8 +104,8 @@ pub enum CoreEvent {
     AutoReplyChanged {
         account_id: i64,
     },
-    /// The rules that sort mail changed, or their order, or a folder or label
-    /// they name.
+    /// The rules that sort mail changed, or their order, or a folder they
+    /// name.
     MailRulesChanged,
     /// Where an account's rules run changed: on its server or in the app.
     ServerRulesChanged {

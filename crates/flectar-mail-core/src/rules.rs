@@ -972,10 +972,21 @@ fn header_block(path: &str) -> Option<Vec<u8>> {
     Some(start)
 }
 
+/// What a run of a rule did.
+#[derive(Debug, Default)]
+pub(crate) struct Ran {
+    /// The actions it queued, for Undo.
+    pub action_ids: Vec<i64>,
+    /// The conversations of the mail it ran on.
+    pub thread_ids: Vec<i64>,
+    /// The accounts of that mail.
+    pub accounts: Vec<i64>,
+}
+
 /// Take `rule`'s actions on `message_ids`, as the user would, so the server
-/// follows and Undo works: the actions queued. Mail that left the Inbox
-/// since it was counted is left alone.
-pub(crate) fn run_on(tx: &Transaction, rule: &MailRule, message_ids: &[i64]) -> Result<Vec<i64>> {
+/// follows and Undo works. Mail that left the Inbox since it was counted is
+/// left alone.
+pub(crate) fn run_on(tx: &Transaction, rule: &MailRule, message_ids: &[i64]) -> Result<Ran> {
     let mut actions = rule.actions.iter().collect::<Vec<_>>();
     // Marks and labels, then copies, then filing away.
     actions.sort_by_key(|action| match action {
@@ -983,7 +994,7 @@ pub(crate) fn run_on(tx: &Transaction, rule: &MailRule, message_ids: &[i64]) -> 
         action if files_away(action) => 2,
         _ => 0,
     });
-    let mut queued = Vec::new();
+    let mut ran = Ran::default();
     for &message_id in message_ids {
         let account_id: Option<i64> = tx
             .query_row(
@@ -1000,11 +1011,17 @@ pub(crate) fn run_on(tx: &Transaction, rule: &MailRule, message_ids: &[i64]) -> 
         };
         for action in &actions {
             if let Some(ids) = apply(tx, thread_id, message_id, action)? {
-                queued.extend(ids);
+                ran.action_ids.extend(ids);
             }
         }
+        if !ran.thread_ids.contains(&thread_id) {
+            ran.thread_ids.push(thread_id);
+        }
+        if !ran.accounts.contains(&account_id) {
+            ran.accounts.push(account_id);
+        }
     }
-    Ok(queued)
+    Ok(ran)
 }
 
 #[cfg(test)]

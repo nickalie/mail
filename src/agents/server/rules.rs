@@ -1,7 +1,7 @@
 //! The rules that sort mail, for agents (#238). An agent sees the rules of
 //! the accounts it can see. It changes and runs only those that sort Inboxes
-//! it can read and file mail where it can see it, so that a rule never takes
-//! mail out of its reach, or into it.
+//! it can read and move or copy mail only to folders it can see. Archive,
+//! Trash and Spam stay open, as in move_messages.
 
 use super::{
     Answer, Arguments, Changes, Failure, NOT_SHARED, RateLimiter, Scope, between_markers,
@@ -381,8 +381,8 @@ fn condition(number: usize, given: &Map<String, Value>) -> Result<RuleCondition,
         RuleOp::Over | RuleOp::Under => {
             return failed(format!("{what}: value must be a size in KB, such as 500."));
         }
-        // A pattern stays as written, as spaces can matter in it.
-        RuleOp::Matches if !value.is_empty() && is_valid_pattern(&value) => value,
+        // Trimmed as the rule editor saves it.
+        RuleOp::Matches if !text.is_empty() && is_valid_pattern(&text) => text,
         RuleOp::Matches => {
             return failed(format!(
                 "{what}: value is not a regular expression Flectar Mail can use. It takes no \
@@ -485,15 +485,10 @@ fn kept(before: &[RuleCondition], given: Vec<RuleCondition>) -> Vec<RuleConditio
             before
                 .iter()
                 .find(|condition| {
-                    let value = shown(&condition.value);
-                    let value = match condition.op {
-                        RuleOp::Matches => value.as_str(),
-                        _ => value.trim(),
-                    };
                     given
                         == RuleCondition {
                             header: one_line(&condition.header),
-                            value: value.to_owned(),
+                            value: shown(&condition.value).trim().to_owned(),
                             ..(*condition).clone()
                         }
                 })
@@ -928,10 +923,11 @@ pub(super) async fn create_rule(
     };
     let labels = core.list_labels().await?;
     check(scope, &labels, &rule)?;
+    // Read before the save: after it, a failure would lose the undo.
+    let servers = core.server_rules().await?;
     let Some((saved, change)) = core.save_agent_rule(rule, None).await? else {
         return failed(CHANGED_MEANWHILE);
     };
-    let servers = core.server_rules().await?;
     let text = format!(
         "Made rule {}{}. It sorts mail that arrives from now on. {UNDO}",
         saved.id,

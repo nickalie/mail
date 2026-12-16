@@ -451,3 +451,85 @@ async fn a_run_counts_only_mail_agents_may_read_and_is_undone_with_its_labels() 
         .unwrap();
     assert_eq!(unread, 4);
 }
+
+#[tokio::test]
+async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = start(temp.path()).await;
+    let message_id = core
+        .db
+        .write(|conn| {
+            conn.execute_batch(
+                "UPDATE accounts SET mail_protocol = 'jmap' WHERE id = 1;
+                 UPDATE folders SET jmap_id = 'mailbox-' || id WHERE account_id = 1;",
+            )?;
+            let (_, id) = testutil::seed_message(conn, "a@supplier.example", "Invoice", false);
+            conn.execute(
+                "INSERT INTO message_folders (message_id, folder_id) VALUES (?1, 1)",
+                [id],
+            )?;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    let mailboxes = async || {
+        core.db
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT folder_id FROM message_folders WHERE message_id = ?1
+                     ORDER BY folder_id",
+                )?;
+                let ids = stmt
+                    .query_map([message_id], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(ids)
+            })
+            .await
+            .unwrap()
+    };
+    let copy = rule("Receipts", Some(1), vec![RuleAction::Copy { folder: 3 }]);
+
+    let run = core.run_agent_rule(copy, vec![message_id]).await.unwrap();
+    assert_eq!(run.action_ids.len(), 1);
+    assert_eq!(mailboxes().await, [1, 3]);
+    // The server has the copy already.
+    let copied = run.action_ids[0];
+    core.db
+        .write(move |conn| {
+            repo::actions::set_state(conn, copied, "done", None)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    core.record_agent_activity(NewAgentActivity {
+        occurred_at: now_ms(),
+        agent: "Test agent".into(),
+        tool: "run_rule".into(),
+        account_id: Some(1),
+        folder_id: None,
+        items: 1,
+        outcome: AgentOutcome::Done,
+        action_ids: run.action_ids,
+        label_changes: run.label_changes,
+        rule_change: None,
+    })
+    .await
+    .unwrap();
+    let entry = core.agent_activity(1).await.unwrap()[0].id;
+
+    assert!(core.undo_agent_activity(entry).await.unwrap());
+    assert_eq!(mailboxes().await, [1]);
+    let queued = core
+        .db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT kind, json_extract(payload, '$.targetFolderId') FROM pending_actions
+                 WHERE message_id = ?1 AND id > ?2",
+                [message_id, copied],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(queued, ("copy".to_owned(), 3), "the server follows");
+}

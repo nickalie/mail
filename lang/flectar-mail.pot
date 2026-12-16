@@ -4896,8 +4896,8 @@ msgstr ""
 
 #: ui/components/agent-access-page.slint
 msgid ""
-"Agents can read the accounts and folders you choose, your contacts and your "
-"calendars, and nothing more unless you allow it below."
+"Agents can read the accounts and folders you choose, your contacts, your "
+"calendars and your mail rules, and nothing more unless you allow it below."
 msgstr ""
 
 #: ui/components/agent-access-page.slint
