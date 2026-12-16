@@ -301,3 +301,89 @@ fn a_click_on_a_messages_file_starts_the_default_app() {
     );
     assert_eq!(calls[5], calls[8]);
 }
+
+/// A winmail.dat that holds the text file `name`: a signature, a key, then
+/// attributes, each a level, an id, a length, its data and a checksum.
+fn winmail(name: &str, text: &str) -> Vec<u8> {
+    let mut bytes = 0x223E_9F78_u32.to_le_bytes().to_vec();
+    bytes.extend([1, 0]);
+    for (id, data) in [
+        (0x0006_9002_u32, vec![0; 14]),
+        (0x0001_8010, format!("{name}\0").into_bytes()),
+        (0x0006_800F, text.into()),
+    ] {
+        bytes.push(2);
+        bytes.extend(id.to_le_bytes());
+        bytes.extend((data.len() as u32).to_le_bytes());
+        let sum = data.iter().map(|byte| u16::from(*byte)).sum::<u16>();
+        bytes.extend(data);
+        bytes.extend(sum.to_le_bytes());
+    }
+    bytes
+}
+
+/// No other app can open a winmail.dat. A click reads the files inside it,
+/// which then list in its place.
+#[test]
+fn a_click_on_a_winmail_dat_starts_no_app() {
+    if !with_stand_ins("a_click_on_a_winmail_dat_starts_no_app") {
+        return;
+    }
+    let events = TestLoop::install();
+    let app = window();
+    let (runtime, dir, core, state) = reader_window_tests::open_inbox(&app);
+    let path = dir.path().join("winmail.dat");
+    std::fs::write(&path, winmail("notes.txt", "The plans.")).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    runtime
+        .block_on(core.file_core().db.write(move |conn| {
+            conn.execute(
+                "INSERT INTO attachments (id,message_id,filename,mime_type,file_path)
+                 VALUES (1,1,'winmail.dat','application/ms-tnef',?1)",
+                [path],
+            )?;
+            Ok(())
+        }))
+        .unwrap();
+    attachment_controller::register(
+        &ReaderRef::main(&app),
+        &state,
+        runtime.handle(),
+        documents::default_provider(),
+        ExternalUrlOpener::default(),
+        dir.path().join("tmp"),
+    );
+    state.borrow_mut().messages[0].attachments = vec![flectar_mail_core::models::AttachmentMeta {
+        id: 1,
+        filename: Some("winmail.dat".into()),
+        mime_type: Some("application/ms-tnef".into()),
+        size: None,
+        is_inline: false,
+        in_body: false,
+        holds_files: true,
+    }];
+    render_current(&app, &state, runtime.handle()).unwrap();
+    let ui = app.global::<MailAttachments>();
+
+    click(&app, "winmail.dat");
+    assert!(ui.get_opening().is_empty(), "it goes to no other app");
+    assert!(ui.get_busy(), "the app reads it");
+    events.turn_until(&runtime, || {
+        // The app asks for this through the proxy for the whole process, which
+        // the test loop does not give.
+        ui.invoke_deliver();
+        !ui.get_busy()
+    });
+    assert!(!ui.get_open(), "nothing is left to show or save");
+    let inside = runtime
+        .block_on(core.file_core().db.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT filename FROM attachments WHERE parent_id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)
+        }))
+        .unwrap();
+    assert_eq!(inside, "notes.txt");
+    assert!(calls().is_empty());
+}
