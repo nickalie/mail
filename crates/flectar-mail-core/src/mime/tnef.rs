@@ -101,6 +101,11 @@ pub fn is_tnef(media_type: Option<&str>, filename: Option<&str>) -> bool {
         && filename.is_some_and(|name| name.trim().eq_ignore_ascii_case("winmail.dat"))
 }
 
+/// Whether `bytes` start with the signature of a winmail.dat.
+pub fn has_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(&SIGNATURE.to_le_bytes())
+}
+
 /// A file inside a winmail.dat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TnefFile {

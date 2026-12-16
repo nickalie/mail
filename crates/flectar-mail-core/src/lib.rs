@@ -8736,9 +8736,11 @@ impl Core {
             ..
         } = stored;
         let winmail = crate::mime::tnef::is_tnef(mime_type.as_deref(), filename.as_deref());
-        if winmail && converted && unpacked.is_none() {
-            // An older version can have cached it as text. Read it again.
-        } else if original && converted && !winmail {
+        let file_path = match file_path {
+            Some(path) if winmail && unpacked.is_none() => unread_winmail_copy(path).await,
+            file_path => file_path,
+        };
+        if original && converted && !winmail {
             // A file that an older version cached has no original. Read it
             // again.
             if let Some(path) = &file_path {
@@ -14405,6 +14407,32 @@ fn winmail_to_unpack<'a>(attachments: impl Iterator<Item = &'a AttachmentMeta>) 
         })
         .map(|attachment| attachment.id)
         .collect()
+}
+
+/// `path`, the cached copy of a winmail.dat that the app did not read yet, if
+/// the copy has the bytes of its sender. An older version can have changed the
+/// copy to UTF-8, which damages the signature. If that version kept the bytes
+/// of the sender beside the copy, they replace it.
+async fn unread_winmail_copy(path: String) -> Option<String> {
+    if has_winmail_signature(std::path::Path::new(&path)).await {
+        return Some(path);
+    }
+    let original = std::path::Path::new(&path).with_file_name(ORIGINAL_ATTACHMENT);
+    if !has_winmail_signature(&original).await {
+        return None;
+    }
+    tokio::fs::rename(&original, &path).await.ok()?;
+    Some(path)
+}
+
+async fn has_winmail_signature(path: &std::path::Path) -> bool {
+    use tokio::io::AsyncReadExt as _;
+
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut start = [0; 4];
+    file.read_exact(&mut start).await.is_ok() && crate::mime::tnef::has_signature(&start)
 }
 
 /// The files inside the winmail.dat at `path` as they list (#257), or None
@@ -22710,23 +22738,36 @@ mod winmail_tests {
     async fn a_winmail_dat_without_a_type_opens_as_the_files_inside_it() {
         let notes = b"caf\xe9\r\n";
         let stream = crate::mime::tnef::winmail(&[("notes.txt", notes)]);
-        // Gmail mail records a type for such a part, and an older version can
-        // have cached the part as text.
-        for (recorded, cached_as_text) in [
-            (None, false),
-            (None, true),
-            (Some("application/octet-stream"), false),
-        ] {
+        let text = String::from_utf8_lossy(&stream).into_owned().into_bytes();
+        // What an older version cached: the copy, and the bytes of the sender
+        // beside it. Only the first two must read the message again.
+        let caches = [
+            (None, None),
+            (Some(&text), None),
+            (Some(&text), Some(&stream)),
+            (Some(&stream), None),
+        ];
+        // Gmail mail records a type for such a part.
+        for (recorded, (copy, original)) in [None, Some("application/octet-stream")]
+            .into_iter()
+            .flat_map(|recorded| caches.map(|cache| (recorded, cache)))
+        {
             let temp = tempfile::tempdir().unwrap();
             let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
                 .await
                 .unwrap();
             let (_, _, container) = kept_with_winmail(&core, temp.path(), &stream, None).await;
-            let cached = cached_as_text.then(|| {
+            let cached = copy.map(|bytes| {
                 let path = temp.path().join("winmail.dat");
-                std::fs::write(&path, String::from_utf8_lossy(&stream).as_bytes()).unwrap();
+                std::fs::write(&path, bytes).unwrap();
                 path.to_string_lossy().into_owned()
             });
+            if let Some(bytes) = original {
+                std::fs::write(temp.path().join(ORIGINAL_ATTACHMENT), bytes).unwrap();
+            }
+            if original.or(copy) == Some(&stream) {
+                std::fs::remove_file(temp.path().join("report.eml")).unwrap();
+            }
             core.db
                 .write(move |conn| {
                     conn.execute(
