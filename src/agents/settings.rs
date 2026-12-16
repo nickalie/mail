@@ -93,6 +93,10 @@ pub(crate) fn register(app: &AppWindow, state: &Rc<RefCell<InboxState>>, runtime
         callbacks.change(move |access| access.can_label = allowed);
     });
     let callbacks = Rc::clone(&page);
+    ui.on_set_can_manage_rules(move |allowed| {
+        callbacks.change(move |access| access.can_manage_rules = allowed);
+    });
+    let callbacks = Rc::clone(&page);
     ui.on_set_can_send(move |allowed| {
         callbacks.change(move |access| access.can_send = allowed);
     });
@@ -265,6 +269,7 @@ impl Page {
         ui.set_can_mark(access.can_mark);
         ui.set_can_move(access.can_move);
         ui.set_can_label(access.can_label);
+        ui.set_can_manage_rules(access.can_manage_rules);
         ui.set_can_send(access.can_send);
         let open = self.open_folders.borrow();
         let rows = accounts
@@ -431,6 +436,13 @@ fn activity_row(
         "move_messages" => UiMessage::plain("Moved messages"),
         "label_messages" => UiMessage::plain("Labeled messages"),
         "send_draft" => UiMessage::plain("Asked to send a draft"),
+        "list_rules" => UiMessage::plain("Listed rules"),
+        "preview_rule" => UiMessage::plain("Counted the mail a rule matches"),
+        "create_rule" => UiMessage::plain("Made a rule"),
+        "update_rule" => UiMessage::plain("Changed a rule"),
+        "reorder_rules" => UiMessage::plain("Changed the order of rules"),
+        "delete_rule" => UiMessage::plain("Deleted a rule"),
+        "run_rule" => UiMessage::plain("Ran a rule on the Inbox"),
         _ => UiMessage::detail("Used {}", &entry.tool),
     };
     let mut detail = Vec::new();
@@ -448,7 +460,10 @@ fn activity_row(
     }
     match entry.outcome {
         AgentOutcome::Refused => {
-            let refused = if changes_mail(&entry.tool) || entry.tool == "save_attachment" {
+            let refused = if changes_mail(&entry.tool)
+                || changes_rules(&entry.tool)
+                || entry.tool == "save_attachment"
+            {
                 UiMessage::plain("Refused, outside what agents can do")
             } else {
                 UiMessage::plain("Refused, outside what agents can read")
@@ -463,7 +478,9 @@ fn activity_row(
                 detail.push(translated(app, &recipients).into());
             }
         }
-        AgentOutcome::Done if changes_mail(&entry.tool) => {
+        // The entry says what happened to the rule.
+        AgentOutcome::Done if changes_rules(&entry.tool) => {}
+        AgentOutcome::Done if changes_mail(&entry.tool) || entry.tool == "preview_rule" => {
             let messages = UiMessage::detail("{} messages", entry.items);
             detail.push(translated(app, &messages).into());
         }
@@ -498,6 +515,15 @@ fn changes_mail(tool: &str) -> bool {
             | "mark_messages"
             | "move_messages"
             | "label_messages"
+            | "run_rule"
+    )
+}
+
+/// Whether `tool` changes the rules that sort mail.
+fn changes_rules(tool: &str) -> bool {
+    matches!(
+        tool,
+        "create_rule" | "update_rule" | "reorder_rules" | "delete_rule"
     )
 }
 

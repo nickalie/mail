@@ -1,7 +1,8 @@
 //! Settings → AI agents: "Attach files" is a switch of its own, under "Write
-//! drafts", and it works only while agents can write drafts.
+//! drafts", and it works only while agents can write drafts. "Manage rules" is
+//! off until the user turns it on.
 
-use flectar_mail::{AccountRow, AgentAccess, AppWindow, MotionSettings};
+use flectar_mail::{AccountRow, AgentAccess, AgentActivityEntry, AppWindow, MotionSettings};
 use i_slint_core::accessibility::{AccessibilityAction, AccessibleStringProperty};
 use i_slint_core::item_tree::ItemRc;
 use i_slint_core::items::{AccessibleRole, ScrollBehavior};
@@ -51,7 +52,7 @@ fn enabled(item: &ItemRc) -> bool {
 }
 
 #[test]
-fn attach_files_is_a_switch_that_follows_write_drafts() {
+fn attach_files_follows_write_drafts_and_manage_rules_starts_off() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
     let app = AppWindow::new().unwrap();
@@ -72,8 +73,8 @@ fn attach_files_is_a_switch_that_follows_write_drafts() {
     let log = changes.clone();
     access.on_set_can_attach_files(move |allowed| log.borrow_mut().push(allowed));
     app.show().unwrap();
-    let size = app.window().size();
     let draw = || {
+        let size = app.window().size();
         slint::platform::update_timers_and_animations();
         window.request_redraw();
         let mut pixels = vec![Rgb8Pixel::default(); (size.width * size.height) as usize];
@@ -108,20 +109,61 @@ fn attach_files_is_a_switch_that_follows_write_drafts() {
     assert_eq!(*changes.borrow(), [true]);
     assert!(access.get_can_attach_files());
 
+    // Managing rules needs no other switch, and starts off.
+    access.set_can_write_drafts(false);
+    let rule_changes = Rc::new(RefCell::new(Vec::new()));
+    let log = rule_changes.clone();
+    access.on_set_can_manage_rules(move |allowed| log.borrow_mut().push(allowed));
+    draw();
+    let rules = switch(&app, "Manage rules");
+    draw();
+    assert!(rules.is_visible(), "the switch is not on the page");
+    assert!(!access.get_can_manage_rules());
+    assert!(enabled(&rules));
+    rules.accessible_action(&AccessibilityAction::Default);
+    draw();
+    assert_eq!(*rule_changes.borrow(), [true]);
+    assert!(access.get_can_manage_rules());
+
     // For a look at the page: FLECTAR_SCREENSHOT_DIR=<folder>.
     if let Some(folder) = std::env::var_os("FLECTAR_SCREENSHOT_DIR") {
-        for theme in ["light", "dark"] {
-            app.set_theme_mode(theme.into());
-            draw();
-            let pixels = draw();
-            let bytes = pixels
-                .iter()
-                .flat_map(|pixel| [pixel.r, pixel.g, pixel.b])
-                .collect::<Vec<_>>();
-            image::RgbImage::from_raw(size.width, size.height, bytes)
-                .unwrap()
-                .save(std::path::Path::new(&folder).join(format!("agent-access-{theme}.png")))
-                .unwrap();
+        let entry = |id: i32, action: &str, detail: &str, undone: bool| AgentActivityEntry {
+            id,
+            undoable: !undone,
+            undone,
+            time: "09:41".into(),
+            agent: "Example agent".into(),
+            action: action.into(),
+            detail: detail.into(),
+            ..Default::default()
+        };
+        access.set_activity(ModelRc::new(VecModel::from(vec![
+            entry(3, "Ran a rule on the Inbox", "Work · 12 messages", false),
+            entry(2, "Changed a rule", "Work", false),
+            entry(1, "Made a rule", "Work", true),
+        ])));
+        for (name, width, height) in [("desktop", 1320, 1700), ("phone", 390, 844)] {
+            app.window()
+                .set_size(slint::PhysicalSize::new(width, height));
+            for theme in ["light", "dark"] {
+                app.set_theme_mode(theme.into());
+                draw();
+                // The row after it, so a phone shows all of "Manage rules".
+                switch(&app, "Ask to send");
+                draw();
+                let pixels = draw();
+                let bytes = pixels
+                    .iter()
+                    .flat_map(|pixel| [pixel.r, pixel.g, pixel.b])
+                    .collect::<Vec<_>>();
+                image::RgbImage::from_raw(width, height, bytes)
+                    .unwrap()
+                    .save(
+                        std::path::Path::new(&folder)
+                            .join(format!("agent-access-{name}-{theme}.png")),
+                    )
+                    .unwrap();
+            }
         }
     }
     app.hide().unwrap();

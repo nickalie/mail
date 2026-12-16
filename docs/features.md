@@ -1540,6 +1540,22 @@ account's own folders, never into or out of one other people may share, and
 never delete anything for good. Together they can change 100 messages a
 minute.
 
+Agents can also list the rules of the accounts they can read, with where each
+rule runs, and count how many messages in the Inbox a rule matches. With
+Manage rules on, they can make, change, order and delete the rules in
+Settings → Rules, and run a rule on the mail already in the Inbox. The switch is
+off until you turn it on, and a rule from an agent works at once. It can move,
+label and mark mail even when the three switches above are off. A run counts
+toward the 100 messages a minute, so an agent runs a rule on more mail in parts.
+
+An agent can't make, change, delete or run a rule that sorts mail it can't read,
+or that moves mail to a folder it can't see or one other people may share. The
+archive, Trash and Spam stay open to a rule. An agent leaves a rule for every
+account alone while an account is hidden from it. Such a rule keeps its place in
+the order, and no other rule moves past it. Your own Gmail filters and Outlook
+rules stay as they are. When a mail server needs your decision before it runs
+the rules, only you can give it, in Settings → Rules.
+
 With Ask to send on, an agent can ask to send a draft. It opens in a window of
 its own, with a note naming the agent, and it's sent only if you send it. One
 draft opens at a time, and a message you're writing stays as it is.
@@ -1548,7 +1564,8 @@ The page shows how to add Flectar Mail to Claude Desktop, Claude Code, VS Code,
 Cursor, Zed, LM Studio and Codex, with links that add it to VS Code and LM
 Studio, and the command any other app needs. Its activity log lists what each
 agent did, without message content, and undoes what an agent changed for a
-week after.
+week after. A rule or an order of the rules that you changed after the agent
+stays as you left it.
 
 What a message says comes from its sender. Agents are told to treat mail as
 data, and message text reaches them between markers that say so, but no agent

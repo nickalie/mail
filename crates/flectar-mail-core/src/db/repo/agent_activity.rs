@@ -1,8 +1,9 @@
 //! The activity log of AI agents using mail through the local MCP server
 //! (#237): what each did, never with message content.
+use crate::agent_rules::RuleChange;
 use crate::error::Result;
 use crate::models::{AgentActivity, AgentOutcome};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Entries kept. The oldest go once there are more.
 pub const KEPT: i64 = 500;
@@ -25,6 +26,8 @@ pub struct NewAgentActivity {
     pub action_ids: Vec<i64>,
     /// The labels it added or removed, for undo.
     pub label_changes: Vec<LabelChange>,
+    /// What it did to the rules that sort mail, for undo.
+    pub rule_change: Option<RuleChange>,
 }
 
 /// A label an agent added to a message or removed from it.
@@ -40,17 +43,39 @@ pub struct LabelChange {
 pub struct Undo {
     pub action_ids: Vec<i64>,
     pub label_changes: Vec<LabelChange>,
+    pub rule_change: Option<RuleChange>,
 }
 
 impl Undo {
     pub fn is_empty(&self) -> bool {
-        self.action_ids.is_empty() && self.label_changes.is_empty()
+        self.action_ids.is_empty() && self.label_changes.is_empty() && self.rule_change.is_none()
     }
+}
+
+/// What an entry did to the rules is kept in `app_settings`, under this and
+/// the entry's id.
+const RULE_CHANGE_KEY: &str = "agent-undo:";
+
+/// Forgets what entries did to the rules once they are gone, undone or too
+/// old to undo at `now`.
+pub fn forget_rule_changes(conn: &Connection, now: i64) -> Result<()> {
+    conn.execute(
+        &format!(
+            "DELETE FROM app_settings
+             WHERE key GLOB '{RULE_CHANGE_KEY}*'
+               AND key NOT IN (SELECT '{RULE_CHANGE_KEY}' || id FROM agent_activity
+                               WHERE undone_at IS NULL AND occurred_at > ?1 - {UNDO_FOR_MS})"
+        ),
+        params![now],
+    )?;
+    Ok(())
 }
 
 /// Add `entry`, keeping the newest `KEPT` entries. An account or folder that
 /// no longer exists is left out, so the entry stays.
 pub fn record(conn: &Connection, entry: &NewAgentActivity) -> Result<()> {
+    // Before the entry takes its id, which a cleared one can have had.
+    forget_rule_changes(conn, entry.occurred_at)?;
     conn.execute(
         "INSERT INTO agent_activity
            (occurred_at, agent, tool, account_id, folder_id, items, outcome)
@@ -88,12 +113,21 @@ pub fn record(conn: &Connection, entry: &NewAgentActivity) -> Result<()> {
             ],
         )?;
     }
+    if let Some(change) = &entry.rule_change {
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+            params![
+                format!("{RULE_CHANGE_KEY}{activity_id}"),
+                serde_json::to_string(change)?
+            ],
+        )?;
+    }
     conn.execute(
         "DELETE FROM agent_activity WHERE id NOT IN
            (SELECT id FROM agent_activity ORDER BY occurred_at DESC, id DESC LIMIT ?1)",
         params![KEPT],
     )?;
-    Ok(())
+    forget_rule_changes(conn, entry.occurred_at)
 }
 
 /// The newest `limit` entries, newest first, as of `now`.
@@ -106,8 +140,10 @@ pub fn list(conn: &Connection, limit: i64, now: i64) -> Result<Vec<AgentActivity
                           JOIN pending_actions p ON p.id = l.action_id
                           WHERE l.activity_id = a.id AND {UNDOABLE})
                   OR (a.occurred_at > ?2 - {UNDO_FOR_MS}
-                      AND EXISTS (SELECT 1 FROM agent_activity_labels c
-                                  WHERE c.activity_id = a.id)))
+                      AND (EXISTS (SELECT 1 FROM agent_activity_labels c
+                                   WHERE c.activity_id = a.id)
+                           OR EXISTS (SELECT 1 FROM app_settings s
+                                      WHERE s.key = '{RULE_CHANGE_KEY}' || a.id))))
          FROM agent_activity a ORDER BY a.occurred_at DESC, a.id DESC LIMIT ?1"
     ))?;
     let rows = stmt.query_map(params![limit, now], |r| {
@@ -159,9 +195,24 @@ pub fn undoable(conn: &Connection, activity_id: i64, now: i64) -> Result<Undo> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A change that a newer version of the app wrote another way can't be
+    // taken back.
+    let rule_change = conn
+        .query_row(
+            &format!(
+                "SELECT s.value FROM agent_activity a
+                 JOIN app_settings s ON s.key = '{RULE_CHANGE_KEY}' || a.id
+                 WHERE a.id = ?1 AND a.undone_at IS NULL AND a.occurred_at > ?2 - {UNDO_FOR_MS}"
+            ),
+            params![activity_id, now],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|json| serde_json::from_str(&json).ok());
     Ok(Undo {
         action_ids,
         label_changes,
+        rule_change,
     })
 }
 
@@ -189,7 +240,7 @@ pub fn release_undo(conn: &Connection, activity_id: i64) -> Result<()> {
 
 pub fn clear(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM agent_activity", [])?;
-    Ok(())
+    forget_rule_changes(conn, 0)
 }
 
 #[cfg(test)]
@@ -208,6 +259,7 @@ mod tests {
             outcome: AgentOutcome::Done,
             action_ids: Vec::new(),
             label_changes: Vec::new(),
+            rule_change: None,
         }
     }
 

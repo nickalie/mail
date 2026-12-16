@@ -239,6 +239,16 @@ export component AgentAccessPage inherits VerticalLayout {
             Rectangle { height: 1px; background: root.card-border-color; }
             SettingsSwitchRow {
                 compact: root.compact;
+                title: @tr("Manage rules");
+                description: @tr("Agents can make, change and delete the rules that sort new mail, and run them on your Inbox. A rule can move, label and mark mail even when those switches are off.");
+                checked <=> AgentAccess.can-manage-rules;
+                title-color: root.body-text;
+                description-color: root.faint-text;
+                toggled(checked) => { AgentAccess.set-can-manage-rules(checked); }
+            }
+            Rectangle { height: 1px; background: root.card-border-color; }
+            SettingsSwitchRow {
+                compact: root.compact;
                 title: @tr("Ask to send");
                 description: @tr("Agents can ask to send a draft. It opens for you to check, and only you can send it.");
                 checked <=> AgentAccess.can-send;
@@ -383,7 +393,7 @@ export component AgentAccessPage inherits VerticalLayout {
                 spacing: 16px;
                 Text {
                     horizontal-stretch: 1;
-                    text: AgentAccess.can-mark || AgentAccess.can-move || AgentAccess.can-label
+                    text: AgentAccess.can-mark || AgentAccess.can-move || AgentAccess.can-label || AgentAccess.can-manage-rules
                         ? @tr("You can undo what agents change for a week.") : "";
                     color: root.faint-text;
                     font-size: TypeScale.caption;

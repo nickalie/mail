@@ -3,6 +3,7 @@
 //! [`CoreEvent`]s to the Slint UI.
 
 pub mod accounts;
+pub mod agent_rules;
 pub mod agents;
 pub mod ai;
 mod auto_replies;
@@ -5663,21 +5664,39 @@ impl Core {
     /// Run `rule` on the Inbox mail it matches now, as the user would act on
     /// each message: the actions it queued, for Undo.
     pub async fn run_mail_rule(&self, rule: MailRule) -> Result<Vec<i64>> {
+        self.run_mail_rule_on(rule, None).await
+    }
+
+    /// [`Self::run_mail_rule`] on `message_ids`, which the rule matched, or
+    /// for None on all the Inbox mail it matches now.
+    pub(crate) async fn run_mail_rule_on(
+        &self,
+        rule: MailRule,
+        message_ids: Option<Vec<i64>>,
+    ) -> Result<Vec<i64>> {
         let (action_ids, thread_ids, accounts) = self
             .db
             .write(move |conn| {
                 rules::check(conn, &rule)?;
-                let found = rules::inbox_matches(conn, &rule)?;
+                let message_ids = match message_ids {
+                    Some(message_ids) => message_ids,
+                    None => rules::inbox_matches(conn, &rule)?.message_ids,
+                };
                 let tx = conn.transaction()?;
-                let action_ids = rules::run_on(&tx, &rule, &found.message_ids)?;
+                let action_ids = rules::run_on(&tx, &rule, &message_ids)?;
                 let mut thread_ids = Vec::new();
                 let mut accounts = Vec::new();
-                for &message_id in &found.message_ids {
-                    let (thread_id, account_id): (Option<i64>, i64) = tx.query_row(
-                        "SELECT thread_id, account_id FROM messages WHERE id = ?1",
-                        [message_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
+                for &message_id in &message_ids {
+                    let found: Option<(Option<i64>, i64)> = tx
+                        .query_row(
+                            "SELECT thread_id, account_id FROM messages WHERE id = ?1",
+                            [message_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    let Some((thread_id, account_id)) = found else {
+                        continue;
+                    };
                     thread_ids.extend(thread_id.filter(|id| !thread_ids.contains(id)));
                     if !accounts.contains(&account_id) {
                         accounts.push(account_id);

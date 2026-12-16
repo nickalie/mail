@@ -15,11 +15,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod choices;
 use choices::*;
+/// What the editor offers, for the rules agents make.
+#[cfg(desktop)]
+pub(crate) use choices::{FIELDS, ops};
 
 /// The rule being edited.
 #[derive(Default)]
 struct Editor {
     id: i64,
+    /// The saved rule as the editor opened on it. None for a new one.
+    opened: Option<MailRule>,
     choices: Choices,
     /// The folders and labels the editor shows now, by their place.
     folders: Vec<i64>,
@@ -147,13 +152,14 @@ pub(super) fn apply_cleanup(app: &AppWindow, trash_days: u32, junk_days: u32) {
     ui.set_junk_days(cleanup_choice(junk_days));
 }
 
-/// Shows where the rules run again whenever that changes.
+/// Shows the rules again whenever they change, as an AI agent can change them
+/// while Settings shows them, or where they run does.
 pub(super) fn core_ready(runtime: &tokio::runtime::Handle, core: Arc<Core>) {
     let mut events = core.bus.subscribe();
     runtime.spawn(async move {
         loop {
             match events.recv().await {
-                Ok(CoreEvent::ServerRulesChanged { .. })
+                Ok(CoreEvent::MailRulesChanged | CoreEvent::ServerRulesChanged { .. })
                 | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let _ = slint::invoke_from_event_loop(refresh);
                 }
@@ -191,7 +197,7 @@ impl Controller {
                     core.server_rules().await?,
                 ))
             },
-            |_app, result| {
+            |app, result| {
                 let Ok((rules, (accounts, folders, labels), servers)) = result else {
                     return;
                 };
@@ -224,6 +230,7 @@ impl Controller {
                             })
                             .collect::<Vec<_>>(),
                     );
+                    let choices = choices_of(accounts.clone(), folders, labels);
                     *controller.accounts.borrow_mut() = accounts;
                     *controller.servers.borrow_mut() = servers;
                     // In place, so a switch that was just turned keeps its
@@ -238,9 +245,47 @@ impl Controller {
                         controller.rows.set_vec(rows);
                     }
                     *controller.rules.borrow_mut() = rules;
+                    controller.follow(&app, choices);
                 });
             },
         );
+    }
+
+    /// Shows the rule in the editor as it is now, after an AI agent changed
+    /// it, or closes the editor when the rule is gone. A rule that the user
+    /// already edits stays as the user wrote it.
+    fn follow(&self, app: &AppWindow, choices: Choices) {
+        let ui = app.global::<MailRules>();
+        if !ui.get_editing() || ui.get_busy() {
+            return;
+        }
+        let Some(opened) = self.editor.borrow().opened.clone() else {
+            return;
+        };
+        // The list, not the editor, shows if a rule is on.
+        let as_opened = |rule: &MailRule| {
+            opened
+                == MailRule {
+                    enabled: opened.enabled,
+                    ..rule.clone()
+                }
+        };
+        let saved = self
+            .rules
+            .borrow()
+            .iter()
+            .find(|rule| rule.id == opened.id)
+            .cloned();
+        if saved.as_ref().is_some_and(as_opened)
+            || !self.written(app).is_ok_and(|rule| as_opened(&rule))
+        {
+            return;
+        }
+        ui.set_run_open(false);
+        match saved {
+            Some(rule) => self.show(app, choices, Some(rule)),
+            None => ui.set_editing(false),
+        }
     }
 
     /// Open the editor on rule `id`, or on a new rule.
@@ -410,6 +455,7 @@ impl Controller {
         {
             let mut editor = self.editor.borrow_mut();
             editor.id = rule.as_ref().map_or(0, |rule| rule.id);
+            editor.opened = rule.clone().filter(|rule| rule.id != 0);
             editor.choices = choices;
         }
         ui.set_accounts(ModelRc::new(VecModel::from(names)));
@@ -994,3 +1040,7 @@ impl Controller {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mail_rules/editor_tests.rs"]
+mod editor_tests;

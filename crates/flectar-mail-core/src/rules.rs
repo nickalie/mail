@@ -16,8 +16,8 @@
 use crate::db::repo;
 use crate::error::{CoreError, Result};
 use crate::models::{
-    ActionKind, ActionParams, Address, MailProtocol, MailRule, RuleAction, RuleCondition,
-    RuleField, RuleOp, now_ms,
+    ActionKind, ActionParams, Address, MailProtocol, MailRule, MessageCursor, RuleAction,
+    RuleCondition, RuleField, RuleOp, now_ms,
 };
 use regex::{Regex, RegexBuilder};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -848,6 +848,29 @@ pub struct InboxMatches {
 /// existing mail without counting first; the count lets the user see what a
 /// rule would do before it does it.
 pub(crate) fn inbox_matches(conn: &Connection, rule: &MailRule) -> Result<InboxMatches> {
+    let (found, unknown) = inbox_matches_within(conn, rule, None, None)?;
+    Ok(InboxMatches {
+        message_ids: found.into_iter().map(|found| found.message_id).collect(),
+        unknown,
+    })
+}
+
+/// [`inbox_matches`] among the messages an agent may read when it may read
+/// the folders `readable` (see `Core::agent_folder_ids`), from the one after
+/// `cursor` on: where each match stands, and how many it can't tell about.
+pub(crate) fn inbox_matches_within(
+    conn: &Connection,
+    rule: &MailRule,
+    readable: Option<&[i64]>,
+    cursor: Option<MessageCursor>,
+) -> Result<(Vec<MessageCursor>, usize)> {
+    let may_read = |message_id| -> Result<bool> {
+        let Some(readable) = readable else {
+            return Ok(true);
+        };
+        let folder_ids = repo::messages::agent_folder_ids(conn, message_id)?;
+        Ok(!folder_ids.is_empty() && folder_ids.iter().all(|id| readable.contains(id)))
+    };
     let compiled = Compiled::new(rule.clone());
     let uses = |field| {
         rule.conditions
@@ -856,7 +879,7 @@ pub(crate) fn inbox_matches(conn: &Connection, rule: &MailRule) -> Result<InboxM
     };
     let (needs_body, needs_headers) = (uses(RuleField::Body), uses(RuleField::Header));
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.account_id, m.body_state, m.raw_path, a.mail_protocol
+        "SELECT m.id, m.account_id, m.body_state, m.raw_path, a.mail_protocol, m.date
          FROM messages m JOIN accounts a ON a.id = m.account_id
          WHERE (?1 IS NULL OR m.account_id = ?1) AND a.mail_protocol <> 'local'
            AND m.is_draft = 0 AND m.is_outgoing = 0 AND m.thread_id IS NOT NULL
@@ -864,22 +887,33 @@ pub(crate) fn inbox_matches(conn: &Connection, rule: &MailRule) -> Result<InboxM
                 OR EXISTS (SELECT 1 FROM message_folders mf
                            JOIN folders f ON f.id = mf.folder_id
                            WHERE mf.message_id = m.id AND f.role = 'inbox'))
+           AND (?3 IS NULL OR (m.date, m.id) < (?3, ?4))
          ORDER BY m.date DESC, m.id DESC
          LIMIT ?2",
     )?;
     let candidates = stmt
-        .query_map(params![rule.account_id, RUN_LIMIT], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, MailProtocol>(4)?,
-            ))
-        })?
+        .query_map(
+            params![
+                rule.account_id,
+                RUN_LIMIT,
+                cursor.map(|cursor| cursor.date),
+                cursor.map(|cursor| cursor.message_id)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, MailProtocol>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut found = InboxMatches::default();
-    for (message_id, account_id, body_state, raw_path, protocol) in candidates {
+    let mut found = Vec::new();
+    let mut unknown = 0;
+    for (message_id, account_id, body_state, raw_path, protocol, date) in candidates {
         let Some((_, mut facts, attachments)) = inbox_facts(conn, account_id, message_id)? else {
             continue;
         };
@@ -905,12 +939,13 @@ pub(crate) fn inbox_matches(conn: &Connection, rule: &MailRule) -> Result<InboxM
             facts.headers = header_block(&path).map(|block| crate::mime::header_fields(&block));
         }
         match compiled.matches(&facts) {
-            Some(true) => found.message_ids.push(message_id),
             Some(false) => {}
-            None => found.unknown += 1,
+            _ if !may_read(message_id)? => {}
+            Some(true) => found.push(MessageCursor { date, message_id }),
+            None => unknown += 1,
         }
     }
-    Ok(found)
+    Ok((found, unknown))
 }
 
 /// The header block at the start of the message saved at `path`.

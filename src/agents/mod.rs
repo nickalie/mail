@@ -9,6 +9,7 @@
 mod bridge;
 pub(crate) mod endpoint;
 pub(crate) mod protocol;
+mod rule_words;
 mod sandbox;
 pub(crate) mod server;
 mod settings;
@@ -49,6 +50,7 @@ pub(crate) fn core_ready(runtime: &Handle, data_dir: &Path, core: Arc<Core>) {
     let copies = settings_core.agent_file_copies_dir();
     runtime.spawn_blocking(move || server::remove_left_copies(&copies));
     runtime.spawn(async move {
+        let _ = settings_core.forget_old_rule_changes().await;
         if let Ok(settings) = settings_core.get_settings().await {
             set_enabled(settings.agent_access.enabled);
         }

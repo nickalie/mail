@@ -66,6 +66,9 @@ export global AgentAccess {
     callback set-can-move(bool);
     in-out property <bool> can-label;
     callback set-can-label(bool);
+    // Agents may make, change, order, delete and run the rules that sort mail.
+    in-out property <bool> can-manage-rules;
+    callback set-can-manage-rules(bool);
     // Agents may ask to send a draft, which opens for the user to check.
     in-out property <bool> can-send;
     callback set-can-send(bool);

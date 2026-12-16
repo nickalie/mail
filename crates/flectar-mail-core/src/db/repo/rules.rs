@@ -136,6 +136,33 @@ pub fn save(conn: &Connection, rule: &MailRule, now: i64) -> Result<MailRule> {
     Ok(MailRule { id, ..rule.clone() })
 }
 
+/// Puts a deleted `rule` back, last, with the id it had, or a new one when
+/// another rule took it since. Returns its id.
+pub fn restore(conn: &Connection, rule: &MailRule, now: i64) -> Result<i64> {
+    let id = save(
+        conn,
+        &MailRule {
+            id: 0,
+            ..rule.clone()
+        },
+        now,
+    )?
+    .id;
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM mail_rules WHERE id = ?1)",
+        params![rule.id],
+        |row| row.get(0),
+    )?;
+    if taken {
+        return Ok(id);
+    }
+    conn.execute(
+        "UPDATE mail_rules SET id = ?2 WHERE id = ?1",
+        params![id, rule.id],
+    )?;
+    Ok(rule.id)
+}
+
 pub fn delete(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM mail_rules WHERE id = ?1", params![id])?;
     Ok(())

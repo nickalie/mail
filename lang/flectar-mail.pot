@@ -1277,6 +1277,34 @@ msgid "Asked to send a draft"
 msgstr ""
 
 #: ui/app.slint
+msgid "Listed rules"
+msgstr ""
+
+#: ui/app.slint
+msgid "Counted the mail a rule matches"
+msgstr ""
+
+#: ui/app.slint
+msgid "Made a rule"
+msgstr ""
+
+#: ui/app.slint
+msgid "Changed a rule"
+msgstr ""
+
+#: ui/app.slint
+msgid "Changed the order of rules"
+msgstr ""
+
+#: ui/app.slint
+msgid "Deleted a rule"
+msgstr ""
+
+#: ui/app.slint
+msgid "Ran a rule on the Inbox"
+msgstr ""
+
+#: ui/app.slint
 msgid "{} asked to send this message. Check it, and send it only if it's right."
 msgstr ""
 
@@ -4954,6 +4982,17 @@ msgstr ""
 
 #: ui/components/agent-access-page.slint
 msgid "Agents can add your labels to messages and take them off."
+msgstr ""
+
+#: ui/components/agent-access-page.slint
+msgid "Manage rules"
+msgstr ""
+
+#: ui/components/agent-access-page.slint
+msgid ""
+"Agents can make, change and delete the rules that sort new mail, and run "
+"them on your Inbox. A rule can move, label and mark mail even when those "
+"switches are off."
 msgstr ""
 
 #: ui/components/agent-access-page.slint

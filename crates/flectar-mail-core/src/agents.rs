@@ -268,12 +268,30 @@ impl Core {
     /// Takes back what an agent changed in activity entry `activity_id`, as
     /// far as it still can. False when there was nothing left to undo.
     pub async fn undo_agent_activity(&self, activity_id: i64) -> Result<bool> {
-        let undo = self
+        let (undo, rules) = self
             .db
-            .write(move |conn| repo::agent_activity::claim_undo(conn, activity_id, now_ms()))
+            .write(move |conn| {
+                let now = now_ms();
+                let tx = conn.transaction()?;
+                let undo = repo::agent_activity::claim_undo(&tx, activity_id, now)?;
+                // The rules go back with the claim, or not at all.
+                let rules = match &undo.rule_change {
+                    Some(change) => match crate::agent_rules::take_back(&tx, change, now)? {
+                        Some(sorted) => Some(sorted),
+                        None => return Ok((Undo::default(), None)),
+                    },
+                    None => None,
+                };
+                tx.commit()?;
+                Ok((undo, rules))
+            })
             .await?;
         if undo.is_empty() {
             return Ok(false);
+        }
+        if let Some(sorted) = rules {
+            self.rules_changed(sorted.account());
+            return Ok(true);
         }
         let undone = self.take_back(undo).await;
         // The entry stays undone once anything was taken back, so nothing is
@@ -1089,6 +1107,7 @@ mod tests {
             outcome: AgentOutcome::Done,
             action_ids: archived,
             label_changes: Vec::new(),
+            rule_change: None,
         })
         .await
         .unwrap();
@@ -1145,6 +1164,7 @@ mod tests {
                 label_id: 7,
                 added: true,
             }],
+            rule_change: None,
         })
         .await
         .unwrap();
