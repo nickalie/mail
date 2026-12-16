@@ -8648,6 +8648,16 @@ impl Core {
         }
         let unread = stored.unpacked.is_none()
             && crate::mime::tnef::is_tnef(stored.mime_type.as_deref(), stored.filename.as_deref());
+        if unread && let Some(path) = &stored.file_path {
+            // An older version cached text in UTF-8, with the bytes of the
+            // sender beside it.
+            let original = std::path::Path::new(path).with_file_name(ORIGINAL_ATTACHMENT);
+            if let Ok(bytes) =
+                crate::file_io::read(original, MAX_CACHED_MESSAGE_BYTES, "attachment cache").await
+            {
+                crate::file_io::write_atomic(path, &bytes, "attachment cache").await?;
+            }
+        }
         let path = self
             .cached_attachment(attachment_id, stored, original)
             .await?;
@@ -8716,8 +8726,7 @@ impl Core {
 
     /// The cached copy of attachment `attachment_id`, whose row is `stored`,
     /// downloaded or extracted first if need be. With `original`, the copy has
-    /// the bytes of its sender. The copy that this stores of a winmail.dat
-    /// always has them.
+    /// the bytes of its sender. That of a winmail.dat always has them.
     async fn cached_attachment(
         &self,
         attachment_id: i64,
@@ -8732,16 +8741,10 @@ impl Core {
             mime_type,
             file_path,
             jmap_blob_id,
-            unpacked,
             converted,
             ..
         } = stored;
-        let winmail = crate::mime::tnef::is_tnef(mime_type.as_deref(), filename.as_deref());
-        let file_path = match file_path {
-            Some(path) if winmail && unpacked.is_none() => unread_winmail_copy(path).await,
-            file_path => file_path,
-        };
-        if original && converted && !winmail {
+        if original && converted {
             // A file that an older version cached has no original. Read it
             // again.
             if let Some(path) = &file_path {
@@ -8806,8 +8809,10 @@ impl Core {
             (handle.fetch_attachment(attachment_id).await?, None)
         };
         // A winmail.dat is not text, also if its part gives no type.
-        if winmail && let Some(bytes) = file.original.take() {
-            file.bytes = bytes;
+        if crate::mime::tnef::is_tnef(mime_type.as_deref(), filename.as_deref())
+            && let Some(bytes) = &file.original
+        {
+            file.bytes.clone_from(bytes);
         }
         self.store_attachment_file(
             attachment_id,
@@ -14408,36 +14413,6 @@ fn winmail_to_unpack<'a>(attachments: impl Iterator<Item = &'a AttachmentMeta>) 
         })
         .map(|attachment| attachment.id)
         .collect()
-}
-
-/// `path`, the cached copy of a winmail.dat that the app did not read yet, or
-/// None when the message must give it again. An older version can have changed
-/// the copy to UTF-8, which leaves a damaged signature. If that version kept
-/// the bytes of the sender beside the copy, they replace it. A copy with no
-/// signature at all is a different file, and it stays.
-async fn unread_winmail_copy(path: String) -> Option<String> {
-    let start = file_start(std::path::Path::new(&path)).await;
-    if !crate::mime::tnef::has_damaged_signature(&start) {
-        return Some(path);
-    }
-    let original = std::path::Path::new(&path).with_file_name(ORIGINAL_ATTACHMENT);
-    if !crate::mime::tnef::has_signature(&file_start(&original).await) {
-        return None;
-    }
-    tokio::fs::rename(&original, &path).await.ok()?;
-    Some(path)
-}
-
-/// The first bytes of the file at `path`, enough for the signature of a
-/// winmail.dat. Empty when the app cannot read the file.
-async fn file_start(path: &std::path::Path) -> Vec<u8> {
-    use tokio::io::AsyncReadExt as _;
-
-    let mut start = Vec::new();
-    if let Ok(file) = tokio::fs::File::open(path).await {
-        let _ = file.take(16).read_to_end(&mut start).await;
-    }
-    start
 }
 
 /// The files inside the winmail.dat at `path` as they list (#257), or None
@@ -22743,41 +22718,31 @@ mod winmail_tests {
     async fn a_winmail_dat_without_a_type_opens_as_the_files_inside_it() {
         let notes = b"caf\xe9\r\n";
         let stream = crate::mime::tnef::winmail(&[("notes.txt", notes)]);
-        let text = String::from_utf8_lossy(&stream).into_owned().into_bytes();
-        // What an older version cached: the copy, and the bytes of the sender
-        // beside it. Only the first two must read the message again.
-        let caches = [
-            (None, None),
-            (Some(&text), None),
-            (Some(&text), Some(&stream)),
-            (Some(&stream), None),
-        ];
-        // Gmail mail records a type for such a part.
-        for (recorded, (copy, original)) in [None, Some("application/octet-stream")]
-            .into_iter()
-            .flat_map(|recorded| caches.map(|cache| (recorded, cache)))
-        {
+        // Gmail mail records a type for such a part. An older version can have
+        // cached text, with the bytes of the sender beside it.
+        for (recorded, cached) in [
+            (None, false),
+            (None, true),
+            (Some("application/octet-stream"), false),
+            (Some("application/octet-stream"), true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
                 .await
                 .unwrap();
             let (_, _, container) = kept_with_winmail(&core, temp.path(), &stream, None).await;
-            let cached = copy.map(|bytes| {
-                let path = temp.path().join("winmail.dat");
-                std::fs::write(&path, bytes).unwrap();
-                path.to_string_lossy().into_owned()
-            });
-            if let Some(bytes) = original {
-                std::fs::write(temp.path().join(ORIGINAL_ATTACHMENT), bytes).unwrap();
-            }
-            if original.or(copy) == Some(&stream) {
+            let path = temp.path().join("winmail.dat");
+            if cached {
+                std::fs::write(&path, String::from_utf8_lossy(&stream).as_bytes()).unwrap();
+                std::fs::write(temp.path().join(ORIGINAL_ATTACHMENT), &stream).unwrap();
                 std::fs::remove_file(temp.path().join("report.eml")).unwrap();
             }
+            let path = cached.then(|| path.to_string_lossy().into_owned());
             core.db
                 .write(move |conn| {
                     conn.execute(
                         "UPDATE attachments SET mime_type = ?2, file_path = ?3 WHERE id = ?1",
-                        rusqlite::params![container, recorded, cached],
+                        rusqlite::params![container, recorded, path],
                     )?;
                     Ok(())
                 })
@@ -22805,14 +22770,10 @@ mod winmail_tests {
     #[tokio::test]
     async fn a_winmail_dat_without_files_stays_a_file() {
         let tnef = Some("application/ms-tnef");
-        // An older version can have cached the file. Then its message is not
-        // necessary.
-        for (stream, mime_type, cached) in [
-            (crate::mime::tnef::winmail(&[]), tnef, false),
-            (crate::mime::tnef::winmail(&[]), None, false),
-            (b"not a stream".to_vec(), tnef, false),
-            (b"not a stream".to_vec(), tnef, true),
-            (b"not a stream".to_vec(), None, true),
+        for (stream, mime_type) in [
+            (crate::mime::tnef::winmail(&[]), tnef),
+            (crate::mime::tnef::winmail(&[]), None),
+            (b"not a stream".to_vec(), tnef),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
@@ -22820,21 +22781,6 @@ mod winmail_tests {
                 .unwrap();
             let (_, message_id, container) =
                 kept_with_winmail(&core, temp.path(), &stream, mime_type).await;
-            if cached {
-                let path = temp.path().join("winmail.dat");
-                std::fs::write(&path, &stream).unwrap();
-                std::fs::remove_file(temp.path().join("report.eml")).unwrap();
-                core.db
-                    .write(move |conn| {
-                        conn.execute(
-                            "UPDATE attachments SET file_path = ?2 WHERE id = ?1",
-                            rusqlite::params![container, path.to_string_lossy()],
-                        )?;
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-            }
             let files = core.files_inside(container).await.unwrap();
             assert_eq!(names(&files), [(Some("winmail.dat"), mime_type, false)]);
             assert_eq!(
