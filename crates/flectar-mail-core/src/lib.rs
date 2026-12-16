@@ -7019,8 +7019,10 @@ impl Core {
     /// Take back exactly these actions, such as those of the archive a notice
     /// tells of: one still waiting never leaves, one the server already has
     /// is reversed. Unlike [`Core::undo_last`], later actions and sends stay.
+    /// The newest goes back first, so each one finds the mail as it left it.
     /// False when none of them could be taken back.
-    pub async fn undo_actions(&self, action_ids: Vec<i64>) -> Result<bool> {
+    pub async fn undo_actions(&self, mut action_ids: Vec<i64>) -> Result<bool> {
+        action_ids.sort_unstable_by(|a, b| b.cmp(a));
         let (undone, threads, out_of_spam, into_spam) = self
             .db
             .write(move |conn| {
@@ -17437,7 +17439,8 @@ fn revert_action(
                 }
             }
         }
-        // The copy leaves the folder, unless the mail moved there since.
+        // The copy leaves the folder, unless the mail moved there since. The
+        // actions after it that go back with it are already back.
         "copy" => {
             if let (Some(mid), Some(target)) =
                 (action.message_id, action.payload["targetFolderId"].as_i64())

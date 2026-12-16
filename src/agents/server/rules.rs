@@ -465,17 +465,6 @@ fn action(number: usize, given: &Map<String, Value>) -> Result<RuleAction, Failu
 
 // What agents read.
 
-/// The text of a condition as agents read it: cleaned, but with the spaces
-/// around it, as they can matter in a pattern.
-fn shown(value: &str) -> String {
-    let clean = one_line(value);
-    if clean == value.trim_matches(' ') {
-        value.to_owned()
-    } else {
-        clean
-    }
-}
-
 /// `given`, with the conditions that came back as agents read them as they
 /// are in `before`: what was cleaned away for agents stays in the rule.
 fn kept(before: &[RuleCondition], given: Vec<RuleCondition>) -> Vec<RuleCondition> {
@@ -488,7 +477,7 @@ fn kept(before: &[RuleCondition], given: Vec<RuleCondition>) -> Vec<RuleConditio
                     given
                         == RuleCondition {
                             header: one_line(&condition.header),
-                            value: shown(&condition.value).trim().to_owned(),
+                            value: one_line(&condition.value),
                             ..(*condition).clone()
                         }
                 })
@@ -626,7 +615,7 @@ fn rule_json(scope: &Scope, labels: &[Label], servers: &[ServerRules], rule: &Ma
                 given["header"] = one_line(&condition.header).into();
             }
             if condition.op != RuleOp::Exists {
-                given["value"] = shown(&condition.value).into();
+                given["value"] = one_line(&condition.value).into();
             }
             given
         })
@@ -718,7 +707,7 @@ fn rule_text(
             }
             words.push(comparison_word(condition.op, condition.negate).to_owned());
             if condition.op != RuleOp::Exists {
-                words.push(format!("\"{}\"", shown(&condition.value)));
+                words.push(format!("\"{}\"", one_line(&condition.value)));
             }
             words.join(" ")
         })

@@ -452,12 +452,9 @@ async fn a_run_counts_only_mail_agents_may_read_and_is_undone_with_its_labels() 
     assert_eq!(unread, 4);
 }
 
-#[tokio::test]
-async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
-    let temp = tempfile::tempdir().unwrap();
-    let core = start(temp.path()).await;
-    let message_id = core
-        .db
+/// A message from the supplier in the Inbox of account 1, now on JMAP.
+async fn jmap_invoice(core: &Core) -> i64 {
+    core.db
         .write(|conn| {
             conn.execute_batch(
                 "UPDATE accounts SET mail_protocol = 'jmap' WHERE id = 1;
@@ -471,27 +468,35 @@ async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
             Ok(id)
         })
         .await
-        .unwrap();
-    let mailboxes = async || {
-        core.db
-            .read(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT folder_id FROM message_folders WHERE message_id = ?1
-                     ORDER BY folder_id",
-                )?;
-                let ids = stmt
-                    .query_map([message_id], |row| row.get::<_, i64>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(ids)
-            })
-            .await
-            .unwrap()
-    };
+        .unwrap()
+}
+
+async fn mailboxes(core: &Core, message_id: i64) -> Vec<i64> {
+    core.db
+        .read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT folder_id FROM message_folders WHERE message_id = ?1
+                 ORDER BY folder_id",
+            )?;
+            let ids = stmt
+                .query_map([message_id], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = start(temp.path()).await;
+    let message_id = jmap_invoice(&core).await;
     let copy = rule("Receipts", Some(1), vec![RuleAction::Copy { folder: 3 }]);
 
     let run = core.run_agent_rule(copy, vec![message_id]).await.unwrap();
     assert_eq!(run.action_ids.len(), 1);
-    assert_eq!(mailboxes().await, [1, 3]);
+    assert_eq!(mailboxes(&core, message_id).await, [1, 3]);
     // The server has the copy already.
     let copied = run.action_ids[0];
     core.db
@@ -518,7 +523,7 @@ async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
     let entry = core.agent_activity(1).await.unwrap()[0].id;
 
     assert!(core.undo_agent_activity(entry).await.unwrap());
-    assert_eq!(mailboxes().await, [1]);
+    assert_eq!(mailboxes(&core, message_id).await, [1]);
     let queued = core
         .db
         .read(move |conn| {
@@ -532,4 +537,48 @@ async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
         .await
         .unwrap();
     assert_eq!(queued, ("copy".to_owned(), 3), "the server follows");
+}
+
+#[tokio::test]
+async fn undo_of_a_copy_and_a_move_after_a_sync_takes_both_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = start(temp.path()).await;
+    let message_id = jmap_invoice(&core).await;
+    let file = rule(
+        "Receipts",
+        Some(1),
+        vec![
+            RuleAction::Copy { folder: 3 },
+            RuleAction::Move { folder: 2 },
+        ],
+    );
+
+    let run = core.run_agent_rule(file, vec![message_id]).await.unwrap();
+    assert_eq!(mailboxes(&core, message_id).await, [2, 3]);
+    // The server has both, and a sync made the copy the main folder.
+    let ids = run.action_ids.clone();
+    core.db
+        .write(move |conn| {
+            for id in ids {
+                repo::actions::set_state(conn, id, "done", None)?;
+            }
+            conn.execute(
+                "UPDATE messages SET folder_id = 3 WHERE id = ?1",
+                [message_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    assert!(core.undo_actions(run.action_ids).await.unwrap());
+    assert_eq!(mailboxes(&core, message_id).await, [1]);
+    let folder = core
+        .db
+        .read(move |conn| {
+            Ok(repo::messages::get_row(conn, message_id)?.and_then(|row| row.folder_id))
+        })
+        .await
+        .unwrap();
+    assert_eq!(folder, Some(1));
 }
