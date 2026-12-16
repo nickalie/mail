@@ -191,7 +191,7 @@ fn copy(name: &str, path: &Path, temp_dir: &Path) -> std::io::Result<(tempfile::
     let mut permissions = file.metadata()?.permissions();
     drop(file);
     #[cfg(windows)]
-    crate::documents::mark_of_the_web(&copy);
+    flectar_mail_core::new_file::mark_of_the_web(&copy);
     permissions.set_readonly(true);
     std::fs::set_permissions(&copy, permissions)?;
     Ok((directory, copy))

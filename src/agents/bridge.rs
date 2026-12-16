@@ -453,7 +453,7 @@ mod tests {
 
     /// A host that is connected to an app with one account. Agents can write
     /// drafts, attach files to them and save attachments.
-    struct DraftingHost {
+    struct ConnectedHost {
         core: Arc<flectar_mail_core::Core>,
         account_id: i64,
         write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
@@ -462,7 +462,7 @@ mod tests {
         _app: super::super::server::AgentServer,
     }
 
-    impl DraftingHost {
+    impl ConnectedHost {
         async fn start(data_dir: &std::path::Path) -> Self {
             Self::start_with(flectar_mail_core::config::Paths::for_tests(data_dir)).await
         }
@@ -626,7 +626,7 @@ mod tests {
     async fn agents_attach_files_to_their_drafts_and_take_them_off() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let plan = home.path().join("plan.txt");
         let notes = home.path().join("notes.txt");
         std::fs::write(&plan, "first plan").unwrap();
@@ -732,7 +732,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn agents_leave_their_drafts_in_trash() {
         let profile = tempfile::tempdir().unwrap();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let created = host.create(json!([])).await.unwrap();
         let draft_id = created["draft_id"].as_i64().unwrap();
         let account_id = host.account_id;
@@ -772,7 +772,7 @@ mod tests {
     async fn agents_read_the_files_of_their_drafts() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let plan = home.path().join("plan.txt");
         std::fs::write(&plan, "first plan").unwrap();
         let created = host.create(json!([plan])).await.unwrap();
@@ -826,7 +826,7 @@ mod tests {
     async fn agents_remove_files_by_the_names_that_they_read() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let mut files = vec![
             home.path().join("report\u{202E}fdp.txt"),
             home.path().join("نامه\u{200C}ها.txt"),
@@ -894,7 +894,7 @@ mod tests {
     async fn a_file_that_cant_be_attached_leaves_the_draft_as_it_was() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let at = |name: &str| home.path().join(name);
         let sized = |name: &str, megabytes: u64| {
             let path = at(name);
@@ -1031,7 +1031,7 @@ mod tests {
     async fn a_link_to_a_file_is_refused() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let at = |name: &str| home.path().join(name);
         std::fs::create_dir(at("reports")).unwrap();
         std::fs::write(at("reports/private.key"), "key").unwrap();
@@ -1070,7 +1070,7 @@ mod tests {
     async fn attaching_files_is_a_switch_of_its_own() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let plan = home.path().join("plan.txt");
         let notes = home.path().join("notes.txt");
         std::fs::write(&plan, "plan").unwrap();
@@ -1158,7 +1158,7 @@ mod tests {
 
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let at = |name: &str| home.path().join(name);
         std::fs::write(at(".env"), "TOKEN=example").unwrap();
         std::fs::create_dir(at(".ssh")).unwrap();
@@ -1209,7 +1209,7 @@ mod tests {
     async fn settings_folders_are_refused_before_the_open() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let mut paths = vec![home.path().join(".config").join("missing.pdf")];
         if cfg!(windows) {
             paths.push(r"C:\ProgramData\missing.pdf".into());
@@ -1227,6 +1227,51 @@ mod tests {
         }
     }
 
+    /// The checks of the place also read the path with the links of its
+    /// folder resolved, before the app opens the file. Thus a path through
+    /// `..`, a link or another name of a closed folder gets the refusal of
+    /// that folder, for a file that isn't there too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closed_folders_are_refused_before_the_open_at_any_path() {
+        let profile = visible_folder();
+        let cache = visible_folder();
+        let home = visible_folder();
+        let data_dir = profile.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        let mut host = ConnectedHost::start_with(flectar_mail_core::config::Paths::new(
+            data_dir.clone(),
+            cache.path().to_path_buf(),
+        ))
+        .await;
+        let at = |name: &str| home.path().join(name);
+        // The two folders are in the same folder.
+        let mut refusals = vec![(
+            at("..")
+                .join(profile.path().file_name().unwrap())
+                .join("data")
+                .join("missing.db"),
+            "keeps its own data",
+        )];
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(at(".private")).unwrap();
+            std::os::unix::fs::symlink(at(".private"), at("notes")).unwrap();
+            refusals.push((at("notes").join("missing.txt"), "Hidden files and folders"));
+        }
+        // Windows drops the dots at the end of a name.
+        if cfg!(windows) {
+            std::fs::create_dir(at("AppData")).unwrap();
+            refusals.push((
+                at("AppData.").join("missing.pdf"),
+                "Hidden files and folders",
+            ));
+        }
+        for (path, reason) in &refusals {
+            let error = host.create(json!([path])).await.unwrap_err();
+            assert!(error.contains(reason), "{path:?}: {error}");
+        }
+    }
+
     /// A pipe is not a regular file, and the app does not wait for a process
     /// to write to it.
     #[cfg(unix)]
@@ -1234,7 +1279,7 @@ mod tests {
     async fn a_pipe_is_refused_at_once() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let pipe = home.path().join("report.pdf");
         let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
@@ -1247,7 +1292,7 @@ mod tests {
 
     /// The folders of copies that the calls of agents left in the cache of
     /// the app.
-    fn left_copies(host: &DraftingHost) -> Vec<String> {
+    fn left_copies(host: &ConnectedHost) -> Vec<String> {
         let folder = host.core.agent_file_copies_dir();
         if !folder.exists() {
             return Vec::new();
@@ -1257,7 +1302,7 @@ mod tests {
 
     /// The names and bytes of the draft's files, as the composer opens them
     /// for the user.
-    async fn bytes_of(host: &DraftingHost, draft_id: i64) -> Vec<(String, Vec<u8>)> {
+    async fn bytes_of(host: &ConnectedHost, draft_id: i64) -> Vec<(String, Vec<u8>)> {
         let draft = host.core.get_draft(draft_id).await.unwrap();
         draft
             .attachments
@@ -1266,7 +1311,7 @@ mod tests {
             .collect()
     }
 
-    async fn drafts(host: &DraftingHost) -> i64 {
+    async fn drafts(host: &ConnectedHost) -> i64 {
         host.core
             .db
             .read(|conn| {
@@ -1288,7 +1333,7 @@ mod tests {
     async fn the_same_call_attaches_the_file_after_the_user_turns_the_switch_on() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let pdf = home.path().join("invoice.pdf");
         let plan = home.path().join("plan.txt");
         std::fs::write(&pdf, invoice()).unwrap();
@@ -1361,7 +1406,7 @@ mod tests {
 
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let at = |name: &str| home.path().join(name);
         let sized = |name: &str, megabytes: u64| {
             let path = at(name);
@@ -1467,7 +1512,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tool_list_tells_agents_how_to_attach_files() {
         let profile = tempfile::tempdir().unwrap();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let tools = host.list_tools().await;
         let paths = json!({
             "type": "array",
@@ -1522,7 +1567,7 @@ mod tests {
 
     /// The text of the message file that "Show original" gives for a draft,
     /// which is the message as the app sends it.
-    async fn original(host: &DraftingHost, draft_id: i64) -> String {
+    async fn original(host: &ConnectedHost, draft_id: i64) -> String {
         String::from_utf8_lossy(&host.core.message_original(draft_id).await.unwrap()).into_owned()
     }
 
@@ -1541,7 +1586,7 @@ mod tests {
     }
 
     /// The flag that shows a paper clip on the draft in the message list.
-    async fn listed_with_attachments(host: &mut DraftingHost, draft_id: i64) -> bool {
+    async fn listed_with_attachments(host: &mut ConnectedHost, draft_id: i64) -> bool {
         let account_id = host.account_id;
         let folders = host
             .call("list_folders", json!({ "account_id": account_id }))
@@ -1573,7 +1618,7 @@ mod tests {
     async fn agents_attach_several_files_that_the_user_then_sends() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let at = |name: &str| home.path().join(name);
         std::fs::create_dir(at("other")).unwrap();
         for (name, contents) in [
@@ -1733,7 +1778,7 @@ mod tests {
     async fn the_limits_count_the_files_that_the_draft_has() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let at = |name: &str| home.path().join(name);
         let sized = |name: &str, bytes: u64| {
             let path = at(name);
@@ -1848,7 +1893,7 @@ mod tests {
         let home = visible_folder();
         let data_dir = profile.path().join("data");
         std::fs::create_dir(&data_dir).unwrap();
-        let mut host = DraftingHost::start_with(flectar_mail_core::config::Paths::new(
+        let mut host = ConnectedHost::start_with(flectar_mail_core::config::Paths::new(
             data_dir.clone(),
             cache.path().to_path_buf(),
         ))
@@ -1920,7 +1965,7 @@ mod tests {
     async fn no_files_change_while_agents_cannot_write_drafts() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let plan = home.path().join("plan.txt");
         let notes = home.path().join("notes.txt");
         std::fs::write(&plan, "plan").unwrap();
@@ -1979,7 +2024,7 @@ mod tests {
     async fn bad_lists_of_files_leave_the_draft_as_it_was() {
         let profile = tempfile::tempdir().unwrap();
         let home = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let plan = home.path().join("plan.txt");
         std::fs::write(&plan, "plan").unwrap();
         let created = host.create(json!([plan])).await.unwrap();
@@ -2059,12 +2104,12 @@ mod tests {
     }
 
     /// Receives a message with `text` and the PDF, and returns its id.
-    async fn receive_invoice(host: &mut DraftingHost, subject: &str, text: &str) -> i64 {
+    async fn receive_invoice(host: &mut ConnectedHost, subject: &str, text: &str) -> i64 {
         receive_file(host, subject, text, "application/pdf", &invoice()).await
     }
 
     async fn receive_file(
-        host: &mut DraftingHost,
+        host: &mut ConnectedHost,
         subject: &str,
         text: &str,
         media_type: &str,
@@ -2101,7 +2146,7 @@ mod tests {
 
     /// Imports a `multipart/mixed` message with `parts` into the folder
     /// "Invoices", and returns its id.
-    async fn receive_parts(host: &mut DraftingHost, subject: &str, parts: &[u8]) -> i64 {
+    async fn receive_parts(host: &mut ConnectedHost, subject: &str, parts: &[u8]) -> i64 {
         let local = flectar_mail_core::mail_import::Destination::Local;
         receive_parts_in(host, local, subject, parts).await.0
     }
@@ -2110,7 +2155,7 @@ mod tests {
     /// "Invoices" of `destination`, and returns its id and the id of that
     /// folder.
     async fn receive_parts_in(
-        host: &mut DraftingHost,
+        host: &mut ConnectedHost,
         destination: flectar_mail_core::mail_import::Destination,
         subject: &str,
         parts: &[u8],
@@ -2170,7 +2215,7 @@ mod tests {
     }
 
     /// The id of the only attachment, as an agent reads it.
-    async fn attachment_id(host: &mut DraftingHost, message_id: i64) -> i64 {
+    async fn attachment_id(host: &mut ConnectedHost, message_id: i64) -> i64 {
         let read = host
             .call("read_message", json!({ "message_id": message_id }))
             .await
@@ -2194,7 +2239,7 @@ mod tests {
     async fn agents_save_the_attachments_of_messages() {
         let profile = tempfile::tempdir().unwrap();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
         let id = attachment_id(&mut host, message_id).await;
         assert_eq!(attachment_id(&mut host, message_id).await, id);
@@ -2236,7 +2281,7 @@ mod tests {
 
         let profile = tempfile::tempdir().unwrap();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         // "Счёт" in windows-1251, below a declaration that names it.
         let xml =
             b"<?xml version=\"1.0\" encoding=\"windows-1251\"?>\r\n<a>\xd1\xf7\xb8\xf2</a>\r\n";
@@ -2269,7 +2314,7 @@ mod tests {
     async fn agents_cannot_save_the_attachments_of_messages_they_cannot_read() {
         let profile = tempfile::tempdir().unwrap();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let encrypted = "-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA\r\n-----END PGP MESSAGE-----";
         let encrypted = receive_invoice(&mut host, "Secret", encrypted).await;
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
@@ -2357,7 +2402,7 @@ mod tests {
     async fn agents_save_attachments_only_as_new_files_in_visible_folders() {
         let profile = visible_folder();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
         let id = attachment_id(&mut host, message_id).await;
         let at = |name: &str| archive.path().join(name);
@@ -2424,7 +2469,7 @@ mod tests {
     async fn no_file_is_saved_while_saving_attachments_is_off() {
         let profile = tempfile::tempdir().unwrap();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
         let id = attachment_id(&mut host, message_id).await;
         host.core
@@ -2462,7 +2507,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn agents_cannot_save_in_folders_on_path() {
         let profile = tempfile::tempdir().unwrap();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
         let id = attachment_id(&mut host, message_id).await;
         let programs = folder_on_path();
@@ -2501,7 +2546,7 @@ mod tests {
     async fn links_to_folders_that_start_programs_get_no_file() {
         let profile = tempfile::tempdir().unwrap();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let message_id = receive_invoice(&mut host, "Invoice", "Hello.").await;
         let id = attachment_id(&mut host, message_id).await;
         let name = "flectar-invoice-7f3a.pdf";
@@ -2561,7 +2606,7 @@ mod tests {
     /// Saves the attachment `name` of `read` in `folder`, and returns the
     /// bytes of the new file.
     async fn save_named(
-        host: &mut DraftingHost,
+        host: &mut ConnectedHost,
         read: &Value,
         name: &str,
         folder: &std::path::Path,
@@ -2596,7 +2641,7 @@ mod tests {
     async fn agents_find_a_message_and_save_each_of_its_files() {
         let profile = tempfile::tempdir().unwrap();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let act = b"%PDF-1.4\n% act of work\r\n%%EOF".to_vec();
         let statement = b"%PDF-1.7\n\xe2\x84\x96 7\n%%EOF".to_vec();
         let pdf = |disposition: &str, bytes: &[u8]| {
@@ -2717,7 +2762,7 @@ mod tests {
     async fn agents_save_text_files_in_other_charsets_as_the_sender_sent_them() {
         let profile = tempfile::tempdir().unwrap();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         // "Hi" in UTF-16, with its byte order mark.
         let utf16 = b"\xff\xfeH\x00i\x00\r\x00\n\x00".to_vec();
         // "Счет" in KOI8-R.
@@ -2782,7 +2827,7 @@ mod tests {
     async fn agents_save_a_forwarded_message_and_the_files_inside_it() {
         let profile = tempfile::tempdir().unwrap();
         let archive = visible_folder();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let forwarded = b"From: Shop <shop@store.example>\r\n\
             To: billing@supplier.example\r\n\
             Subject: Receipt\r\n\
@@ -2804,7 +2849,8 @@ mod tests {
             b"\r\n--inner--\r\n".to_vec(),
         ]
         .concat();
-        // A message sent as an attachment stays one file.
+        // A message sent as an attachment stays one file. The reader shows it
+        // below the text with its files, so they are listed after it (#257).
         let parts = [
             part("Content-Type: text/plain", b"See the receipt below."),
             part(
@@ -2825,13 +2871,24 @@ mod tests {
             .iter()
             .map(|file| file["name"].clone())
             .collect::<Vec<_>>();
-        assert_eq!(names, [json!("Receipt.eml")]);
+        assert_eq!(
+            names,
+            [
+                json!("Receipt.eml"),
+                json!("receipt.csv"),
+                json!("receipt.pdf")
+            ]
+        );
         let saved = save_named(&mut host, &read, "Receipt.eml", archive.path()).await;
         assert_eq!(
             String::from_utf8_lossy(&saved),
             String::from_utf8_lossy(&forwarded)
         );
         assert_eq!(saved, forwarded);
+        let saved = save_named(&mut host, &read, "receipt.csv", archive.path()).await;
+        assert_eq!(saved, b"Pr\xe9vu;\x8012");
+        let saved = save_named(&mut host, &read, "receipt.pdf", archive.path()).await;
+        assert_eq!(saved, invoice());
 
         // The text shows a message that is forwarded inline. Its files are
         // files of the outer message too.
@@ -2871,7 +2928,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tool_list_tells_agents_how_to_save_attachments() {
         let profile = tempfile::tempdir().unwrap();
-        let mut host = DraftingHost::start(profile.path()).await;
+        let mut host = ConnectedHost::start(profile.path()).await;
         let tools = host.list_tools().await;
         let tool = tools
             .iter()
@@ -3053,7 +3110,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut host = DraftingHost::start_on(source.file_core(), profile.path()).await;
+        let mut host = ConnectedHost::start_on(source.file_core(), profile.path()).await;
         // A POP3 account keeps its mail on this device, thus the received
         // message and the reply of the agent are in one conversation, as on a
         // mail server.

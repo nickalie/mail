@@ -4,8 +4,9 @@
 
 use super::{
     Failure,
-    save_attachment::{has_settings_name, in_hidden_folder},
+    save_attachment::{TIME_TO_SAVE, has_settings_name, in_hidden_folder, path_on_this_computer},
 };
+use crate::agents::{flatpak_id, protocol::ANSWER_TIMEOUT, sandbox};
 use flectar_mail_core::{
     Core, MAX_DRAFT_ATTACHMENT_BYTES, MAX_DRAFT_ATTACHMENTS,
     mime::shown_attachment_name,
@@ -14,6 +15,7 @@ use flectar_mail_core::{
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -45,6 +47,22 @@ pub(super) struct Attached {
     /// The copies of the files, read at the call. The draft keeps copies of
     /// its own when it saves, and the folder goes with this value.
     _copies: Option<tempfile::TempDir>,
+}
+
+impl Attached {
+    /// Refuses the save when the files took so long to read, `elapsed` after
+    /// the call came, that the bridge can stop its wait before the answer.
+    /// Then the agent does not get "didn't answer in time" for a draft that
+    /// saves, and makes no second draft when it tries again. The next call
+    /// is usually fast, because the files are on the disk by then.
+    pub(super) fn in_time(&self, elapsed: Duration) -> Result<(), Failure> {
+        if !self.names.is_empty() && elapsed + TIME_TO_SAVE > ANSWER_TIMEOUT {
+            return Err(Failure::Failed(
+                "Reading the files took too long, so the draft wasn't saved. Try again.".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Adds the files at `paths` to the `attachments` of a draft. A file replaces
@@ -216,23 +234,6 @@ pub(super) fn summary(what: &str, names: &[impl AsRef<str>]) -> String {
     format!(" {what} {}.", names.join(", "))
 }
 
-/// `path`, when it is the absolute path of a place on this computer. On
-/// Windows, only a drive path: see `is_drive_path`.
-pub(super) fn path_on_this_computer(path: &str) -> Result<&Path, Failure> {
-    let given = Path::new(path);
-    if !given.is_absolute() || (cfg!(windows) && !is_drive_path(path)) {
-        let example = if cfg!(windows) {
-            " Give a path that starts with a drive, such as C:\\."
-        } else {
-            ""
-        };
-        return Err(Failure::Failed(format!(
-            "{path} isn't the absolute path of a file on this computer.{example}"
-        )));
-    }
-    Ok(given)
-}
-
 /// A file that an agent attaches, open and checked.
 struct File {
     /// The file, opened after the checks.
@@ -274,12 +275,13 @@ impl File {
 }
 
 /// Opens the file at `path`. The checks of the place examine the path as the
-/// agent gave it, and then the path of the open file, which the system finds
-/// from the handle. Thus a folder that changes to a link during the call
-/// cannot open a closed file. On Windows, the check of the hidden attribute
-/// of the folders does not get this guarantee: see `in_hidden_folder`. A link
-/// at the end of the path is refused: the draft shows the name of the file
-/// that it sends.
+/// agent gave it, the path with the links of its folder resolved, and then
+/// the path of the open file, which the system finds from the handle. Thus
+/// `..`, a link or another name of a folder doesn't get a closed file opened,
+/// and a folder that changes to a link during the call cannot open one. On
+/// Windows, the check of the hidden attribute of the folders does not get
+/// this guarantee: see `in_hidden_folder`. A link at the end of the path is
+/// refused: the draft shows the name of the file that it sends.
 async fn open(core: &Core, path: &str) -> Result<File, Failure> {
     let given = path_on_this_computer(path)?;
     closed_place(core, path, given).await?;
@@ -292,7 +294,22 @@ async fn open(core: &Core, path: &str) -> Result<File, Failure> {
             "{path} is a link. Give the path of the file that it links to."
         ))
     };
-    match tokio::fs::symlink_metadata(given).await {
+    // The checks of the names read only the text of the path. The app opens
+    // no file before they pass on the path with its folder resolved too:
+    // closing a handle of the database that the app has open would drop the
+    // app's locks on it.
+    let (Some(folder), Some(name)) = (given.parent(), given.file_name()) else {
+        return Err(not_regular());
+    };
+    let folder = match tokio::fs::canonicalize(folder).await {
+        Ok(folder) => folder,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(missing()),
+        Err(error) => return Err(unreadable(error)),
+    };
+    let place = folder.join(name);
+    closed_place(core, path, &place).await?;
+    shared_place(path, &place).await?;
+    match tokio::fs::symlink_metadata(&place).await {
         Ok(found) if found.file_type().is_symlink() => return Err(link()),
         // Do this check before the app opens the file. A pipe blocks until a
         // process writes to it.
@@ -303,7 +320,7 @@ async fn open(core: &Core, path: &str) -> Result<File, Failure> {
     }
     // The file can change after the checks. Thus the checks of the kind of
     // the file are done again on the open file.
-    let handle = open_no_follow(given).await.map_err(|error| {
+    let handle = open_no_follow(&place).await.map_err(|error| {
         if is_link_error(&error) {
             link()
         } else if error.kind() == ErrorKind::NotFound {
@@ -321,6 +338,7 @@ async fn open(core: &Core, path: &str) -> Result<File, Failure> {
     }
     let resolved = path_of(&handle).map_err(unreadable)?;
     closed_place(core, path, &resolved).await?;
+    shared_place(path, &resolved).await?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -434,42 +452,6 @@ fn path_of(handle: &tokio::fs::File) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Tells if `path` is a drive path of Windows, such as C:\Users\alex\plan.pdf.
-/// The check reads only the text, thus nothing touches the disk before it.
-/// Windows opens a path that starts with two slashes on a server, where it
-/// can sign in as the user, or opens a device. C:plan.pdf is in the current
-/// folder of drive C, a colon after the drive names a stream of a file, and
-/// names such as NUL or COM1 are devices in each folder.
-fn is_drive_path(path: &str) -> bool {
-    let [letter, b':', separator, rest @ ..] = path.as_bytes() else {
-        return false;
-    };
-    letter.is_ascii_alphabetic()
-        && matches!(separator, b'\\' | b'/')
-        && !rest.contains(&b':')
-        && !path[3..].split(['\\', '/']).any(is_device_name)
-}
-
-/// Tells if Windows opens a device for a file or folder named `name`, in any
-/// folder and with any extension.
-fn is_device_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
-        return true;
-    }
-    ["COM", "LPT"].iter().any(|port| {
-        stem.strip_prefix(port).is_some_and(|number| {
-            matches!(number, "¹" | "²" | "³")
-                || (number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
-        })
-    })
-}
-
 /// Refuses the places that are closed to agents: the folders of Flectar
 /// Mail, the folders of the system for processes and devices, hidden files
 /// and folders, and folders where apps keep their settings. The check of the
@@ -492,6 +474,21 @@ async fn closed_place(core: &Core, path: &str, place: &Path) -> Result<(), Failu
     Ok(())
 }
 
+/// Refuses a place, with its links resolved, that the Flatpak doesn't share.
+/// A file there exists only in the sandbox, or is a file of the app under
+/// another path, so the user can't see it.
+async fn shared_place(path: &str, place: &Path) -> Result<(), Failure> {
+    let place = place.to_owned();
+    let shared = tokio::task::spawn_blocking(move || sandbox::shares(&place))
+        .await
+        .unwrap_or(false);
+    if shared {
+        Ok(())
+    } else {
+        Err(Failure::Failed(no_file(path, flatpak_id().as_deref())))
+    }
+}
+
 fn hidden(path: &str) -> Failure {
     Failure::Refused(format!(
         "Agents can't attach {path}. Hidden files and folders, and folders where apps keep their \
@@ -509,93 +506,15 @@ fn no_file(path: &str, flatpak_id: Option<&str>) -> String {
     format!(
         "There's no file at {path} that Flectar Mail can see. It runs in a Flatpak, and sees \
          only the folders that the user shares with it. If the file is there, the user can \
-         share its folder in Flatseal, or with the command flatpak override --user \
-         --filesystem={} {app_id}, and then restart Flectar Mail.",
-        shell_word(&folder.to_string_lossy())
+         share its folder in Flatseal, or with the command {}, and then restart Flectar Mail.",
+        sandbox::share_command(app_id, folder, true)
     )
-}
-
-/// `text` as one word of a shell command.
-fn shell_word(text: &str) -> String {
-    let plain = !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_alphanumeric() || "/._-+,:@%=".contains(c));
-    if plain {
-        text.to_owned()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
-}
-
-/// The id of the app in the Flatpak, or `None` outside it.
-fn flatpak_id() -> Option<String> {
-    #[cfg(linux_desktop)]
-    {
-        if let Some(id) = std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty()) {
-            return Some(id);
-        }
-        if cfg!(feature = "flatpak") || Path::new("/.flatpak-info").exists() {
-            return Some("com.flectar.mail".to_owned());
-        }
-    }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    /// The rules of Windows read only the text, thus they work on each
-    /// system.
-    #[test]
-    fn windows_takes_only_drive_paths() {
-        for path in [
-            r"C:\Users\alex\plan.pdf",
-            r"d:\Reports\Q3 plan.pdf",
-            "C:/Users/alex/plan.pdf",
-            r"C:\Users\alex\..\sam\notes.txt",
-            r"C:\Users\alex\console.txt",
-            r"C:\Users\alex\COM10.txt",
-            r"C:\Users\alex\nul-report.txt",
-        ] {
-            assert!(is_drive_path(path), "{path}");
-        }
-        for path in [
-            // Servers and devices.
-            r"\\server.example\share\plan.pdf",
-            "//server.example/share/plan.pdf",
-            r"\/server.example\share\plan.pdf",
-            r"\\?\C:\Users\alex\plan.pdf",
-            r"\\?\UNC\server.example\share\plan.pdf",
-            r"\\.\C:\Users\alex\plan.pdf",
-            r"\\.\pipe\agent",
-            r"\??\C:\Users\alex\plan.pdf",
-            // Relative to the current folder of a drive, or of the app.
-            "C:plan.pdf",
-            r"C:..\plan.pdf",
-            r"\Users\alex\plan.pdf",
-            "plan.pdf",
-            "",
-            "C:",
-            r"1:\plan.pdf",
-            // A stream of a file.
-            r"C:\Users\alex\plan.pdf:hidden",
-            r"C:\Users\alex\plan.pdf::$DATA",
-            // Devices in each folder.
-            r"C:\Users\alex\NUL",
-            r"C:\Users\alex\nul.txt",
-            r"C:\Users\alex\CON .txt",
-            r"C:\Users\alex\com1",
-            r"C:\Users\alex\LPT9.pdf",
-            r"C:\Users\alex\COM¹.txt",
-            r"C:\Users\alex\CONIN$",
-            r"C:\AUX\plan.pdf",
-        ] {
-            assert!(!is_drive_path(path), "{path}");
-        }
-    }
 
     /// The limit applies to the bytes that the copy reads, also when the file
     /// grew after the size check.
@@ -621,6 +540,25 @@ mod tests {
         assert!(error.contains("plan.txt doesn't fit"), "{error}");
         let size = open().await.copy_to(&folder.path().join("1"), 10).await;
         assert!(matches!(size, Ok(10)));
+    }
+
+    /// When the bridge can stop its wait before the answer, the draft does
+    /// not save. Thus an agent that tries again makes no second draft.
+    #[test]
+    fn a_draft_with_files_read_too_slowly_does_not_save() {
+        let attached = |names: &[&str]| Attached {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            _copies: None,
+        };
+        let last = ANSWER_TIMEOUT - TIME_TO_SAVE;
+        assert!(attached(&["plan.pdf"]).in_time(last).is_ok());
+        let late = last + Duration::from_millis(1);
+        assert!(matches!(
+            attached(&["plan.pdf"]).in_time(late),
+            Err(Failure::Failed(error)) if error.contains("took too long")
+        ));
+        // A call that attaches no file reads none.
+        assert!(attached(&[]).in_time(ANSWER_TIMEOUT).is_ok());
     }
 
     /// Only the folders of copies of an earlier run go. A copy that a draft
@@ -665,18 +603,21 @@ mod tests {
         let error = no_file("/home/alex/Reports/plan.pdf", Some("com.flectar.mail"));
         assert!(error.contains("Flatpak"), "{error}");
         assert!(error.contains("Flatseal"), "{error}");
+        // Attaching only reads, so the folder is shared read-only.
         assert!(
             error.contains(
-                "flatpak override --user --filesystem=/home/alex/Reports com.flectar.mail"
+                "flatpak override --user --filesystem=/home/alex/Reports:ro com.flectar.mail"
             ),
             "{error}"
         );
         // The folder is one word of the command.
         let error = no_file("/home/alex/Q3 report's/plan.pdf", Some("com.flectar.mail"));
-        assert!(
-            error.contains(r"--filesystem='/home/alex/Q3 report'\''s' com.flectar.mail"),
-            "{error}"
-        );
+        if !cfg!(windows) {
+            assert!(
+                error.contains(r"--filesystem='/home/alex/Q3 report'\''s':ro com.flectar.mail"),
+                "{error}"
+            );
+        }
     }
 
     /// Settings saved before the switch existed do not let agents attach

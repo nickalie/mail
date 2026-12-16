@@ -61,7 +61,7 @@ pub enum MailProtocol {
     /// address, sign-in, or settings, so it never sends.
     Local,
     /// Exchange Web Services, for the Exchange Servers organizations run
-    /// themselves (#809). Its mail doesn't sync yet.
+    /// themselves (#809).
     Exchange,
 }
 
@@ -1279,9 +1279,8 @@ impl AccountConfig {
     pub fn sends_mail(&self) -> bool {
         match self.mail_protocol {
             MailProtocol::Imap | MailProtocol::Pop3 => !self.smtp_host.is_empty(),
-            MailProtocol::Gmail | MailProtocol::Jmap => true,
-            // Exchange accounts don't send yet (#809).
-            MailProtocol::Local | MailProtocol::Exchange => false,
+            MailProtocol::Gmail | MailProtocol::Jmap | MailProtocol::Exchange => true,
+            MailProtocol::Local => false,
         }
     }
 
@@ -2017,9 +2016,14 @@ pub struct AttachmentMeta {
     /// exactly; until the body is here, the part's headers do
     /// ([`crate::mime::is_file_part`]).
     pub in_body: bool,
-    /// A winmail.dat not read yet (#257): once it's downloaded, the files
-    /// inside it show in its place ([`crate::Core::get_attachment`]).
+    /// A winmail.dat or an Outlook message file not read yet (#257): once
+    /// it's downloaded, what it holds shows in its place
+    /// ([`crate::Core::get_attachment`]).
     pub holds_files: bool,
+    /// A file of a message that is one of the files, listed with them: it
+    /// goes where that message goes, so a forward carries it only inside
+    /// that message (#257).
+    pub inside_message: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2682,6 +2686,18 @@ pub struct AddPasswordAccountArgs {
     /// one saved, and the account's password stands in.
     #[serde(default)]
     pub smtp_password: Option<String>,
+    pub connection: MailConnectionSettings,
+}
+
+/// An Exchange account that signs in through its organization's sign-in
+/// page (#809).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddExchangeOAuthArgs {
+    pub email: String,
+    pub display_name: Option<String>,
+    /// The address of its web services.
+    pub ews_url: String,
     pub connection: MailConnectionSettings,
 }
 
@@ -5338,22 +5354,6 @@ mod tests {
         );
     }
 
-    /// Settings saved before agents could save attachments keep them off.
-    #[test]
-    fn saving_attachments_is_off_until_the_user_turns_it_on() {
-        assert!(!AgentAccess::default().can_save_attachments);
-        let saved: AgentAccess =
-            serde_json::from_str(r#"{"enabled":true,"canWriteDrafts":true}"#).unwrap();
-        assert!(saved.enabled && saved.can_write_drafts);
-        assert!(!saved.can_save_attachments);
-        let on = AgentAccess {
-            can_save_attachments: true,
-            ..AgentAccess::default()
-        };
-        let text = serde_json::to_string(&on).unwrap();
-        assert!(text.contains(r#""canSaveAttachments":true"#), "{text}");
-    }
-
     #[test]
     fn a_start_in_the_tray_follows_the_choice_or_else_closing_to_the_tray() {
         // Settings saved before the choice existed follow closing to the tray.
@@ -5375,5 +5375,21 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
         assert_eq!(saved.start_minimized, Some(false));
         assert!(!saved.starts_minimized());
+    }
+
+    /// Settings saved before agents could save attachments keep them off.
+    #[test]
+    fn saving_attachments_is_off_until_the_user_turns_it_on() {
+        assert!(!AgentAccess::default().can_save_attachments);
+        let saved: AgentAccess =
+            serde_json::from_str(r#"{"enabled":true,"canWriteDrafts":true}"#).unwrap();
+        assert!(saved.enabled && saved.can_write_drafts);
+        assert!(!saved.can_save_attachments);
+        let on = AgentAccess {
+            can_save_attachments: true,
+            ..AgentAccess::default()
+        };
+        let text = serde_json::to_string(&on).unwrap();
+        assert!(text.contains(r#""canSaveAttachments":true"#), "{text}");
     }
 }

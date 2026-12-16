@@ -2773,10 +2773,11 @@ export component MailReadingPane inherits FocusScope {
                                                                 text: MailAttachments.opening == attachment.id
                                                                     // The file can take a moment to download before it opens.
                                                                     ? @tr("Opening…")
-                                                                    : attachment.holds_files
+                                                                    : !attachment.holds_files ? attachment.detail
+                                                                    // Under an Outlook message file, which opens as the message it holds.
+                                                                    : attachment.kind == "message" ? @tr("Open to see the message inside.")
                                                                     // Under a winmail.dat attachment, which opens as the files inside it.
-                                                                    ? @tr("Open to see the files inside.")
-                                                                    : attachment.detail;
+                                                                    : @tr("Open to see the files inside.");
                                                                 color: root.secondary-text;
                                                                 font-size: TypeScale.caption;
                                                                 overflow: elide;

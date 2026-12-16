@@ -3,14 +3,16 @@
 //! use here.
 
 use super::{
-    Answer, Arguments, Changes, Failure, Scope, attachments::path_on_this_computer, is_downloaded,
-    listed_attachments, readable_message, turned_off,
+    Answer, Arguments, Changes, Failure, Scope, is_downloaded, listed_attachments,
+    readable_message, turned_off,
 };
-use crate::agents::{protocol::ANSWER_TIMEOUT, tools::MAX_PATH_CHARS};
+use crate::agents::{flatpak_id, protocol::ANSWER_TIMEOUT, sandbox, tools::MAX_PATH_CHARS};
 use crate::documents::without_shell_type;
 use flectar_mail_core::{
     Core,
     agents::is_end_to_end_encrypted,
+    files::validate_name,
+    mime::without_bidi_controls,
     models::{AgentAccess, MessageDetail},
     new_file::{Entry, Folder},
 };
@@ -22,11 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The time that the app keeps free to write the file and to answer.
-const TIME_TO_SAVE: Duration = Duration::from_secs(10);
-
-/// The id of the Flatpak, if `FLATPAK_ID` does not give it.
-const FLATPAK_APP_ID: &str = "com.flectar.mail";
+/// The time that the app keeps free to write the file and to answer. A draft
+/// with new files gets the same time to save.
+pub(super) const TIME_TO_SAVE: Duration = Duration::from_secs(10);
 
 pub(super) async fn save_attachment(
     core: &Core,
@@ -73,17 +73,13 @@ pub(super) async fn save_attachment(
         name,
         typed_folder,
         path,
-        renamed,
+        changes,
     } = destination;
-    let saved = tokio::task::spawn_blocking(move || {
-        let size = folder.save_new(&name, &mut source)?;
-        // While the folder is open, no other program can move it.
-        #[cfg(windows)]
-        crate::documents::mark_of_the_web(&folder.path().join(&name));
-        Ok::<_, std::io::Error>(size)
-    })
-    .await
-    .map_err(|error| Failure::Failed(format!("Flectar Mail can't save the attachment: {error}")))?;
+    let saved = tokio::task::spawn_blocking(move || folder.save_new(&name, &mut source))
+        .await
+        .map_err(|error| {
+            Failure::Failed(format!("Flectar Mail can't save the attachment: {error}"))
+        })?;
     let size = match saved {
         Ok(size) => size,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -96,14 +92,8 @@ pub(super) async fn save_attachment(
             )));
         }
     };
-    let renamed = if renamed {
-        " Flectar Mail added .download to the name, because Windows reads files of this type \
-         when it shows their folder."
-    } else {
-        ""
-    };
     Ok(Answer {
-        text: format!("Saved the attachment at {path} ({size} bytes).{renamed}"),
+        text: format!("Saved the attachment at {path} ({size} bytes).{changes}"),
         structured: json!({ "path": path, "size": size }),
         account_id: Some(message.account_id),
         folder_id: folder_ids.first().copied(),
@@ -116,6 +106,59 @@ fn already_there(path: &str) -> Failure {
     Failure::Failed(format!(
         "There's already a file at {path}. Flectar Mail doesn't replace it."
     ))
+}
+
+/// `path`, when it is the absolute path of a place on this computer. On
+/// Windows, only a drive path: see `is_drive_path`.
+pub(super) fn path_on_this_computer(path: &str) -> Result<&Path, Failure> {
+    let given = Path::new(path);
+    if !given.is_absolute() || (cfg!(windows) && !is_drive_path(path)) {
+        let example = if cfg!(windows) {
+            " Give a path that starts with a drive, such as C:\\."
+        } else {
+            ""
+        };
+        return Err(Failure::Failed(format!(
+            "{path} isn't the absolute path of a file on this computer.{example}"
+        )));
+    }
+    Ok(given)
+}
+
+/// Tells if `path` is a drive path of Windows, such as C:\Users\alex\plan.pdf.
+/// The check reads only the text, thus nothing touches the disk before it.
+/// Windows opens a path that starts with two slashes on a server, where it
+/// can sign in as the user, or opens a device. C:plan.pdf is in the current
+/// folder of drive C, a colon after the drive names a stream of a file, and
+/// names such as NUL or COM1 are devices in each folder.
+fn is_drive_path(path: &str) -> bool {
+    let [letter, b':', separator, rest @ ..] = path.as_bytes() else {
+        return false;
+    };
+    letter.is_ascii_alphabetic()
+        && matches!(separator, b'\\' | b'/')
+        && !rest.contains(&b':')
+        && !path[3..].split(['\\', '/']).any(is_device_name)
+}
+
+/// Tells if Windows opens a device for a file or folder named `name`, in any
+/// folder and with any extension.
+fn is_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port).is_some_and(|number| {
+            matches!(number, "¹" | "²" | "³")
+                || (number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
+        })
+    })
 }
 
 /// Tells if an agent that can read `message` can save this attachment of it.
@@ -156,8 +199,9 @@ struct Destination {
     typed_folder: PathBuf,
     /// The path of the new file, as the agent typed it, with `name`.
     path: String,
-    /// The new file has a name other than the agent gave: see `saved_name`.
-    renamed: bool,
+    /// What changed in the name that the agent gave, as sentences for the
+    /// answer: see `saved_name`.
+    changes: String,
 }
 
 /// The file to make at `path`, checked. Nothing is there, and its folder
@@ -184,9 +228,9 @@ async fn new_file(core: &Core, path: &str) -> Result<Destination, Failure> {
     ) else {
         return Err(names_folder());
     };
-    let name = saved_name(typed_name, cfg!(windows));
-    let renamed = name != typed_name;
-    let path = if renamed {
+    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
+    let (name, changes) = saved_name(typed_name, pathext.as_deref())?;
+    let path = if name != typed_name {
         folder.join(&name).to_string_lossy().into_owned()
     } else {
         path.to_owned()
@@ -209,16 +253,18 @@ async fn new_file(core: &Core, path: &str) -> Result<Destination, Failure> {
         tokio::task::spawn_blocking(move || {
             let folder = Folder::open(&resolved)?;
             let entry = folder.entry(&name)?;
+            let shared = sandbox::shares(folder.path());
             Ok::<_, std::io::Error>((
                 folder,
                 entry,
+                shared,
                 program_folders(|name: &str| std::env::var_os(name)),
             ))
         })
         .await
         .map_err(|error| Failure::Failed(format!("Flectar Mail can't use {path}: {error}")))?
     };
-    let (opened, entry, programs) = match opened {
+    let (opened, entry, shared, programs) = match opened {
         Ok(opened) => opened,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Err(no_folder(error.kind()));
@@ -234,6 +280,14 @@ async fn new_file(core: &Core, path: &str) -> Result<Destination, Failure> {
         return Err(Failure::Refused(
             "Agents can't save files in the folders Flectar Mail keeps its own data in.".to_owned(),
         ));
+    }
+    // A file there would exist only in the sandbox, or in a folder of the
+    // app, so the user would never see it.
+    if !shared {
+        return Err(Failure::Failed(format!(
+            "Nothing was saved at {path}.{}",
+            sandbox_hint(ErrorKind::PermissionDenied, folder)
+        )));
     }
     // The sender controls the file. Programs read their settings, and the
     // system finds what it starts, in these places. The path as typed and the
@@ -257,7 +311,7 @@ async fn new_file(core: &Core, path: &str) -> Result<Destination, Failure> {
             name,
             typed_folder: folder.to_owned(),
             path: path.to_owned(),
-            renamed,
+            changes,
         }),
         Entry::Folder => Err(names_folder()),
         Entry::Other => Err(already_there(path)),
@@ -339,35 +393,89 @@ fn folder_key(folder: &Path) -> String {
 /// What the error of the Flatpak adds when the sandbox can be the cause: how
 /// the user shares `folder` with the app.
 fn sandbox_hint(kind: ErrorKind, folder: &Path) -> String {
-    let app_id = std::env::var("FLATPAK_ID").unwrap_or_else(|_| FLATPAK_APP_ID.to_owned());
-    share_hint(cfg!(feature = "flatpak"), &app_id, kind, folder)
+    share_hint(flatpak_id().as_deref(), kind, folder)
 }
 
-fn share_hint(sandboxed: bool, app_id: &str, kind: ErrorKind, folder: &Path) -> String {
-    if !sandboxed
-        || !matches!(
-            kind,
-            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-        )
-    {
+/// The hint for the Flatpak with the app id `flatpak_id`. Outside the
+/// Flatpak, there is no hint.
+fn share_hint(flatpak_id: Option<&str>, kind: ErrorKind, folder: &Path) -> String {
+    let Some(app_id) = flatpak_id else {
+        return String::new();
+    };
+    if !matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    ) {
         return String::new();
     }
     format!(
         " Flectar Mail runs in a Flatpak sandbox, and can save files only in the folders that the \
-         user shares with it. To share this folder, the user can run flatpak override --user \
-         --filesystem=\"{}\" {app_id} and restart Flectar Mail, or use Flatseal.",
-        folder.display()
+         user shares with it. To share this folder, the user can run {} and restart Flectar Mail, \
+         or use Flatseal.",
+        sandbox::share_command(app_id, folder, false)
     )
 }
 
-/// The name of the new file for the name that the agent typed. On Windows, a
-/// shell file, such as a `.lnk` or a `.library-ms`, gets `.download` added,
-/// as the files that the user saves do: see `without_shell_type`.
-fn saved_name(typed: &OsStr, windows: bool) -> OsString {
-    match typed.to_str() {
-        Some(name) if windows => without_shell_type(name).into(),
-        _ => typed.to_owned(),
+/// The name of the new file for the name that the agent typed, and what
+/// changed in it, as sentences for the answer. The rules are those for the
+/// files that the user saves: see `documents::safe_name`. The characters that
+/// change the direction of text go, so that a name such as
+/// `invoice\u{202E}fdp.exe` doesn't read as a PDF. On Windows, a shell file,
+/// such as a `.lnk` or a `.library-ms`, gets `.download` added: see
+/// `without_shell_type`. So does a program, unlike in the files that the user
+/// saves: see `runs_by_name`. `windows` holds `PATHEXT` on Windows. A name
+/// that no file can have is refused, as the agent can give another.
+fn saved_name(typed: &OsStr, windows: Option<&str>) -> Result<(OsString, String), Failure> {
+    let typed = typed.to_string_lossy();
+    let name = without_bidi_controls(&typed);
+    if validate_name(&name).is_err() {
+        return Err(Failure::Failed(format!(
+            "{typed:?} can't be the name of a file. Give a name of 1 to 255 bytes without control \
+             characters or slashes."
+        )));
     }
+    let mut changes = String::new();
+    if name != typed {
+        changes.push_str(
+            " Flectar Mail took out the characters that change the direction of text, so that the \
+             name shows what the file is.",
+        );
+    }
+    let mut saved = name.to_string();
+    if let Some(pathext) = windows {
+        saved = without_shell_type(&name);
+        if saved != name {
+            changes.push_str(
+                " Flectar Mail added .download to the name, because Windows reads files of this \
+                 type when it shows their folder.",
+            );
+        } else if runs_by_name(&name, pathext) {
+            saved = format!("{}.download", name.trim_end_matches(['.', ' ']));
+            changes.push_str(
+                " Flectar Mail added .download to the name, because Windows runs files of this \
+                 type as programs.",
+            );
+        }
+    }
+    Ok((saved.into(), changes))
+}
+
+/// Tells if Windows runs a file named `name` as a program. cmd.exe runs a
+/// file of a type in `pathext` from the folder where the user types its name,
+/// before the folders on PATH. On other systems, the files of an agent have
+/// no execute bit. The types of the default PATHEXT count too, so a short
+/// PATHEXT doesn't let a program through.
+fn runs_by_name(name: &str, pathext: &str) -> bool {
+    const DEFAULT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+    // Windows drops the dots and spaces at the end of a name.
+    let Some((_, extension)) = name.trim_end_matches(['.', ' ']).rsplit_once('.') else {
+        return false;
+    };
+    DEFAULT
+        .split(';')
+        .chain(pathext.split(';'))
+        .filter_map(|known| known.trim().strip_prefix('.'))
+        .any(|known| !known.is_empty() && known.eq_ignore_ascii_case(extension))
 }
 
 /// Tells if `file`, in a resolved folder, is hidden or in a folder where apps
@@ -440,6 +548,56 @@ pub(super) fn has_settings_name(path: &Path) -> bool {
 mod tests {
     use super::*;
     use flectar_mail_core::models::AttachmentMeta;
+
+    /// The rules of Windows read only the text, thus they work on each
+    /// system.
+    #[test]
+    fn windows_takes_only_drive_paths() {
+        for path in [
+            r"C:\Users\alex\plan.pdf",
+            r"d:\Reports\Q3 plan.pdf",
+            "C:/Users/alex/plan.pdf",
+            r"C:\Users\alex\..\sam\notes.txt",
+            r"C:\Users\alex\console.txt",
+            r"C:\Users\alex\COM10.txt",
+            r"C:\Users\alex\nul-report.txt",
+        ] {
+            assert!(is_drive_path(path), "{path}");
+        }
+        for path in [
+            // Servers and devices.
+            r"\\server.example\share\plan.pdf",
+            "//server.example/share/plan.pdf",
+            r"\/server.example\share\plan.pdf",
+            r"\\?\C:\Users\alex\plan.pdf",
+            r"\\?\UNC\server.example\share\plan.pdf",
+            r"\\.\C:\Users\alex\plan.pdf",
+            r"\\.\pipe\agent",
+            r"\??\C:\Users\alex\plan.pdf",
+            // Relative to the current folder of a drive, or of the app.
+            "C:plan.pdf",
+            r"C:..\plan.pdf",
+            r"\Users\alex\plan.pdf",
+            "plan.pdf",
+            "",
+            "C:",
+            r"1:\plan.pdf",
+            // A stream of a file.
+            r"C:\Users\alex\plan.pdf:hidden",
+            r"C:\Users\alex\plan.pdf::$DATA",
+            // Devices in each folder.
+            r"C:\Users\alex\NUL",
+            r"C:\Users\alex\nul.txt",
+            r"C:\Users\alex\CON .txt",
+            r"C:\Users\alex\com1",
+            r"C:\Users\alex\LPT9.pdf",
+            r"C:\Users\alex\COM¹.txt",
+            r"C:\Users\alex\CONIN$",
+            r"C:\AUX\plan.pdf",
+        ] {
+            assert!(!is_drive_path(path), "{path}");
+        }
+    }
 
     /// An environment with these variables only.
     fn environment(variables: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> {
@@ -555,33 +713,32 @@ mod tests {
 
     #[test]
     fn the_flatpak_says_how_to_share_a_folder() {
-        let folder = Path::new("/home/alex/Bills 2026");
-        let hint = share_hint(
-            true,
-            "com.flectar.mail",
-            ErrorKind::PermissionDenied,
-            folder,
-        );
+        let flatpak = Some("com.flectar.mail");
+        let folder = Path::new("/home/alex/Bills");
+        let hint = share_hint(flatpak, ErrorKind::PermissionDenied, folder);
         assert!(
-            hint.contains(
-                r#"flatpak override --user --filesystem="/home/alex/Bills 2026" com.flectar.mail"#
-            ),
+            hint.contains("flatpak override --user --filesystem=/home/alex/Bills com.flectar.mail"),
             "{hint}"
         );
         assert!(hint.contains("Flatseal"), "{hint}");
         for kind in [ErrorKind::NotFound, ErrorKind::ReadOnlyFilesystem] {
-            assert_eq!(share_hint(true, "com.flectar.mail", kind, folder), hint);
+            assert_eq!(share_hint(flatpak, kind, folder), hint);
         }
-        assert!(share_hint(true, "com.flectar.mail", ErrorKind::StorageFull, folder).is_empty());
-        assert!(
-            share_hint(
-                false,
-                "com.flectar.mail",
-                ErrorKind::PermissionDenied,
-                folder
-            )
-            .is_empty()
-        );
+        assert!(share_hint(flatpak, ErrorKind::StorageFull, folder).is_empty());
+        assert!(share_hint(None, ErrorKind::PermissionDenied, folder).is_empty());
+
+        // A quote, a `$` or a backtick in the folder does not break the
+        // command that the user pastes.
+        let folder = Path::new("/home/alex/Alex's \"$HOME\" `date` 2026");
+        let hint = share_hint(flatpak, ErrorKind::PermissionDenied, folder);
+        if !cfg!(windows) {
+            assert!(
+                hint.contains(
+                    r#"--filesystem='/home/alex/Alex'\''s "$HOME" `date` 2026' com.flectar.mail"#
+                ),
+                "{hint}"
+            );
+        }
     }
 
     /// Windows reads a shell file when it shows the folder of the file. A
@@ -589,16 +746,95 @@ mod tests {
     /// (CVE-2025-24054). Thus an agent saves one as an ordinary file there.
     #[test]
     fn shell_files_save_as_ordinary_files_on_windows() {
-        for (typed, saved) in [
+        let saved =
+            |typed: &str, windows: Option<&str>| match saved_name(OsStr::new(typed), windows) {
+                Ok(saved) => saved,
+                Err(_) => panic!("{typed} was refused"),
+            };
+        for (typed, renamed) in [
             ("Q4 report.library-ms", "Q4 report.library-ms.download"),
             ("Shortcut.LNK", "Shortcut.LNK.download"),
             ("Invoice.url. .", "Invoice.url.download"),
-            ("invoice.pdf", "invoice.pdf"),
         ] {
-            assert_eq!(saved_name(OsStr::new(typed), true), saved);
+            let (name, changes) = saved(typed, Some(""));
+            assert_eq!(name, renamed);
+            assert!(changes.contains("when it shows their folder"), "{changes}");
         }
-        let shortcut = OsStr::new("Shortcut.lnk");
-        assert_eq!(saved_name(shortcut, false), shortcut);
+        assert_eq!(
+            saved("invoice.pdf", Some("")),
+            ("invoice.pdf".into(), String::new())
+        );
+        assert_eq!(
+            saved("Shortcut.lnk", None),
+            ("Shortcut.lnk".into(), String::new())
+        );
+    }
+
+    /// cmd.exe runs a program from the folder where the user types its name.
+    /// Thus a program that an agent saves on Windows gets `.download`.
+    #[test]
+    fn programs_save_as_ordinary_files_on_windows() {
+        let saved =
+            |typed: &str, windows: Option<&str>| match saved_name(OsStr::new(typed), windows) {
+                Ok(saved) => saved,
+                Err(_) => panic!("{typed} was refused"),
+            };
+        for (typed, renamed) in [
+            ("setup.exe", "setup.exe.download"),
+            ("git.BAT", "git.BAT.download"),
+            ("build.cmd. ", "build.cmd.download"),
+            ("report.js", "report.js.download"),
+        ] {
+            let (name, changes) = saved(typed, Some(""));
+            assert_eq!(name, renamed);
+            assert!(changes.contains("runs files of this type"), "{changes}");
+        }
+        // The types that the user's PATHEXT adds, and those of the default.
+        assert_eq!(
+            saved("tool.py", Some(".COM;.EXE;.PY")).0,
+            "tool.py.download"
+        );
+        assert_eq!(saved("setup.exe", Some(".PY")).0, "setup.exe.download");
+        assert_eq!(saved("notes.txt", Some(".COM;.EXE")).0, "notes.txt");
+        assert_eq!(saved("exe", Some("")).0, "exe");
+        assert_eq!(
+            saved("setup.exe", None),
+            ("setup.exe".into(), String::new())
+        );
+    }
+
+    /// The rules of the files that the user saves apply: the name reads as
+    /// what the file is, and a name that no file can have is refused.
+    #[test]
+    fn names_read_as_what_the_file_is() {
+        let Ok((name, changes)) = saved_name(OsStr::new("invoice\u{202E}fdp.exe"), None) else {
+            panic!("the name was refused");
+        };
+        assert_eq!(name, "invoicefdp.exe");
+        assert!(changes.contains("direction of text"), "{changes}");
+        // The controls go before the check of the type, so the name that is
+        // saved gets .download when it names a shell file.
+        let Ok((name, _)) = saved_name(OsStr::new("Shortcut.l\u{200E}nk"), Some("")) else {
+            panic!("the name was refused");
+        };
+        assert_eq!(name, "Shortcut.lnk.download");
+        for typed in [
+            "bill\u{1b}[2J.pdf",
+            "line\nbreak.pdf",
+            "back\\slash.pdf",
+            "\u{202E}",
+        ] {
+            assert!(
+                matches!(
+                    saved_name(OsStr::new(typed), None),
+                    Err(Failure::Failed(error)) if error.contains("can't be the name of a file")
+                ),
+                "{typed:?}"
+            );
+        }
+        let long = "a".repeat(252) + ".pdf";
+        assert!(saved_name(OsStr::new(&long), None).is_err());
+        assert!(saved_name(OsStr::new(&long[1..]), None).is_ok());
     }
 
     #[test]
@@ -612,9 +848,10 @@ mod tests {
             is_inline,
             in_body,
             holds_files: false,
+            inside_message: false,
         };
-        // Some apps send a file with a name as an inline part. The body
-        // shows only the second part.
+        // Some apps send a file with a name as an inline part. The body shows
+        // only the part that it links to.
         message.attachments = vec![
             attachment(1, Some("invoice.pdf"), false, false),
             attachment(2, None, true, true),

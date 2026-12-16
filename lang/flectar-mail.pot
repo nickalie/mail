@@ -130,6 +130,7 @@ msgstr ""
 #: ui/dialogs/move-dialog.slint
 #: ui/dialogs/rendering-info-dialog.slint
 #: ui/dialogs/settings-dialog.slint
+#: ui/dialogs/store-damage-dialog.slint
 #: ui/dialogs/unsubscribe-dialog.slint
 #: ui/dialogs/when-dialog.slint
 #: ui/folder-roles.slint
@@ -244,6 +245,7 @@ msgstr ""
 #: ui/ai-summary.slint
 #: ui/components/account-status.slint
 #: ui/dialogs/settings-dialog.slint
+#: ui/folder-refusals.slint
 #: ui/translation.slint
 #: ui/views/mail-list-pane.slint
 msgid "Try again"
@@ -2687,6 +2689,12 @@ msgid ""
 msgstr ""
 
 #: ui/app.slint
+msgid ""
+"The mail database on this device is damaged. Mail on your mail servers is "
+"not affected. Copy the diagnostics for support."
+msgstr ""
+
+#: ui/app.slint
 msgid "Local storage startup failed."
 msgstr ""
 
@@ -4170,7 +4178,14 @@ msgid "Retry"
 msgstr ""
 
 #: ui/app.slint
+#: ui/device-sync.slint
+#: ui/dialogs/store-damage-dialog.slint
+msgid "Copied"
+msgstr ""
+
+#: ui/app.slint
 #: ui/components/copyable-diagnostic.slint
+#: ui/dialogs/store-damage-dialog.slint
 msgid "Copy diagnostics"
 msgstr ""
 
@@ -7741,6 +7756,11 @@ msgid "Show in sidebar"
 msgstr ""
 
 #: ui/components/sidebar-controls.slint
+#: ui/folder-refusals.slint
+msgid "Couldn't check this folder"
+msgstr ""
+
+#: ui/components/sidebar-controls.slint
 msgid "Collapse label"
 msgstr ""
 
@@ -8684,10 +8704,6 @@ msgid ""
 msgstr ""
 
 #: ui/device-sync.slint
-msgid "Copied"
-msgstr ""
-
-#: ui/device-sync.slint
 msgid "Save as file"
 msgstr ""
 
@@ -9482,7 +9498,7 @@ msgstr ""
 msgid ""
 "This is not a supported settings export or mail file. Choose a .k9s file, a "
 "Thunderbird profile export or prefs.js, a Flectar Mail backup, or mail saved "
-"as .mbox or .eml files."
+"as .mbox, .eml or .msg files."
 msgstr ""
 
 #: ui/dialogs/import-dialog.slint
@@ -9665,15 +9681,15 @@ msgstr ""
 msgid ""
 "Supported: Thunderbird for Android and K-9 Mail settings (.k9s), Thunderbird "
 "profile exports (.zip), profile folders and prefs.js, Flectar Mail backups "
-"(.json), and mail saved as .mbox or .eml files, in maildir folders, or in "
-"ZIP archives of them."
+"(.json), and mail saved as .mbox, .eml or .msg files, in maildir folders, or "
+"in ZIP archives of them."
 msgstr ""
 
 #: ui/dialogs/import-dialog.slint
 msgid ""
 "Supported: Thunderbird for Android and K-9 Mail settings (.k9s), Thunderbird "
 "profile exports (.zip) and prefs.js, Flectar Mail backups (.json), and mail "
-"saved as .mbox or .eml files or in ZIP archives of them."
+"saved as .mbox, .eml or .msg files or in ZIP archives of them."
 msgstr ""
 
 #: ui/dialogs/import-dialog.slint
@@ -12863,6 +12879,51 @@ msgid ""
 "account here, remove it and add it again with a Google app password."
 msgstr ""
 
+#: ui/dialogs/store-damage-dialog.slint
+msgid "The calendar database is damaged"
+msgstr ""
+
+#: ui/dialogs/store-damage-dialog.slint
+msgid "The files database is damaged"
+msgstr ""
+
+#: ui/dialogs/store-damage-dialog.slint
+msgid "The mail database is damaged"
+msgstr ""
+
+#: ui/dialogs/store-damage-dialog.slint
+msgid ""
+"Flectar Mail found damage in its calendar database on this device. Some "
+"events may not show or save until it is repaired."
+msgstr ""
+
+#: ui/dialogs/store-damage-dialog.slint
+msgid ""
+"Flectar Mail found damage in its files database on this device. Offline "
+"files and transfers may not show or save until it is repaired."
+msgstr ""
+
+#: ui/dialogs/store-damage-dialog.slint
+msgid ""
+"Flectar Mail found damage in its mail database on this device. Some mail may "
+"not show or save until it is repaired."
+msgstr ""
+
+#: ui/dialogs/store-damage-dialog.slint
+msgid ""
+"Calendars on your servers are not affected. Copy the diagnostics for support."
+msgstr ""
+
+#: ui/dialogs/store-damage-dialog.slint
+msgid ""
+"Files on your servers are not affected. Copy the diagnostics for support."
+msgstr ""
+
+#: ui/dialogs/store-damage-dialog.slint
+msgid ""
+"Mail on your mail servers is not affected. Copy the diagnostics for support."
+msgstr ""
+
 #: ui/dialogs/unsubscribe-dialog.slint
 msgid "Could not unsubscribe"
 msgstr ""
@@ -14884,6 +14945,11 @@ msgstr ""
 #. The file can take a moment to download before it opens.
 #: ui/views/mail-reading-pane.slint
 msgid "Opening…"
+msgstr ""
+
+#. Under an Outlook message file, which opens as the message it holds.
+#: ui/views/mail-reading-pane.slint
+msgid "Open to see the message inside."
 msgstr ""
 
 #. Under a winmail.dat attachment, which opens as the files inside it.

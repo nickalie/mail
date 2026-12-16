@@ -1151,6 +1151,7 @@ async fn create_draft(
     if !access.can_write_drafts {
         return Err(Failure::Refused(DRAFTS_OFF.to_owned()));
     }
+    let started = Instant::now();
     // A reply goes in its message's conversation, from its account. Mail on
     // this device is answered from an email account, as in the composer.
     let (account_id, reply_to) = match arguments.integer("reply_to_message_id")? {
@@ -1191,6 +1192,7 @@ async fn create_draft(
     let attached =
         attachments::attach(core, access, &mut files, &arguments.files("attach")?).await?;
     let names = attachments::names(&files);
+    attached.in_time(started.elapsed())?;
     let draft_id = core
         .save_agent_draft(
             SaveDraftArgs {
@@ -1274,6 +1276,7 @@ async fn update_draft(
     if !access.can_write_drafts {
         return Err(Failure::Refused(DRAFTS_OFF.to_owned()));
     }
+    let started = Instant::now();
     let draft_id = arguments.required_integer("draft_id")?;
     // The user's own drafts, and an agent's the user has edited or thrown
     // away since, stay as they are.
@@ -1313,6 +1316,7 @@ async fn update_draft(
     draft.draft_id = Some(draft_id);
     let account_id = draft.account_id;
     let recipients = draft.to.len() + draft.cc.len() + draft.bcc.len();
+    attached.in_time(started.elapsed())?;
     // The save checks again, in case the user saved the draft just now.
     let saved = match core.save_agent_draft(draft, agent.to_owned()).await {
         Ok(saved) => saved,
@@ -2312,6 +2316,7 @@ mod tests {
             is_inline: false,
             in_body: false,
             holds_files: false,
+            inside_message: false,
         }];
         let rendered = render_message(&mail, &["Inbox\nTrash".into()], 100);
         let (inside, after) = between_markers(&rendered.text);
@@ -2380,6 +2385,7 @@ mod tests {
             is_inline: false,
             in_body: false,
             holds_files: false,
+            inside_message: false,
         }];
         assert!(
             render_message(&encrypted, &[], 100)

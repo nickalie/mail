@@ -262,6 +262,7 @@ fn a_click_on_a_messages_file_starts_the_default_app() {
             is_inline: false,
             in_body: false,
             holds_files: false,
+            inside_message: false,
         });
     }
     attachment_controller::register(
@@ -361,6 +362,7 @@ fn a_click_on_a_winmail_dat_starts_no_app() {
         is_inline: false,
         in_body: false,
         holds_files: true,
+        inside_message: false,
     }];
     render_current(&app, &state, runtime.handle()).unwrap();
     let ui = app.global::<MailAttachments>();

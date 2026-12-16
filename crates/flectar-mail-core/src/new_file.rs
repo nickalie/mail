@@ -52,7 +52,8 @@ impl Folder {
     /// which then gets the name in one step that never replaces an item. If
     /// the folder has an item with that name, this fails with
     /// [`io::ErrorKind::AlreadyExists`]. The new file can be read and written
-    /// only by the user, and it never has permission to run.
+    /// only by the user, and it never has permission to run. On Windows, it
+    /// has the Mark of the Web from the start.
     pub fn save_new(&self, name: &OsStr, source: &mut dyn Read) -> io::Result<u64> {
         platform::save_new(self, one_name(name)?, source)
     }
@@ -73,6 +74,20 @@ fn one_name(name: &OsStr) -> io::Result<&OsStr> {
 /// A hidden name for the temporary file, which no other file has.
 fn temporary_name() -> String {
     format!(".flectar-{:016x}.partial", rand::random::<u64>())
+}
+
+/// Marks a saved file as downloaded from the internet, the way browsers mark
+/// their downloads, so Windows warns before it runs a program from a message
+/// and Office opens its documents in Protected View. Drives without
+/// alternate data streams, such as most USB sticks, keep files unmarked.
+#[cfg(windows)]
+pub fn mark_of_the_web(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    // Zone 3 is the internet.
+    if let Err(error) = std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+        tracing::debug!(%error, "saved file left without a mark of the web");
+    }
 }
 
 #[cfg(rename_noreplace)]
@@ -196,7 +211,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{Entry, Folder, temporary_name};
+    use super::{Entry, Folder, mark_of_the_web, temporary_name};
     use std::{
         ffi::{OsStr, OsString},
         io::{self, Read},
@@ -313,6 +328,11 @@ mod platform {
         let written = io::copy(source, &mut file).and_then(|size| file.sync_all().map(|()| size));
         // Windows renames only a closed file.
         drop(file);
+        // The stream moves with the file, so the file never has its name
+        // without the mark.
+        if written.is_ok() {
+            mark_of_the_web(&temporary);
+        }
         match written.and_then(|size| move_no_replace(&temporary, &target).map(|()| size)) {
             Ok(size) => Ok(size),
             Err(error) => {
@@ -325,18 +345,39 @@ mod platform {
     /// `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` fails if `to`
     /// exists, also if it is a link.
     fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-        let wide = |path: &Path| {
-            path.as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect::<Vec<u16>>()
-        };
-        let (from, to) = (wide(from), wide(to));
+        let (from, to) = (long_path(from)?, long_path(to)?);
         // SAFETY: both paths end with a null.
         if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// `path` as a call of Windows takes it, with a null at the end. The app
+    /// doesn't declare long paths, so Windows takes a path of 260 characters
+    /// or more only with the prefix `\\?\`. Windows doesn't check the names
+    /// in a path with the prefix, so the path is made whole first. The
+    /// standard library does the same for its own calls, thus the file gets
+    /// the name that it gets in a short path.
+    fn long_path(path: &Path) -> io::Result<Vec<u16>> {
+        // The limit of some calls is 248, and the standard library uses it.
+        const LONG: usize = 248;
+        let mut wide = path.as_os_str().encode_wide().collect::<Vec<u16>>();
+        if wide.len() + 1 >= LONG {
+            let whole = std::path::absolute(path)?;
+            let text = whole.as_os_str().encode_wide();
+            wide = match whole.components().next() {
+                Some(Component::Prefix(prefix)) => match prefix.kind() {
+                    Prefix::Disk(_) => r"\\?\".encode_utf16().chain(text).collect(),
+                    // \\server\share becomes \\?\UNC\server\share.
+                    Prefix::UNC(..) => r"\\?\UNC".encode_utf16().chain(text.skip(1)).collect(),
+                    _ => text.collect(),
+                },
+                _ => text.collect(),
+            };
+        }
+        wide.push(0);
+        Ok(wide)
     }
 
     #[cfg(test)]
@@ -354,6 +395,49 @@ mod platform {
                 PathBuf::from(r"\\files.example\share\bills")
             );
             assert_eq!(usual_form(r"D:\bills".into()), PathBuf::from(r"D:\bills"));
+        }
+
+        /// The app saves a file whose path has more than 260 characters.
+        #[test]
+        fn new_files_save_in_long_paths() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut deep = dir.path().to_path_buf();
+            while deep.as_os_str().len() < 300 {
+                deep.push("a folder with a long name");
+            }
+            std::fs::create_dir_all(&deep).unwrap();
+            let folder = Folder::open(&deep).unwrap();
+            let name = OsStr::new("invoice.pdf");
+            folder.save_new(name, &mut &b"%PDF-1.7"[..]).unwrap();
+            assert_eq!(std::fs::read(deep.join(name)).unwrap(), b"%PDF-1.7");
+            let short = long_path(Path::new(r"C:\Users\alex\invoice.pdf")).unwrap();
+            assert_eq!(
+                String::from_utf16_lossy(&short),
+                "C:\\Users\\alex\\invoice.pdf\0"
+            );
+            let server = format!(r"\\files.example\share\{}\invoice.pdf", "a".repeat(250));
+            let long = long_path(Path::new(&server)).unwrap();
+            assert_eq!(
+                String::from_utf16_lossy(&long),
+                format!(
+                    r"\\?\UNC\files.example\share\{}\invoice.pdf",
+                    "a".repeat(250)
+                ) + "\0"
+            );
+        }
+
+        #[test]
+        fn new_files_have_the_mark_of_the_web() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = Folder::open(dir.path()).unwrap();
+            let name = OsStr::new("invoice.pdf");
+            folder.save_new(name, &mut &b"%PDF-1.7"[..]).unwrap();
+            let mut stream = folder.path().join(name).into_os_string();
+            stream.push(":Zone.Identifier");
+            assert_eq!(
+                std::fs::read_to_string(stream).unwrap(),
+                "[ZoneTransfer]\r\nZoneId=3\r\n"
+            );
         }
     }
 }
