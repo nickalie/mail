@@ -2,6 +2,7 @@ use super::*;
 use crate::db::repo::agent_activity::{self, NewAgentActivity};
 use crate::db::testutil;
 use crate::models::{AgentOutcome, RuleCondition, RuleField, RuleOp};
+use rusqlite::OptionalExtension;
 
 fn rule(name: &str, account_id: Option<i64>, actions: Vec<RuleAction>) -> MailRule {
     MailRule {
@@ -455,8 +456,9 @@ async fn a_run_counts_only_mail_agents_may_read_and_is_undone_with_its_labels() 
 #[tokio::test]
 async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
     // A copy that a move of the same run follows, and a copy alone, after
-    // which the user put the mail in Trash (4). Each time the server has the
-    // changes, and a sync made the copy the main folder.
+    // which the user put the mail in Trash (4), or moved it from the Inbox
+    // into the copy while it is in a second folder too. Each time the server
+    // has the changes, and a sync made the copy the main folder.
     let cases = [
         (
             vec![
@@ -473,6 +475,15 @@ async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
             "DELETE FROM message_folders WHERE message_id = ?1 AND folder_id = 1;
              INSERT INTO message_folders (message_id, folder_id) VALUES (?1, 4);",
             vec![4],
+        ),
+        (
+            vec![RuleAction::Copy { folder: 3 }],
+            vec![1, 3],
+            "DELETE FROM message_folders WHERE message_id = ?1 AND folder_id = 1;
+             INSERT INTO message_folders (message_id, folder_id) VALUES (?1, 2);
+             INSERT INTO pending_actions (account_id, kind, message_id, payload, state, created_at)
+             VALUES (1, 'move', ?1, '{\"srcFolderId\":1,\"targetFolderId\":3}', 'done', 0);",
+            vec![2, 3],
         ),
     ];
     for (actions, ran, moved, back) in cases {
@@ -554,17 +565,21 @@ async fn undo_of_a_run_takes_a_copy_back_here_and_on_the_server() {
             .read(move |conn| {
                 let folder =
                     repo::messages::get_row(conn, message_id)?.and_then(|row| row.folder_id);
-                let queued: i64 = conn.query_row(
-                    "SELECT json_extract(payload, '$.targetFolderId') FROM pending_actions
+                let queued: Option<i64> = conn
+                    .query_row(
+                        "SELECT json_extract(payload, '$.targetFolderId') FROM pending_actions
                  WHERE message_id = ?1 AND kind = 'copy' AND state = 'pending'",
-                    [message_id],
-                    |row| row.get(0),
-                )?;
+                        [message_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
                 Ok((folder, queued))
             })
             .await
             .unwrap();
-        assert_eq!(folder, back.first().copied());
-        assert_eq!(queued, 3, "the server follows");
+        // The copy that stays stays the main folder.
+        assert_eq!(folder, back.last().copied());
+        let kept = back.contains(&3);
+        assert_eq!(queued, (!kept).then_some(3), "the server follows");
     }
 }

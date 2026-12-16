@@ -17439,10 +17439,11 @@ fn revert_action(
                 }
             }
         }
-        // The copy leaves the folder, unless the mail moved there since: then
-        // that folder is the only one it is in. Its main folder alone cannot
-        // tell, as a sync makes the copy the main folder of mail in Trash or
-        // Spam. The actions after it that go back with it are already back.
+        // The copy leaves the folder, unless the mail moved there since: a
+        // later move goes there, or that folder is the only one it is in.
+        // Its main folder alone cannot tell, as a sync makes the copy the main
+        // folder of mail in Trash or Spam, and on JMAP a move keeps the other
+        // folders. The actions after it that go back with it are already back.
         "copy" => {
             if let (Some(mid), Some(target)) =
                 (action.message_id, action.payload["targetFolderId"].as_i64())
@@ -17454,7 +17455,17 @@ fn revert_action(
                     )?
                     .query_map(rusqlite::params![mid, target], |row| row.get::<_, i64>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
+                let moved_later: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_actions
+                       WHERE message_id = ?1 AND id > ?2
+                         AND kind IN ('archive','unarchive','trash','spam','not_spam','move')
+                         AND state IN ('pending','inflight','done')
+                         AND json_extract(payload, '$.targetFolderId') = ?3)",
+                    rusqlite::params![mid, action.id, target],
+                    |row| row.get(0),
+                )?;
                 let removed = !left.is_empty()
+                    && !moved_later
                     && tx.execute(
                         "DELETE FROM message_folders WHERE message_id = ?1 AND folder_id = ?2",
                         rusqlite::params![mid, target],
