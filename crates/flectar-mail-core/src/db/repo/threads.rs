@@ -40,8 +40,10 @@ fn first_attachment(row: &Row) -> rusqlite::Result<Option<AttachmentMeta>> {
     let Some(json) = row.get::<_, Option<String>>(column)? else {
         return Ok(None);
     };
-    let (id, filename, mime_type, size) =
-        parse_json_column::<(i64, Option<String>, Option<String>, Option<i64>)>(&json, column)?;
+    let (id, filename, mime_type, size, unread) =
+        parse_json_column::<(i64, Option<String>, Option<String>, Option<i64>, i64)>(
+            &json, column,
+        )?;
     let mime_type = match (mime_type, &filename) {
         (None, Some(name)) if crate::draft_files::staged_row_id(id).is_some() => {
             Some(crate::queue::mime_guess_from_name(name))
@@ -50,6 +52,8 @@ fn first_attachment(row: &Row) -> rusqlite::Result<Option<AttachmentMeta>> {
     };
     Ok(Some(AttachmentMeta {
         id,
+        holds_files: unread != 0
+            && crate::mime::tnef::is_tnef(mime_type.as_deref(), filename.as_deref()),
         filename: filename.map(|name| crate::mime::shown_attachment_name(&name)),
         mime_type,
         size,
@@ -117,18 +121,20 @@ const SUMMARY_SELECT: &str = concat!(
               FROM messages m WHERE m.thread_id = t.id
               ORDER BY COALESCE(m.internal_date, m.date) DESC LIMIT 1)
              AS verification_code,
-           (SELECT json_array(id, filename, mime_type, size) FROM (
-                SELECT f.id, f.filename, f.mime_type, f.size, fm.date, f.id AS place
+           (SELECT json_array(id, filename, mime_type, size, unread) FROM (
+                SELECT f.id, f.filename, f.mime_type, f.size,
+                       f.unpacked IS NULL AND f.parent_id IS NULL AS unread,
+                       fm.date, COALESCE(f.parent_id, f.id) AS place
                   FROM messages fm JOIN attachments f ON f.message_id = fm.id
                   WHERE fm.thread_id = t.id AND ",
     is_a_file!("f"),
     "
                     AND NOT EXISTS (SELECT 1 FROM draft_attachments d WHERE d.draft_id = fm.id)
                 UNION ALL
-                SELECT -d.id, d.filename, d.mime_type, NULL, fm.date, d.id
+                SELECT -d.id, d.filename, d.mime_type, NULL, 0, fm.date, d.id
                   FROM messages fm JOIN draft_attachments d ON d.draft_id = fm.id
                   WHERE fm.thread_id = t.id)
-              ORDER BY date DESC, place LIMIT 1) AS first_attachment,
+              ORDER BY date DESC, place, id LIMIT 1) AS first_attachment,
            (SELECT COUNT(*)
               FROM messages fm JOIN attachments f ON f.message_id = fm.id
               WHERE fm.thread_id = t.id AND ",
@@ -881,15 +887,16 @@ const MESSAGE_SUMMARY_SELECT: &str = concat!(
               WHERE ml.message_id = m.id) AS label_ids,
            m.verification_code,
            COALESCE(
-               (SELECT json_array(-d.id, d.filename, d.mime_type, NULL)
+               (SELECT json_array(-d.id, d.filename, d.mime_type, NULL, 0)
                   FROM draft_attachments d WHERE d.draft_id = m.id
                   ORDER BY d.id LIMIT 1),
-               (SELECT json_array(f.id, f.filename, f.mime_type, f.size)
+               (SELECT json_array(f.id, f.filename, f.mime_type, f.size,
+                                  f.unpacked IS NULL AND f.parent_id IS NULL)
                   FROM attachments f
                   WHERE f.message_id = m.id AND ",
     is_a_file!("f"),
     "
-                  ORDER BY f.id LIMIT 1)) AS first_attachment,
+                  ORDER BY COALESCE(f.parent_id, f.id), f.id LIMIT 1)) AS first_attachment,
            COALESCE(
                NULLIF((SELECT COUNT(*) FROM draft_attachments d WHERE d.draft_id = m.id), 0),
                (SELECT COUNT(*) FROM attachments f

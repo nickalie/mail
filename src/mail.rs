@@ -6,16 +6,17 @@ use flectar_mail_core::{
     events::CoreEvent,
     models::{
         Account, AccountConfig, ActionKind, ActionParams, ActionTarget, AddPasswordAccountArgs,
-        Address, BlockOffer, BlockResult, CalendarConnection, CalendarEvent, CancelledSend,
-        CardDavConnection, ConnectCaldavArgs, ConnectCardDavArgs, ContactRecordCursor,
-        ContactRecordPage, CreateEventArgs, CustomTheme, DraftAttachmentIn, FolderInfo,
-        ForwardedMessage, Importance, InvitationCard, KeptForSending, Label, ListOrder, ListOwner,
-        MailGrouping, MailHistory, MailProfile, MailProtocol, MailRule, MailboxBadgeCounts,
-        MessageCursor, MessageDetail, MessageSearchCursor, MessageSummary, PerformActionArgs,
-        PortableAccountConfig, Provider, QueueSendArgs, QueueSendResult, RsvpEventArgs,
-        SaveDraftArgs, ScheduledSend, SearchCursor, SenderIdentity, ServerRules, ServerRulesAnswer,
-        ServerSearchCursor, Settings, Snippet, ThreadCursor, ThreadSummary, UnsubscribeOffer,
-        UnsubscribeOutcome, View, normalized_workspace_list_pane_width, roles,
+        Address, AddressBookChange, BlockOffer, BlockResult, CalendarConnection, CalendarEvent,
+        CancelledSend, CardDavConnection, ConnectCaldavArgs, ConnectCardDavArgs,
+        ContactRecordCursor, ContactRecordPage, CreateEventArgs, CustomTheme, DraftAttachmentIn,
+        FolderInfo, ForwardedMessage, Importance, InvitationCard, JmapAddressBooks, JmapContacts,
+        KeptForSending, Label, ListOrder, ListOwner, MailGrouping, MailHistory, MailProfile,
+        MailProtocol, MailRule, MailboxBadgeCounts, MessageCursor, MessageDetail,
+        MessageSearchCursor, MessageSummary, PerformActionArgs, PortableAccountConfig, Provider,
+        QueueSendArgs, QueueSendResult, RsvpEventArgs, SaveDraftArgs, ScheduledSend, SearchCursor,
+        SenderIdentity, ServerRules, ServerRulesAnswer, ServerSearchCursor, Settings, Snippet,
+        ThreadCursor, ThreadSummary, UnsubscribeOffer, UnsubscribeOutcome, View,
+        normalized_workspace_list_pane_width, roles,
     },
 };
 #[cfg(test)]
@@ -1675,6 +1676,18 @@ impl CoreMailSource {
         })
     }
 
+    /// The files a message's file stands for: those inside a winmail.dat
+    /// (#257), else the file itself.
+    pub async fn files_inside(
+        &self,
+        attachment_id: i64,
+    ) -> Result<Vec<flectar_mail_core::models::AttachmentMeta>, String> {
+        self.core
+            .files_inside(attachment_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Where a message's file is kept here, downloading it first if needed.
     pub async fn attachment_path(&self, attachment_id: i64) -> Result<String, String> {
         self.core
@@ -2959,6 +2972,49 @@ impl CoreMailSource {
     pub async fn disconnect_carddav(&self, account_id: i64) -> Result<(), String> {
         self.core
             .disconnect_carddav(account_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn load_jmap_contacts(&self) -> Result<Vec<JmapContacts>, String> {
+        self.core
+            .list_jmap_contacts()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn set_jmap_contacts_enabled(
+        &self,
+        account_id: i64,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.core
+            .set_jmap_contacts_enabled(account_id, enabled)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn use_jmap_contacts(&self, account_id: i64) -> Result<(), String> {
+        self.core
+            .use_jmap_contacts(account_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn jmap_address_books(&self, account_id: i64) -> Result<JmapAddressBooks, String> {
+        self.core
+            .jmap_address_books(account_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn change_jmap_address_books(
+        &self,
+        account_id: i64,
+        change: AddressBookChange,
+    ) -> Result<JmapAddressBooks, String> {
+        self.core
+            .change_jmap_address_books(account_id, change)
             .await
             .map_err(|error| error.to_string())
     }
@@ -5942,6 +5998,7 @@ mod tests {
                 size: Some(2048),
                 is_inline: false,
                 in_body: false,
+                holds_files: false,
             }),
             attachment_total: 2,
         };

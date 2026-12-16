@@ -1,11 +1,11 @@
 ---
 worth: later
-where: crates/flectar-mail-core/src/lib.rs (cached_attachment), crates/flectar-mail-core/src/mime/mod.rs (AttachmentBytes)
+where: crates/flectar-mail-core/src/lib.rs (stored_attachment), crates/flectar-mail-core/src/mime/mod.rs (AttachmentBytes)
 added: 2026-12-05
 ---
 # Two rules decide if a text attachment has an original
 
-`cached_attachment` decides in SQL from the stored `mime_type` if the cache must have a `.original` file. A NULL type
+`stored_attachment` decides in SQL from the stored `mime_type` if the cache must have a `.original` file. A NULL type
 counts as text. `AttachmentBytes::new` writes the original only when mail-parser read the part as text. The two rules
 do not always agree:
 

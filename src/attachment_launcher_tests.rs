@@ -261,6 +261,7 @@ fn a_click_on_a_messages_file_starts_the_default_app() {
             size: Some(content(name).len() as i64),
             is_inline: false,
             in_body: false,
+            holds_files: false,
         });
     }
     attachment_controller::register(

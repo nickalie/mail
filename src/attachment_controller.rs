@@ -170,6 +170,7 @@ fn attachment_rows(
                 detail: media.into(),
                 thumbnail: Default::default(),
                 has_thumbnail: false,
+                holds_files: a.holds_files,
             }
         })
         .collect::<Vec<_>>()
@@ -756,8 +757,9 @@ pub(crate) fn register(
                 "preview-listed" => "preview".into(),
                 "download-listed" => "download".into(),
                 // Where no other app can open files, the file shows in the
-                // preview, or else downloads, as before.
-                "open" if !opens_files => {
+                // preview, or else downloads, as before. So does a winmail.dat,
+                // which then lists the files inside it in its place (#257).
+                "open" if !opens_files || selected.holds_files => {
                     if previewable(&file_name(&selected), &media_type(&selected)) {
                         "preview".into()
                     } else {
@@ -849,6 +851,18 @@ pub(crate) fn register(
                             .await
                             .map(|page| Some(Preview::Pdf(data, page)));
                     }
+                    // A winmail.dat opens as the files inside it, which then
+                    // list in its place (#257). One holding none is a file.
+                    if selected.holds_files
+                        && core
+                            .files_inside(selected.id)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .iter()
+                            .any(|file| file.id != selected.id)
+                    {
+                        return Ok(None);
+                    }
                     let download = action == "download" || action == "download-current";
                     if !download && selected.size.is_some_and(|size| size > 16 * 1024 * 1024) {
                         return Err(
@@ -939,6 +953,7 @@ mod tests {
                 is_inline: id == 0,
                 // The body shows the first.
                 in_body: id == 0,
+                holds_files: false,
             })
             .collect::<Vec<_>>();
         let mut rows = attachment_rows(&files, true);
@@ -1002,6 +1017,7 @@ mod tests {
             size: Some(9000),
             is_inline: false,
             in_body: false,
+            holds_files: false,
         });
         assert_eq!(chip.id, "7");
         assert_eq!(chip.stem, "portfolio");
@@ -1021,6 +1037,7 @@ mod tests {
                 size: Some(1024),
                 is_inline: false,
                 in_body: false,
+                holds_files: false,
             },
             AttachmentMeta {
                 id: 2,
@@ -1029,6 +1046,7 @@ mod tests {
                 size: Some(42),
                 is_inline: false,
                 in_body: false,
+                holds_files: false,
             },
             AttachmentMeta {
                 id: 3,
@@ -1037,6 +1055,7 @@ mod tests {
                 size: Some(42),
                 is_inline: true,
                 in_body: true,
+                holds_files: false,
             },
             AttachmentMeta {
                 id: 4,
@@ -1045,6 +1064,7 @@ mod tests {
                 size: Some(42),
                 is_inline: false,
                 in_body: false,
+                holds_files: false,
             },
         ];
         let rows = attachment_rows(&files, true);
@@ -1072,6 +1092,7 @@ mod tests {
             size: Some(300),
             is_inline: true,
             in_body: false,
+            holds_files: false,
         };
         set_unnamed_message("Mensaje reenviado");
         let rows = attachment_rows(
@@ -1106,6 +1127,7 @@ mod tests {
                 size: Some(42),
                 is_inline,
                 in_body,
+                holds_files: false,
             };
         let files = [
             file(1, Some("image001.png"), "image/png", true, true),

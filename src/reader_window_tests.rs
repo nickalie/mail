@@ -220,6 +220,7 @@ fn a_messages_files_open_in_the_system_app() {
             size: Some(4),
             is_inline: false,
             in_body: false,
+            holds_files: false,
         });
     }
     state.borrow_mut().messages[0].attachments = files;

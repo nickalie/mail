@@ -2311,6 +2311,7 @@ mod tests {
             size: Some(10),
             is_inline: false,
             in_body: false,
+            holds_files: false,
         }];
         let rendered = render_message(&mail, &["Inbox\nTrash".into()], 100);
         let (inside, after) = between_markers(&rendered.text);
@@ -2378,6 +2379,7 @@ mod tests {
             size: Some(100),
             is_inline: false,
             in_body: false,
+            holds_files: false,
         }];
         assert!(
             render_message(&encrypted, &[], 100)
