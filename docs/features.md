@@ -245,13 +245,18 @@ Each account can check at its own pace. In its card in Settings → Accounts,
 **Check for new mail** keeps the interval from Settings → General → System, or
 checks every minute, 5, 15 or 30 minutes, or every hour, or only when the app
 starts and when you ask. **Instant updates** lets an IMAP or JMAP server tell
-Flectar Mail of new mail as soon as it arrives. Turned off, the account checks
-at its interval, which saves battery and data, and helps with a server that
-drops waiting connections. An account that checks only when you ask doesn't wait
-for updates either. **Server timeout** sets how long an IMAP, POP3 or JMAP
-account waits for a slow server, or a slow connection to it, before it gives up.
-Every wait grows alike, from connecting and signing in to downloading
-attachments, and a change takes effect at once.
+Flectar Mail of new mail as soon as it arrives. A Gmail account then keeps one
+IMAP connection to Gmail that only waits for news of its Inbox, and checks
+through Gmail's API within seconds of it; when Gmail's IMAP can't be reached,
+as when a Google Workspace admin has turned IMAP off, the account checks at its
+interval. Mail that Gmail's filters move past the Inbox still comes in with the
+next check at the interval. Turned off, the account checks at its interval,
+which saves battery and data, and helps with a server that drops waiting
+connections. An account that checks only when you ask doesn't wait for updates
+either. **Server timeout** sets how long an IMAP, POP3 or JMAP account waits
+for a slow server, or a slow connection to it, before it gives up. Every wait
+grows alike, from connecting and signing in to downloading attachments, and a
+change takes effect at once.
 
 An IMAP, JMAP or Gmail account downloads its messages in the background, as
 far back as its **Mail history** goes, so they open at once and without a
@@ -700,6 +705,14 @@ zoom and the text size of new messages stay separate.
 rows follow it together, while avatars, switches and dots stay round. It follows
 you to your other devices, like the theme.
 
+On Omarchy, **Look** in Settings → General → Appearance offers **Omarchy**
+beside Flectar Mail's own look. It shows the colors of the theme Omarchy shows,
+light or dark as that theme is, with square corners and sidebar icons of one
+color, and follows the theme as soon as you change it. Your own theme, corners
+and icon style stay saved and show again with **Default**, and each device
+keeps its own look. It needs Omarchy 3.3 or later, whose themes name their
+colors, and the Flatpak, which can't read them, doesn't offer it.
+
 **Message list density**, also there, makes the list's rows **Compact** to fit
 more messages on the screen, and **Message preview** shows up to three lines of
 each message's text below its subject. With **None**, a row is the sender and
@@ -821,6 +834,15 @@ files inside in its place with their own names and types, so they open,
 preview, forward and show in the Files view like any other. A larger one says
 **Open to see the files inside** until you open it, and one with no files
 inside, such as one that only carries formatting, stays a file.
+
+An Outlook message saved as a `.msg` file and attached to mail opens as the
+message it is. Opening the mail reads it, within the same 16 MB, and shows the
+message below the text, under the sender, date, subject and recipients it had,
+with its formatting and pictures. It's listed as an `.eml` file, followed by
+the files it carries. The `.eml` file opens and downloads as any message file
+does, and a forward sends it with those files inside it. A reply quotes only
+the mail's own text. Search finds the message's text. One that isn't an
+Outlook message stays a file.
 
 [Contacts, CardDAV and JMAP](carddav-contacts.md) describes how contacts are
 stored and synced. To sync an account's contacts with a CardDAV server, open its
@@ -963,6 +985,16 @@ original's images, and a message edited as new keeps its images and
 formatting, also when another app wrote it. Images and attachments can take up
 to 25 MB in all, the size most mail servers accept.
 
+A click on an attached file, or Enter when it has the focus, opens it in the
+app your system opens that type of file with. This works in a draft and in a
+message you read. In a message, **Preview** beside a PDF, a picture or a text
+file shows it in Flectar Mail, and **Download** saves it. A file that can run
+code, such as a program, a script or an installer, asks first and names its
+type, and so does a file whose name has no extension. The other app gets a
+read-only copy, so the message or draft keeps its file as it is: to keep
+changes, save them as a new file. If no app opens the file, a message says why.
+On phones, a click on a message's file shows its preview or downloads it.
+
 A selected image gets a bar of its own. **Size** makes it small, medium or large,
 or its own size again, and only changes how wide it shows, so the file goes
 out as it is. **Alt text** gives the words screen readers read in its place,
@@ -1019,11 +1051,13 @@ from this device or from the server, and a copy of mail sent from here leaves
 out who it was blind copied to. A forward waits for its files, these and the
 original's attachments, before it can be sent.
 
-A message that carries another message inside it, as some mail apps forward
-one and as a bounce returns one, shows that message below its own text, under
-the sender, date, subject and recipients it had. One sent as an attachment
-stays a file. Either way it's listed with the files as an `.eml` file named
-after its subject, and so are the files it carries.
+A message that carries another message inside it, forwarded inline or as an
+attachment, or returned by a bounce, shows that message below its own text,
+under the sender, date, subject and recipients it had. It's listed with the
+files as an `.eml` file named after its subject, and so are the files it
+carries. A reply quotes only the text written in the message. A forward, a
+message edited as new and a draft take that text too, with the `.eml` file
+carrying its files inside it.
 
 **Email templates** keep a subject and message to start from, which the
 composer's template list inserts at the cursor. **Insert placeholder** in a
@@ -1487,8 +1521,8 @@ stays off until you turn it on. The agent's app starts `flectar-mail mcp`, which
 Flectar Mail while it runs, so mail still syncs in one place.
 
 Agents can list your accounts, folders and labels, list and search messages,
-read messages and conversations as plain text, search contacts and list
-calendar events, and nothing more unless you allow it. You choose which
+read messages and conversations as plain text, search contacts, list
+calendar events and list your mail rules, and nothing more unless you allow it. You choose which
 accounts they can read, mail imported to this device among them, and for each
 account which folders. Spam and Trash stay out until you add them, since junk
 mail is where hostile instructions are most likely to hide. A message stays
@@ -1552,6 +1586,22 @@ account's own folders, never into or out of one other people may share, and
 never delete anything for good. Together they can change 100 messages a
 minute.
 
+Agents can also list the rules of the accounts they can read, with where each
+rule runs, and count how many messages in the Inbox a rule matches. With
+Manage rules on, they can make, change, order and delete the rules in
+Settings → Rules, and run a rule on the mail already in the Inbox. The switch is
+off until you turn it on, and a rule from an agent works at once. It can move,
+label and mark mail even when the three switches above are off. A run counts
+toward the 100 messages a minute, so an agent runs a rule on more mail in parts.
+
+An agent can't make, change, delete or run a rule that sorts mail it can't read,
+or that moves mail to a folder it can't see or one other people may share. The
+archive, Trash and Spam stay open to a rule. An agent leaves a rule for every
+account alone while an account is hidden from it. Such a rule keeps its place in
+the order, and no other rule moves past it. Your own Gmail filters and Outlook
+rules stay as they are. When a mail server needs your decision before it runs
+the rules, only you can give it, in Settings → Rules.
+
 With Ask to send on, an agent can ask to send a draft. It opens in a window of
 its own, with a note naming the agent, and it's sent only if you send it. One
 draft opens at a time, and a message you're writing stays as it is.
@@ -1560,7 +1610,8 @@ The page shows how to add Flectar Mail to Claude Desktop, Claude Code, VS Code,
 Cursor, Zed, LM Studio and Codex, with links that add it to VS Code and LM
 Studio, and the command any other app needs. Its activity log lists what each
 agent did, without message content, and undoes what an agent changed for a
-week after.
+week after. A rule or an order of the rules that you changed after the agent
+stays as you left it.
 
 What a message says comes from its sender. Agents are told to treat mail as
 data, and message text reaches them between markers that say so, but no agent
@@ -1588,7 +1639,7 @@ also join with your recovery code. Each device keeps its own mail checking, how
 much mail history it downloads and what it downloads ahead of time, which
 folders of an IMAP account it syncs, its proxy and server timeout, its
 notifications and event reminders, and settings that belong to the device
-itself, such as reduced motion and text size.
+itself, such as reduced motion, text size and the look.
 
 Accounts arrive with their passwords, so they work on a new device at once.
 Google and Microsoft sign-ins go only to devices of the same kind. A
@@ -1685,15 +1736,16 @@ modified, and passwords are never imported.
 
 Saved mail comes over the same way: Thunderbird's Local Folders and the mail
 its POP3 accounts downloaded, mbox files such as a Google Takeout export or
-Flectar Mail's own, `.eml` messages, maildir folders, Apple Mail mailboxes, and
-ZIP archives of them. You pick the files, several at once if you like, then the
-folders, with Trash and Junk left out unless you check them, and the folder
-structure and read and starred states come along. Mail that's already there is
-skipped, so a stopped import can simply run again, and a long one can carry on
-in the background. Mail that belongs to no account goes to **On this device**:
-folders kept only here, which Settings → Storage can export or delete. It can
-also go into a POP3 account's folders, or up to the server of an IMAP, JMAP or
-Gmail account, into a folder of its own there.
+Flectar Mail's own, `.eml` messages, messages Outlook saved as `.msg` files,
+maildir folders, Apple Mail mailboxes, and ZIP archives of them. You pick the
+files, several at once if you like, then the folders, with Trash and Junk left
+out unless you check them, and the folder structure and read and starred states
+come along. Mail that's already there is skipped, so a stopped import can
+simply run again, and a long one can carry on in the background. Mail that
+belongs to no account goes to **On this device**: folders kept only here, which
+Settings → Storage can export or delete. It can also go into a POP3 account's
+folders, or up to the server of an IMAP, JMAP or Gmail account, into a folder
+of its own there.
 
 ## HTML rendering
 

@@ -379,16 +379,24 @@ impl DocumentProvider for DesktopDocuments {
             let Some(file) = dialog.file_dialog().set_file_name(name).save_file().await else {
                 return Ok(false);
             };
-            flectar_mail_core::files::save_cached_file(&path, file.path())
-                .await
-                .map_err(|e| e.to_string())?;
-            // macOS quarantines every file the app creates, through
-            // LSFileQuarantineEnabled in platform/macos/Info.plist.in.
-            #[cfg(windows)]
-            mark_of_the_web(file.path());
+            save_copy(&path, file.path()).await?;
             Ok(true)
         })
     }
+}
+
+/// Saves a copy of `source` as the new file `destination`. Never replaces a
+/// file. On Windows, marks the copy as downloaded from the internet.
+#[cfg(desktop)]
+pub(crate) async fn save_copy(source: &Path, destination: &Path) -> Result<(), String> {
+    flectar_mail_core::files::save_cached_file(source, destination)
+        .await
+        .map_err(|e| e.to_string())?;
+    // macOS quarantines every file the app creates, through
+    // LSFileQuarantineEnabled in platform/macos/Info.plist.in.
+    #[cfg(windows)]
+    mark_of_the_web(destination);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -669,7 +677,10 @@ mod tests {
             imports: AtomicUsize::new(0),
             cancel_after: usize::MAX,
         });
-        let documents = provider.import_many(20, DocumentDialog::default()).await.unwrap();
+        let documents = provider
+            .import_many(20, DocumentDialog::default())
+            .await
+            .unwrap();
         assert_eq!(documents.len(), 1);
         assert_eq!(provider.imports.load(Ordering::SeqCst), 1);
         drop(documents);
@@ -684,7 +695,10 @@ mod tests {
             imports: AtomicUsize::new(0),
             cancel_after: 0,
         });
-        let documents = provider.import_many(20, DocumentDialog::default()).await.unwrap();
+        let documents = provider
+            .import_many(20, DocumentDialog::default())
+            .await
+            .unwrap();
         assert!(documents.is_empty());
         assert_eq!(provider.imports.load(Ordering::SeqCst), 1);
     }

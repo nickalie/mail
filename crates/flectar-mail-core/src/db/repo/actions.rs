@@ -995,7 +995,7 @@ pub fn jmap_reconciliation_guards(conn: &Connection, message_id: i64) -> Result<
                     AND kind IN ('mark_read','mark_unread','star','unstar','add_label','remove_label')),
            EXISTS(SELECT 1 FROM pending_actions
                   WHERE message_id=?1 AND state IN ('pending','inflight')
-                    AND kind IN ('archive','unarchive','trash','spam','not_spam','move'))",
+                    AND kind IN ('archive','unarchive','trash','spam','not_spam','move','copy'))",
         params![message_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?)
@@ -1285,6 +1285,24 @@ mod tests {
             (true, false)
         );
         assert!(!has_pending_remote_creation(&conn, message_id).unwrap());
+
+        // A copy sends the folders the mail is in here, also the copy that
+        // takes an earlier copy back.
+        let (_, copied) = testutil::seed_message(&conn, "other@test.dev", "Copied", false);
+        enqueue(
+            &conn,
+            1,
+            "copy",
+            Some(copied),
+            None,
+            &serde_json::json!({ "targetFolderId": 2 }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            jmap_reconciliation_guards(&conn, copied).unwrap(),
+            (false, true)
+        );
 
         enqueue(
             &conn,

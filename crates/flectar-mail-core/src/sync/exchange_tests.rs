@@ -748,17 +748,23 @@ async fn bodies_download_ahead_and_attachments_come_from_them() {
         .unwrap();
     let mut client = None;
     let before = mailbox.operations().len();
-    let bytes = fetch_attachment(&fixture.ctx, &fixture.config, &mut client, attachment_id)
+    let file = fetch_attachment(&fixture.ctx, &fixture.config, &mut client, attachment_id)
         .await
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&bytes).trim(), "Quarterly numbers.");
+    assert_eq!(
+        String::from_utf8_lossy(&file.bytes).trim(),
+        "Quarterly numbers."
+    );
     assert!(since(&mailbox, before).is_empty());
     // A stored message whose file went downloads again.
     std::fs::remove_file(&path).unwrap();
-    let bytes = fetch_attachment(&fixture.ctx, &fixture.config, &mut client, attachment_id)
+    let file = fetch_attachment(&fixture.ctx, &fixture.config, &mut client, attachment_id)
         .await
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&bytes).trim(), "Quarterly numbers.");
+    assert_eq!(
+        String::from_utf8_lossy(&file.bytes).trim(),
+        "Quarterly numbers."
+    );
     assert_eq!(since(&mailbox, before), vec!["GetItem".to_owned()]);
     assert!(std::path::Path::new(&path).exists());
 }

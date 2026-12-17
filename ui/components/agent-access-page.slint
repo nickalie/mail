@@ -5,6 +5,7 @@ import { Switch } from "controls.slint";
 import { SettingsSelectRow, SettingsSwitchRow } from "settings-components.slint";
 import { AppTheme, LayoutMetrics } from "../design-system.slint";
 import { TypeScale } from "../typography.slint";
+import { Icons } from "../look.slint";
 
 // A card on the page, titled like the General page's.
 component Card inherits Rectangle {
@@ -78,7 +79,7 @@ export component AgentAccessPage inherits VerticalLayout {
         SettingsSwitchRow {
             compact: root.compact;
             title: @tr("Let AI agents read your mail");
-            description: @tr("Agents can read the accounts and folders you choose, your contacts and your calendars, and nothing more unless you allow it below.");
+            description: @tr("Agents can read the accounts and folders you choose, your contacts, your calendars and your mail rules. They can do nothing more unless you allow it below.");
             checked <=> AgentAccess.enabled;
             title-color: root.body-text;
             description-color: root.faint-text;
@@ -239,6 +240,16 @@ export component AgentAccessPage inherits VerticalLayout {
             Rectangle { height: 1px; background: root.card-border-color; }
             SettingsSwitchRow {
                 compact: root.compact;
+                title: @tr("Manage rules");
+                description: @tr("Agents can make, change and delete the rules that sort new mail, and run them on your Inbox. A rule can move, label and mark mail even when those switches are off.");
+                checked <=> AgentAccess.can-manage-rules;
+                title-color: root.body-text;
+                description-color: root.faint-text;
+                toggled(checked) => { AgentAccess.set-can-manage-rules(checked); }
+            }
+            Rectangle { height: 1px; background: root.card-border-color; }
+            SettingsSwitchRow {
+                compact: root.compact;
                 title: @tr("Ask to send");
                 description: @tr("Agents can ask to send a draft. It opens for you to check, and only you can send it.");
                 checked <=> AgentAccess.can-send;
@@ -297,7 +308,7 @@ export component AgentAccessPage inherits VerticalLayout {
                     width: max(110px, self.content-width);
                     height: LayoutMetrics.small-control-height;
                     text: @tr("Copy");
-                    icon: @image-url("../icons/lucide/outline/copy.svg");
+                    icon: Icons.copy;
                     has-icon: true;
                     clicked => {
                         setup-text.select-all();
@@ -309,7 +320,7 @@ export component AgentAccessPage inherits VerticalLayout {
                     width: max(150px, self.content-width);
                     height: LayoutMetrics.small-control-height;
                     text: AgentAccess.install-label;
-                    icon: @image-url("../icons/lucide/outline/external-link.svg");
+                    icon: Icons.external-link;
                     has-icon: true;
                     clicked => { AgentAccess.install(); }
                 }
@@ -383,7 +394,7 @@ export component AgentAccessPage inherits VerticalLayout {
                 spacing: 16px;
                 Text {
                     horizontal-stretch: 1;
-                    text: AgentAccess.can-mark || AgentAccess.can-move || AgentAccess.can-label
+                    text: AgentAccess.can-mark || AgentAccess.can-move || AgentAccess.can-label || AgentAccess.can-manage-rules
                         ? @tr("You can undo what agents change for a week.") : "";
                     color: root.faint-text;
                     font-size: TypeScale.caption;

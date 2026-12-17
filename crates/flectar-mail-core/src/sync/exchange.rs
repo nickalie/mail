@@ -24,8 +24,10 @@ use crate::events::CoreEvent;
 use crate::exchange::mail::{
     BATCH, ItemChange, ItemKind, ItemPage, MAX_MESSAGE_BYTES, SYNC_ISSUES, WELL_KNOWN,
 };
-use crate::exchange::{Client, Credentials, Endpoint, Problem};
-use crate::models::{AccountConfig, DownloadPolicy, MailProtocol, now_ms, roles};
+use crate::exchange::{Client, Credentials, Endpoint, Problem, Tokens};
+use crate::mime::AttachmentBytes;
+use crate::models::{AccountConfig, AuthKind, DownloadPolicy, MailProtocol, now_ms, roles};
+use crate::oauth::tokens::TokenProvider;
 use crate::sync::engine::{
     FolderChecks, PauseEnd, PriorityFetchCmd, SyncCmd, SyncCtx, caught_up, check_interval,
     note_limit, record_content_failure_details, reserve_background_body_bytes, set_state,
@@ -37,6 +39,7 @@ use futures::FutureExt;
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Pages of item changes one folder reads in a pass before the next folder
@@ -95,13 +98,21 @@ pub(crate) fn spawn(
 
 /// A client of the web services of the Exchange account `config`.
 pub(crate) async fn connect(ctx: &SyncCtx, config: &AccountConfig) -> Result<Client> {
-    let password =
-        credentials::load_async(ctx.credentials.clone(), config.id, Slot::Password).await?;
     let endpoint = Endpoint {
         url: config.ews_url.clone(),
         trusted_certificate_pem: config.settings.connection.trusted_certificate_pem.clone(),
         owner: config.proxy_owner(),
     };
+    if config.auth_kind == AuthKind::Oauth2 {
+        let tokens = AccountTokens {
+            tokens: ctx.tokens.clone(),
+            account_id: config.id,
+            provider: config.provider,
+        };
+        return Client::with_tokens(&endpoint, Arc::new(tokens));
+    }
+    let password =
+        credentials::load_async(ctx.credentials.clone(), config.id, Slot::Password).await?;
     // The user name is the address unless the account has one of its own.
     let user = match config.username.trim() {
         "" => config.email.trim(),
@@ -114,6 +125,28 @@ pub(crate) async fn connect(ctx: &SyncCtx, config: &AccountConfig) -> Result<Cli
             password,
         },
     )
+}
+
+/// The access tokens of an Exchange account that signs in at its
+/// organization's sign-in page, which the token provider renews.
+struct AccountTokens {
+    tokens: TokenProvider,
+    account_id: i64,
+    provider: crate::models::Provider,
+}
+
+#[async_trait::async_trait]
+impl Tokens for AccountTokens {
+    async fn access_token(&self, rejected: Option<&str>) -> Result<String> {
+        if let Some(rejected) = rejected {
+            self.tokens
+                .invalidate_rejected(self.account_id, rejected)
+                .await;
+        }
+        self.tokens
+            .access_token(self.account_id, self.provider)
+            .await
+    }
 }
 
 /// A client of the account's web services and the ids of its well-known
@@ -1481,7 +1514,7 @@ async fn fetch_attachment(
     config: &AccountConfig,
     client: &mut Option<Client>,
     attachment_id: i64,
-) -> Result<Vec<u8>> {
+) -> Result<AttachmentBytes> {
     let (message_id, part_id, raw_path) = ctx
         .db
         .read(move |conn| {
@@ -1523,7 +1556,7 @@ async fn fetch_attachment(
             crate::file_io::read(path, MAX_MESSAGE_BYTES, "cached Exchange message").await?
         }
     };
-    crate::mime::extract_attachment(&raw, &part_id).map(|(bytes, _)| bytes)
+    crate::mime::extract_attachment(&raw, &part_id).map(|(file, _)| file)
 }
 
 #[cfg(test)]

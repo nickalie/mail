@@ -9,9 +9,11 @@ import { ComposerAttachments, ComposerFooter, ComposerNotice, ComposerPhotos, Co
 import { EmailTemplates } from "email-templates.slint";
 import { TypeScale } from "../typography.slint";
 import { ConfirmationDialog } from "confirmation-dialog.slint";
+import { AttachmentOpenConfirmation } from "attachment-open-confirmation.slint";
 import { IconButton } from "controls.slint";
 import { LayoutMetrics } from "../design-system.slint";
 import { PopupMenu, PopupMenuEntry } from "popup-menu.slint";
+import { Icons } from "../look.slint";
 
 
 // cosmic-text owns visible layout, selection, hit-testing, and caret geometry.
@@ -162,6 +164,14 @@ export component EmailComposer inherits Rectangle {
     callback remind;
     callback insert-images;
     callback remove-attachment(int);
+    // Opens an attached file in the app the system opens its type with.
+    callback open-attachment(int);
+    callback open-attachment-confirmed();
+    // A file that can run code asks before it opens: its name, and its type,
+    // such as ".exe", or "" where its name has none.
+    in-out property <bool> open-confirmation: false;
+    in property <string> open-name;
+    in property <string> open-type;
     callback remove-link(int);
     callback share-by-link();
     callback shrink-photos-toggled(bool);
@@ -496,7 +506,7 @@ export component EmailComposer inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     width: 18px;
                     height: 18px;
-                    source: @image-url("../icons/lucide/filled/bot.svg");
+                    source: Icons.bot-filled;
                     colorize: root.accent-color;
                 }
                 Text {
@@ -1038,8 +1048,8 @@ export component EmailComposer inherits Rectangle {
                         width: 16px;
                         height: 16px;
                         source: root.quote-expanded
-                            ? @image-url("../icons/lucide/outline/chevron-down.svg")
-                            : @image-url("../icons/lucide/outline/chevron-right.svg");
+                            ? Icons.chevron-down
+                            : Icons.chevron-right;
                         colorize: root.secondary-color;
                     }
 
@@ -1061,7 +1071,7 @@ export component EmailComposer inherits Rectangle {
                         x: parent.width - 72px;
                         width: LayoutMetrics.small-control-height;
                         height: LayoutMetrics.small-control-height;
-                        icon: @image-url("../icons/lucide/outline/pencil.svg");
+                        icon: Icons.pencil;
                         icon-color: root.secondary-color;
                         hover-background: root.control-hover-color;
                         tooltip-text: @tr("Edit the quoted message as text");
@@ -1072,7 +1082,7 @@ export component EmailComposer inherits Rectangle {
                         x: parent.width - 36px;
                         width: LayoutMetrics.small-control-height;
                         height: LayoutMetrics.small-control-height;
-                        icon: @image-url("../icons/lucide/outline/x.svg");
+                        icon: Icons.x;
                         icon-color: root.secondary-color;
                         hover-background: root.control-hover-color;
                         tooltip-text: root.quote == "forward" ? @tr("Remove the forwarded message") : @tr("Remove the quoted message");
@@ -1098,7 +1108,7 @@ export component EmailComposer inherits Rectangle {
                         y: (parent.height - 16px) / 2;
                         width: 16px;
                         height: 16px;
-                        source: @image-url("../icons/lucide/outline/undo.svg");
+                        source: Icons.undo;
                         colorize: restore-touch.has-hover ? root.body-color : root.secondary-color;
                     }
 
@@ -1238,6 +1248,7 @@ export component EmailComposer inherits Rectangle {
             subtle-border-color: root.subtle-border-color;
             remove-attachment(index) => { root.remove-attachment(index); }
             remove-link(index) => { root.remove-link(index); }
+            open-attachment(index) => { root.open-attachment(index); }
         }
 
         if !root.signature-mode : ComposerPhotos {
@@ -1307,8 +1318,8 @@ export component EmailComposer inherits Rectangle {
         action-label: root.send-check == "attachment" ? @tr("Attach files…") : "";
         destructive: false;
         icon: root.send-check == "subject"
-            ? @image-url("../icons/lucide/outline/alert-circle.svg")
-            : @image-url("../icons/lucide/outline/paperclip.svg");
+            ? Icons.alert-circle
+            : Icons.paperclip;
         surface: root.background-color;
         dialog-border-color: root.frame-border-color;
         title-color: root.title-color;
@@ -1325,6 +1336,26 @@ export component EmailComposer inherits Rectangle {
             root.send-check-open = false;
             root.answer-send-check("attach");
         }
+    }
+
+    if root.open-confirmation : AttachmentOpenConfirmation {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        open: true;
+        subject: root.open-name;
+        file-type: root.open-type;
+        surface: root.background-color;
+        dialog-border-color: root.frame-border-color;
+        title-color: root.title-color;
+        body-color: root.body-color;
+        muted-color: root.muted-color;
+        confirmed => {
+            root.open-confirmation = false;
+            root.open-attachment-confirmed();
+        }
+        cancelled => { root.open-confirmation = false; }
     }
 
     DiscardConfirmation {
@@ -1406,7 +1437,7 @@ export component EmailComposer inherits Rectangle {
 
             Image {
                 height: 32px;
-                source: @image-url("../icons/lucide/outline/paperclip.svg");
+                source: Icons.paperclip;
                 colorize: root.accent-color;
                 image-fit: contain;
                 accessible-role: none;

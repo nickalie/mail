@@ -8,8 +8,8 @@ use crate::db::repo;
 use crate::db::repo::agent_activity::{NewAgentActivity, Undo};
 use crate::error::Result;
 use crate::models::{
-    ActionKind, ActionParams, ActionTarget, Address, AgentAccess, AgentActivity, AttachmentMeta,
-    FolderInfo, MailProtocol, MessageCursor, MessageDetail, MessagePage, MessageSearchCursor,
+    ActionKind, ActionParams, ActionTarget, Address, AgentAccess, AgentActivity, FolderInfo,
+    MailProtocol, MessageCursor, MessageDetail, MessagePage, MessageSearchCursor,
     MessageSearchPage, PerformActionArgs, SaveDraftArgs, now_ms, roles,
 };
 use crate::search::{Filter, ParsedQuery};
@@ -77,8 +77,7 @@ impl Core {
     /// its HTML. A body that isn't downloaded yet starts downloading.
     ///
     /// A draft with files from the composer or an agent lists these files in
-    /// place of its synced attachments. Their `id` is the `id` of a
-    /// `draft_attachments` row, thus `get_attachment` does not accept it.
+    /// place of its synced attachments, as the reader shows them.
     pub async fn stored_message(&self, message_id: i64) -> Result<MessageDetail> {
         let mut message = self
             .db
@@ -104,46 +103,18 @@ impl Core {
     }
 
     /// Give each draft the files that the composer or an agent attached to
-    /// it, as the composer shows them. These files replace the attachments
-    /// that sync stored for the draft, as in `get_draft`. The paths of the
-    /// files stay out: an agent gets the name, the type and the size.
+    /// it, as the composer shows them. The paths of the files stay out: an
+    /// agent gets the name, the type and the size.
     async fn show_staged_attachments(&self, messages: &mut [MessageDetail]) -> Result<()> {
+        self.show_draft_files(messages).await?;
         for message in messages.iter_mut().filter(|message| message.is_draft) {
-            let draft_id = message.id;
-            let staged = self
-                .db
-                .read(move |conn| repo::messages::staged_attachments(conn, draft_id))
-                .await?;
-            if staged.is_empty() {
-                // The synced files without a name get the names that
-                // `get_draft` gives them. Thus the draft tools find them.
-                for file in message.attachments.iter_mut() {
-                    if !file.is_inline && file.filename.as_deref().is_none_or(str::is_empty) {
-                        file.filename = Some(crate::mime::unnamed_attachment_name(file.id));
-                    }
+            // The synced files without a name get the names that `get_draft`
+            // gives them. Thus the draft tools find them.
+            for file in message.attachments.iter_mut() {
+                let synced = crate::draft_files::staged_row_id(file.id).is_none();
+                if synced && !file.is_inline && file.filename.as_deref().is_none_or(str::is_empty) {
+                    file.filename = Some(crate::mime::unnamed_attachment_name(file.id));
                 }
-                continue;
-            }
-            message
-                .attachments
-                .retain(|attachment| attachment.is_inline);
-            for file in staged {
-                let size = tokio::fs::metadata(&file.file_path)
-                    .await
-                    .ok()
-                    .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX));
-                message.attachments.push(AttachmentMeta {
-                    id: file.id,
-                    mime_type: Some(
-                        file.mime_type
-                            .unwrap_or_else(|| crate::queue::mime_guess_from_name(&file.filename)),
-                    ),
-                    filename: Some(crate::mime::shown_attachment_name(&file.filename)),
-                    size,
-                    is_inline: false,
-                    in_body: false,
-                    holds_files: false,
-                });
             }
         }
         Ok(())
@@ -268,12 +239,30 @@ impl Core {
     /// Takes back what an agent changed in activity entry `activity_id`, as
     /// far as it still can. False when there was nothing left to undo.
     pub async fn undo_agent_activity(&self, activity_id: i64) -> Result<bool> {
-        let undo = self
+        let (undo, rules) = self
             .db
-            .write(move |conn| repo::agent_activity::claim_undo(conn, activity_id, now_ms()))
+            .write(move |conn| {
+                let now = now_ms();
+                let tx = conn.transaction()?;
+                let undo = repo::agent_activity::claim_undo(&tx, activity_id, now)?;
+                // The rules go back with the claim, or not at all.
+                let rules = match &undo.rule_change {
+                    Some(change) => match crate::agent_rules::take_back(&tx, change, now)? {
+                        Some(sorted) => Some(sorted),
+                        None => return Ok((Undo::default(), None)),
+                    },
+                    None => None,
+                };
+                tx.commit()?;
+                Ok((undo, rules))
+            })
             .await?;
         if undo.is_empty() {
             return Ok(false);
+        }
+        if let Some(sorted) = rules {
+            self.rules_changed(sorted.account());
+            return Ok(true);
         }
         let undone = self.take_back(undo).await;
         // The entry stays undone once anything was taken back, so nothing is
@@ -323,18 +312,7 @@ impl Core {
         label_id: i64,
     ) -> Result<Vec<i64>> {
         self.db
-            .read(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT 1 FROM message_labels WHERE message_id = ?1 AND label_id = ?2",
-                )?;
-                let mut labelled = Vec::new();
-                for message_id in message_ids {
-                    if stmt.exists(rusqlite::params![message_id, label_id])? {
-                        labelled.push(message_id);
-                    }
-                }
-                Ok(labelled)
-            })
+            .read(move |conn| labelled(conn, &message_ids, label_id))
             .await
     }
 
@@ -343,6 +321,23 @@ impl Core {
             .write(move |conn| repo::agent_activity::clear(conn))
             .await
     }
+}
+
+/// Which of `message_ids` have label `label_id`.
+pub(crate) fn labelled(
+    conn: &rusqlite::Connection,
+    message_ids: &[i64],
+    label_id: i64,
+) -> Result<Vec<i64>> {
+    let mut stmt =
+        conn.prepare("SELECT 1 FROM message_labels WHERE message_id = ?1 AND label_id = ?2")?;
+    let mut labelled = Vec::new();
+    for &message_id in message_ids {
+        if stmt.exists(rusqlite::params![message_id, label_id])? {
+            labelled.push(message_id);
+        }
+    }
+    Ok(labelled)
 }
 
 /// Which of an account's `folders` that hold mail are its own rather than
@@ -484,6 +479,7 @@ mod tests {
     use super::*;
     use crate::db::testutil;
     use crate::error::CoreError;
+    use crate::models::AttachmentMeta;
 
     fn attachment(filename: &str, mime_type: &str) -> AttachmentMeta {
         AttachmentMeta {
@@ -494,6 +490,7 @@ mod tests {
             is_inline: false,
             in_body: false,
             holds_files: false,
+            inside_message: false,
         }
     }
 
@@ -1089,6 +1086,7 @@ mod tests {
             outcome: AgentOutcome::Done,
             action_ids: archived,
             label_changes: Vec::new(),
+            rule_change: None,
         })
         .await
         .unwrap();
@@ -1145,6 +1143,7 @@ mod tests {
                 label_id: 7,
                 added: true,
             }],
+            rule_change: None,
         })
         .await
         .unwrap();

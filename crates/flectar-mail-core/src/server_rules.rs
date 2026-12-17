@@ -840,7 +840,9 @@ impl Core {
 
     /// Tells the servers of the accounts whose rules changed, `account_id`'s
     /// or, for None, every account's, shortly, once for a run of changes.
+    /// The app's own list of rules hears at once.
     pub(crate) fn rules_changed(&self, account_id: Option<i64>) {
+        self.bus.emit(CoreEvent::MailRulesChanged);
         let ctx = self.sync_ctx();
         tokio::spawn(async move {
             let configs = match ctx.db.read(|conn| repo::accounts::list_configs(conn)).await {

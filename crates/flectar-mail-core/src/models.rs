@@ -604,9 +604,10 @@ pub struct AccountSettings {
     /// How often the account checks for new mail.
     #[serde(default)]
     pub check_interval: CheckInterval,
-    /// IMAP and JMAP accounts: the server tells of new mail as it arrives
-    /// (IMAP IDLE, JMAP's event source). Off, the account checks at its
-    /// interval instead. An account that checks only when asked doesn't
+    /// IMAP, JMAP and Gmail accounts: the server tells of new mail as it
+    /// arrives (IMAP IDLE, JMAP's event source; for Gmail, IMAP IDLE wakes
+    /// the sync through its API). Off, the account checks at its interval
+    /// instead. An account that checks only when asked doesn't
     /// listen either.
     #[serde(default = "push_default")]
     pub push: bool,
@@ -2002,6 +2003,9 @@ impl LabelListVisibility {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentMeta {
+    /// The `id` of the `attachments` row. A file that the composer or an
+    /// agent attached to a draft has the negative `id` of its
+    /// `draft_attachments` row.
     pub id: i64,
     pub filename: Option<String>,
     pub mime_type: Option<String>,
@@ -2012,9 +2016,14 @@ pub struct AttachmentMeta {
     /// exactly; until the body is here, the part's headers do
     /// ([`crate::mime::is_file_part`]).
     pub in_body: bool,
-    /// A winmail.dat not read yet (#257): once it's downloaded, the files
-    /// inside it show in its place ([`crate::Core::get_attachment`]).
+    /// A winmail.dat or an Outlook message file not read yet (#257): once
+    /// it's downloaded, what it holds shows in its place
+    /// ([`crate::Core::get_attachment`]).
     pub holds_files: bool,
+    /// A file of a message that is one of the files, listed with them: it
+    /// goes where that message goes, so a forward carries it only inside
+    /// that message (#257).
+    pub inside_message: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2677,6 +2686,18 @@ pub struct AddPasswordAccountArgs {
     /// one saved, and the account's password stands in.
     #[serde(default)]
     pub smtp_password: Option<String>,
+    pub connection: MailConnectionSettings,
+}
+
+/// An Exchange account that signs in through its organization's sign-in
+/// page (#809).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddExchangeOAuthArgs {
+    pub email: String,
+    pub display_name: Option<String>,
+    /// The address of its web services.
+    pub ews_url: String,
     pub connection: MailConnectionSettings,
 }
 
@@ -3486,6 +3507,36 @@ impl Corners {
     }
 }
 
+/// The look the interface is drawn in: Flectar Mail's own, or one that
+/// follows the system the device runs (src/look.rs in the app). A system
+/// offers only its own, so each device keeps its choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Look {
+    #[default]
+    Flectar,
+    /// The colors of the theme Omarchy shows, with square corners and
+    /// sidebar icons of one color.
+    Omarchy,
+}
+
+impl Look {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flectar => "flectar",
+            Self::Omarchy => "omarchy",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "flectar" => Some(Self::Flectar),
+            "omarchy" => Some(Self::Omarchy),
+            _ => None,
+        }
+    }
+}
+
 /// When the sidebar shows one of its built-in mailboxes (#665). Whatever
 /// the choice, the mailbox that is open keeps its row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3931,6 +3982,9 @@ pub struct Settings {
     /// How round the interface's corners are.
     #[serde(default)]
     pub corners: Corners,
+    /// The look the interface is drawn in. Each device keeps its own.
+    #[serde(default)]
+    pub look: Look,
     /// On a metered connection, such as a phone's mobile data, accounts
     /// check for mail but download messages only when they're opened
     /// (#253). Each device keeps its own.
@@ -4356,6 +4410,9 @@ pub struct AgentAccess {
     pub can_label: bool,
     /// Send drafts, each one approved in the app first.
     pub can_send: bool,
+    /// Make, change, order, delete and run the rules that sort mail. Settings
+    /// saved before this switch existed read it as off.
+    pub can_manage_rules: bool,
 }
 
 impl AgentAccess {
@@ -4510,6 +4567,7 @@ impl Default for Settings {
             reduce_motion: ReduceMotion::default(),
             interface_text_size: InterfaceTextSize::default(),
             corners: Corners::default(),
+            look: Look::default(),
             pause_downloads_when_metered: false,
             read_receipts: ReadReceiptPolicy::default(),
             empty_trash_after_days: 0,
@@ -5161,6 +5219,12 @@ mod tests {
             Corners::Larger,
         ] {
             assert_eq!(Corners::parse(corners.as_str()), Some(corners));
+        }
+        // Settings saved before looks existed show Flectar Mail's own.
+        assert_eq!(s.look, Look::Flectar);
+        for look in [Look::Flectar, Look::Omarchy] {
+            assert_eq!(Look::parse(look.as_str()), Some(look));
+            assert_eq!(serde_json::to_value(look).unwrap(), look.as_str());
         }
         // Settings saved before the choice existed take the safe default.
         assert_eq!(s.add_invitations, AddInvitations::Known);

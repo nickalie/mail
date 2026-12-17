@@ -30,6 +30,7 @@ use crate::db::repo::{self, folders::Folder};
 use crate::error::{CoreError, Result};
 use crate::events::{CoreEvent, EventBus, SyncProgress};
 use crate::imap::{self, FetchedHeader, ImapCredentials, Session};
+use crate::mime::AttachmentBytes;
 use crate::models::*;
 use crate::oauth::tokens::TokenProvider;
 use crate::queue;
@@ -215,7 +216,7 @@ pub(crate) enum PriorityFetchCmd {
     Body(i64),
     Attachment {
         attachment_id: i64,
-        complete: oneshot::Sender<std::result::Result<Vec<u8>, String>>,
+        complete: oneshot::Sender<std::result::Result<AttachmentBytes, String>>,
     },
     /// Search the account's server past the mail kept here.
     Search {
@@ -380,7 +381,7 @@ impl AccountHandle {
             .map_err(CoreError::Other)
     }
 
-    pub async fn fetch_attachment(&self, attachment_id: i64) -> Result<Vec<u8>> {
+    pub async fn fetch_attachment(&self, attachment_id: i64) -> Result<AttachmentBytes> {
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -922,7 +923,7 @@ async fn fetch_attachment_bytes(
     ctx: &SyncCtx,
     session: &mut Session,
     attachment_id: i64,
-) -> Result<Vec<u8>> {
+) -> Result<AttachmentBytes> {
     let (message_id, section) = ctx
         .db
         .read(move |conn| {
@@ -2870,12 +2871,18 @@ async fn sync_folder(
             } else {
                 Vec::new()
             };
+            let notify_min_uid = if is_inbox {
+                inbox_baseline.as_ref().map(|b| b.first_live_uid)
+            } else {
+                None
+            };
             let ListedHeaders { headers, closed } = fetch_listed_headers(
                 ctx,
                 session,
                 &fresh_folder,
                 &new_uids[..chunk_len],
                 &rule_headers,
+                notify_min_uid,
             )
             .await?;
             let new: Vec<FetchedHeader> = headers
@@ -2893,11 +2900,6 @@ async fn sync_folder(
                     since_uid = last_seen,
                     "receive: new mail on server",
                 );
-                let notify_min_uid = if is_inbox {
-                    inbox_baseline.as_ref().map(|b| b.first_live_uid)
-                } else {
-                    None
-                };
                 let (thread_ids, fresh) = store_headers(
                     ctx,
                     config,
@@ -3361,12 +3363,17 @@ struct ListedHeaders {
 /// can't read then holds up neither the rest nor the folder's cursor, and
 /// none is taken for gone (#968). A reply that asks to wait stays an error,
 /// for the account to wait with the whole batch.
+///
+/// `notify_min_uid` is the Inbox scan's (see [`store_headers`]). The ledger
+/// keeps it with the messages left out, so fetching them again sorts and
+/// notifies them as the scan would have done (#995).
 async fn fetch_listed_headers(
     ctx: &SyncCtx,
     session: &mut Session,
     folder: &Folder,
     uids: &[u32],
     extra: &[String],
+    notify_min_uid: Option<u32>,
 ) -> Result<ListedHeaders> {
     let mut headers = Vec::new();
     if uids.is_empty() {
@@ -3414,6 +3421,7 @@ async fn fetch_listed_headers(
                     i64::from(uid),
                     Some(retry_at),
                     &reply,
+                    notify_min_uid.map(i64::from),
                 )?;
             }
             tx.commit()?;
@@ -3426,7 +3434,8 @@ async fn fetch_listed_headers(
 /// Retry one header that was fetched successfully but could not be parsed or
 /// persisted, or that the server left out of a FETCH it cut short. The
 /// forward scan watermark is allowed to advance because this durable ledger
-/// keeps the UID independently retryable.
+/// keeps the UID independently retryable. New Inbox mail the scan left here
+/// is sorted by the rules and may notify, as the scan would have done (#995).
 async fn retry_one_header_failure(
     ctx: &SyncCtx,
     config: &AccountConfig,
@@ -3466,6 +3475,16 @@ async fn retry_one_header_failure(
             .await?;
         return Ok(true);
     }
+    // New Inbox mail comes with the headers the rules test, as from the scan.
+    let kept_notify_min_uid = failure.notify_min_uid;
+    let notify_min_uid = kept_notify_min_uid.and_then(|min_uid| u32::try_from(min_uid).ok());
+    let rule_headers = if notify_min_uid.is_some() {
+        ctx.db
+            .read(move |conn| crate::rules::header_names(conn, account_id))
+            .await?
+    } else {
+        Vec::new()
+    };
     if session.is_none() {
         *session = Some(connect_in_background(ctx, config).await?);
     }
@@ -3474,7 +3493,7 @@ async fn retry_one_header_failure(
         .ok_or_else(|| CoreError::Other("header retry lost its IMAP session".into()))?;
     let fetched = async {
         imap::select(s, &folder.path).await?;
-        imap::fetch_headers(s, &uid.to_string()).await
+        imap::fetch_headers_with(s, &uid.to_string(), &rule_headers).await
     }
     .await;
     let headers = match fetched {
@@ -3498,6 +3517,7 @@ async fn retry_one_header_failure(
                         uid,
                         Some(retry_at),
                         &detail,
+                        kept_notify_min_uid,
                     )?;
                     Ok(())
                 })
@@ -3520,10 +3540,28 @@ async fn retry_one_header_failure(
             .await?;
         return Ok(true);
     }
-    let (thread_ids, _) =
-        store_headers(ctx, config, &folder, headers, None, NewHeaders::Insert).await?;
+    let (thread_ids, fresh) = store_headers(
+        ctx,
+        config,
+        &folder,
+        headers,
+        notify_min_uid,
+        NewHeaders::Insert,
+    )
+    .await?;
     if !thread_ids.is_empty() {
         ctx.bus.emit(CoreEvent::MailUpdated { thread_ids });
+    }
+    if !fresh.is_empty() {
+        ctx.bus.emit(CoreEvent::MailNew {
+            account_id,
+            thread_ids: fresh,
+        });
+    }
+    // A rule on the body holds the message until its body comes, which the
+    // scan fetches straight after storing new mail.
+    if notify_min_uid.is_some() {
+        fetch_waiting_bodies(ctx, config, s, &folder).await?;
     }
     Ok(true)
 }
@@ -3571,7 +3609,7 @@ async fn bounded_history_backfill(
     let start = missing.len().saturating_sub(HEADER_CHUNK);
     let chunk = &missing[start..];
     let ListedHeaders { headers, closed } =
-        fetch_listed_headers(ctx, session, folder, chunk, &[]).await?;
+        fetch_listed_headers(ctx, session, folder, chunk, &[], None).await?;
     let fetched = headers.len() as u64;
     let (thread_ids, _) =
         store_headers(ctx, config, folder, headers, None, NewHeaders::Insert).await?;
@@ -3646,7 +3684,7 @@ async fn extend_history(
     // belong to no message.
     let uids = imap::uid_search_between(session, lo, hi).await?;
     let ListedHeaders { headers, closed } =
-        fetch_listed_headers(ctx, session, folder, &uids, &[]).await?;
+        fetch_listed_headers(ctx, session, folder, &uids, &[], None).await?;
     let (thread_ids, _) =
         store_headers(ctx, config, folder, headers, None, NewHeaders::Insert).await?;
     if !thread_ids.is_empty() {
@@ -3825,6 +3863,7 @@ async fn store_headers(
                             fh.uid as i64,
                             Some(retry_at),
                             &e.to_string(),
+                            notify_min_uid.map(i64::from),
                         )?;
                         tracing::warn!(
                             account_id,
@@ -4104,7 +4143,7 @@ async fn reconcile_mailbox(
         });
     }
     let ListedHeaders { headers, closed } =
-        fetch_listed_headers(ctx, session, folder, &missing, &[]).await?;
+        fetch_listed_headers(ctx, session, folder, &missing, &[], None).await?;
     // Restoration is a list update, never a new-mail notification.
     let (thread_ids, _) =
         store_headers(ctx, config, folder, headers, None, NewHeaders::Insert).await?;
@@ -4395,6 +4434,8 @@ struct DecodedSelectiveContent {
     plan: crate::mime::MimePlan,
     text_body: Option<String>,
     html_body: Option<String>,
+    /// See [`crate::mime::ParsedBody::written`].
+    written: Option<crate::mime::WrittenBody>,
     calendar_parts: Vec<String>,
     snippet: String,
 }
@@ -4578,6 +4619,10 @@ mod content_batch_tests {
         let body = html.find("<p>Forwarded <b>body</b>.</p>").unwrap();
         assert!(outer < block && block < body, "{html}");
         assert!(content.snippet.starts_with("Outer body."));
+        // What a reply quotes, and what a forward and a draft take (#257).
+        let written = content.written.unwrap();
+        assert_eq!(written.text.as_deref(), Some("Outer body."));
+        assert_eq!(written.html, None);
     }
 
     #[test]
@@ -4655,6 +4700,8 @@ mod content_batch_tests {
         .unwrap();
         assert_eq!(content.text_body.as_deref(), Some("Your order."));
         assert_eq!(content.calendar_parts, [ticket]);
+        // Its body shows no message, and is as it was written.
+        assert_eq!(content.written, None);
     }
 
     #[test]
@@ -5841,11 +5888,12 @@ fn decode_selective_content(
     let text_body = (!plain.is_empty())
         .then(|| plain.join("\n\n"))
         .or_else(|| html_body.as_deref().map(crate::mime::html_to_text));
-    let (text_body, html_body) = crate::mime::with_messages(
-        text_body,
-        html_body,
-        &crate::mime::planned_messages(&item.plan.messages, shown),
-    );
+    let messages = crate::mime::planned_messages(&item.plan.messages, shown);
+    let written = (!messages.is_empty()).then(|| crate::mime::WrittenBody {
+        text: text_body.clone(),
+        html: html_body.clone(),
+    });
+    let (text_body, html_body) = crate::mime::with_messages(text_body, html_body, &messages);
     let snippet = crate::mime::make_body_snippet(text_body.as_deref(), html_body.as_deref());
     Ok(DecodedSelectiveContent {
         message_id: item.message_id,
@@ -5853,6 +5901,7 @@ fn decode_selective_content(
         plan: item.plan,
         text_body,
         html_body,
+        written,
         calendar_parts,
         snippet,
     })
@@ -6131,6 +6180,9 @@ async fn persist_selective_batch(
                     content.plan.has_file_attachments(),
                     Some(&content.snippet),
                 )?;
+                if let Some(written) = &content.written {
+                    repo::messages::store_written_body(&tx, message_id, written)?;
+                }
                 repo::search::index_message(&tx, message_id)?;
                 let _ = repo::sync_failures::clear_content(&tx, message_id);
                 // Rules that waited for this body go on (#238).
