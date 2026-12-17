@@ -249,7 +249,13 @@ pub(super) fn plan(
         .enumerate()
         .filter_map(|(at, filter)| id_of(filter).map(|id| (id.to_owned(), at)))
         .collect::<HashMap<_, _>>();
-    state.doomed.retain(|id| index.contains_key(id));
+    // The app never deletes an item that the server marks read-only (2.3):
+    // such an item is no longer doomed, and stays as it is.
+    state.doomed.retain(|id| {
+        index
+            .get(id)
+            .is_some_and(|at| side.locked(&listed[*at]).is_none())
+    });
 
     let rules = repo::rules::list(conn)?;
     let by_id = rules
@@ -339,7 +345,12 @@ pub(super) fn plan(
             .get(&link.server_id)
             .copied()
             .or_else(|| paired.get(&at).copied());
-        let server_changed = server.is_some_and(|server| canonical[server] != link.server);
+        // The canonical form leaves out the read-only marks: an item that
+        // the server marked read-only goes to the read-only arm below also
+        // when the rest of it is the same.
+        let server_changed = server.is_some_and(|server| {
+            canonical[server] != link.server || side.locked(&listed[server]).is_some()
+        });
         let rule = rule_of(&link);
         let local_changed = local_changed(&link);
         let fate = fate(&link);

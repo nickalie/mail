@@ -92,6 +92,9 @@ impl Outlook {
                     (200, rule.clone())
                 }
                 ("DELETE", _) if id.is_some() => {
+                    if refuse(&json!(id.unwrap())) {
+                        return bad;
+                    }
                     rules.retain(|rule| rule["id"] != id.unwrap());
                     (204, json!(null))
                 }
@@ -126,7 +129,8 @@ impl Outlook {
         }
     }
 
-    /// Refuses the changes to rule `id`, or a new rule with name `id`.
+    /// Refuses the changes to rule `id` and its delete, or a new rule with
+    /// name `id`.
     fn refuse(&self, id: &str) {
         self.refused.lock().unwrap().push(id.into());
     }
@@ -971,6 +975,84 @@ async fn a_refused_change_keeps_the_rule_here_and_the_other_writes_go_on() {
     outlook.take_all();
     sync(&core).await;
     assert_eq!(outlook.rule(a_item).unwrap()["displayName"], "A2");
+}
+
+#[tokio::test]
+async fn a_refused_delete_lets_the_other_writes_go_on_and_a_read_only_rule_stays() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    let mark =
+        |name: &str, address: &str| rule(name, vec![from(address)], vec![RuleAction::MarkRead]);
+    let a = put(&core, mark("A", "a@shop.example")).await;
+    let b = put(&core, mark("B", "b@shop.example")).await;
+    sync(&core).await;
+    let (a_item, b_item) = ("R0", "R1");
+    core.db
+        .write(move |conn| repo::rules::delete(conn, a.id))
+        .await
+        .unwrap();
+    put(
+        &core,
+        MailRule {
+            name: "B2".into(),
+            ..b
+        },
+    )
+    .await;
+    outlook.refuse(a_item);
+    let checked = sync(&core).await;
+    assert_eq!(checked.state, ServerRulesState::Runs);
+    assert!(outlook.rule(a_item).is_some());
+    assert_eq!(outlook.rule(b_item).unwrap()["displayName"], "B2");
+    assert_eq!(state(&core).await.unwrap().doomed, vec![a_item.to_owned()]);
+    // Outlook marks the item read-only: the app no longer deletes it.
+    outlook.change(a_item, |item| item["isReadOnly"] = json!(true));
+    outlook.take_all();
+    let from = outlook.count();
+    sync(&core).await;
+    assert!(outlook.writes_since(from).is_empty());
+    let state = state(&core).await.unwrap();
+    assert!(state.doomed.is_empty());
+    assert!(state.read_only.iter().any(|item| item.server_id == a_item));
+}
+
+#[tokio::test]
+async fn a_linked_rule_that_outlook_marks_read_only_gets_no_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let (core, news) = synced(&directory, &outlook).await;
+    let item = link_of(&core, news.id).await.unwrap().server_id;
+    // Only the mark changes, as when Outlook on the desktop adds a
+    // condition that only it knows.
+    outlook.change(&item, |rule| rule["isReadOnly"] = json!(true));
+    let before = outlook.rule(&item).unwrap();
+    put(
+        &core,
+        MailRule {
+            name: "News2".into(),
+            ..news.clone()
+        },
+    )
+    .await;
+    let from = outlook.count();
+    sync(&core).await;
+    // The edit here gets an inbox rule of its own.
+    assert!(
+        outlook
+            .writes_since(from)
+            .iter()
+            .all(|(method, id, _)| method == "POST" && *id != item)
+    );
+    assert_eq!(outlook.rule(&item).unwrap(), before);
+    let state = state(&core).await.unwrap();
+    assert!(
+        state
+            .read_only
+            .iter()
+            .any(|read_only| read_only.server_id == item)
+    );
+    assert_ne!(link_of(&core, news.id).await.unwrap().server_id, item);
 }
 
 #[tokio::test]

@@ -466,15 +466,24 @@ fn read_only(why: RuleHereWhy) -> ReadOnlyWhy {
     }
 }
 
+/// Why Outlook lets no app change `item`, an inbox rule as Graph lists it,
+/// if it does so. [`canonical`] leaves out these marks.
+pub fn locked(item: &Value) -> Option<ReadOnlyWhy> {
+    if item["isReadOnly"] == true {
+        Some(ReadOnlyWhy::Locked)
+    } else if item["hasError"] == true {
+        Some(ReadOnlyWhy::Error)
+    } else {
+        None
+    }
+}
+
 /// `item`, an inbox rule as Graph lists it, as a rule of the context's
 /// account, or why it stays on Outlook as it is. It becomes a rule only when
 /// the rule renders back to the same canonical inbox rule.
 pub fn parse(item: &Value, context: &Context) -> std::result::Result<MailRule, ReadOnlyWhy> {
-    if item["isReadOnly"] == true {
-        return Err(ReadOnlyWhy::Locked);
-    }
-    if item["hasError"] == true {
-        return Err(ReadOnlyWhy::Error);
+    if let Some(why) = locked(item) {
+        return Err(why);
     }
     let canonical = canonical(item, context);
     let empty = Map::new();

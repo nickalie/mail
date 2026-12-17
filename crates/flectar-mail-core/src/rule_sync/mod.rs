@@ -211,6 +211,15 @@ impl Side {
         }
     }
 
+    /// Why the server lets no app change `item`, if it does so: Outlook
+    /// marks such rules. Gmail filters have no such mark.
+    fn locked(&self, item: &Value) -> Option<ReadOnlyWhy> {
+        match self {
+            Self::Gmail(_) => None,
+            Self::Outlook(_) => outlook::locked(item),
+        }
+    }
+
     fn parse(&self, item: &Value) -> std::result::Result<MailRule, ReadOnlyWhy> {
         match self {
             Self::Gmail(context) => gmail::parse(item, context),
@@ -248,11 +257,22 @@ impl Server<'_> {
         }
     }
 
-    /// Deletes item `id`, which may be gone already.
-    async fn delete(&self, id: &str) -> Result<()> {
-        match self {
-            Self::Gmail(filters) => filters.delete(id).await,
-            Self::Outlook(graph) => graph.delete_rule(id).await,
+    /// Deletes item `id`, which may be gone already, and tells what the
+    /// server did.
+    async fn delete(&self, id: &str) -> Result<Updated> {
+        let graph = match self {
+            Self::Gmail(filters) => return filters.delete(id).await.map(|()| Updated::Done),
+            Self::Outlook(graph) => graph,
+        };
+        match graph.delete_rule(id).await {
+            Ok(()) => Ok(Updated::Done),
+            // Outlook refuses the delete. The item stays doomed, so the next
+            // pass tries again, and the writes after this one go on.
+            Err(CoreError::Other(refused)) => {
+                tracing::warn!(%refused, "Outlook refused to delete an inbox rule");
+                Ok(Updated::Refused)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -306,10 +326,10 @@ impl Server<'_> {
     }
 }
 
-/// What the server did with a change to an item.
+/// What the server did with a change to an item, or with its delete.
 enum Updated {
     Done,
-    /// The item is gone.
+    /// The item is gone. A delete gives `Done` for it.
     Gone,
     /// The server refused the change, and the item stays as it was.
     Refused,
@@ -565,8 +585,9 @@ async fn write(
                     break;
                 }
                 done += 1;
-                server.delete(&id).await?;
-                state.doomed.retain(|doomed| *doomed != id);
+                if !matches!(server.delete(&id).await?, Updated::Refused) {
+                    state.doomed.retain(|doomed| *doomed != id);
+                }
             }
             Write::Update {
                 rule_id,
@@ -680,8 +701,9 @@ async fn write(
                 if let Some(old) = replaced {
                     state.doomed.push(old.clone());
                     save(ctx, account_id, state).await?;
-                    server.delete(&old).await?;
-                    state.doomed.retain(|doomed| *doomed != old);
+                    if !matches!(server.delete(&old).await?, Updated::Refused) {
+                        state.doomed.retain(|doomed| *doomed != old);
+                    }
                 }
             }
         }
