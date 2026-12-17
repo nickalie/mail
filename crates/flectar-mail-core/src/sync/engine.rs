@@ -287,6 +287,12 @@ impl AccountHandle {
         primary_woken || sender_woken
     }
 
+    /// Whether `other` is a handle of this same worker.
+    #[cfg(test)]
+    pub(crate) fn same_worker(&self, other: &AccountHandle) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
     /// Stop every worker owned by this account immediately. This is used when
     /// credentials or the remote account identity change, so an old in-flight
     /// worker cannot commit data from the previous server after replacement.
