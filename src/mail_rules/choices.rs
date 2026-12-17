@@ -1112,6 +1112,7 @@ mod tests {
             "words"
         );
         assert_eq!(at(&gmail, RuleField::From, (RuleOp::Is, false)), "");
+        assert_eq!(at(&gmail, RuleField::ToOrCc, (RuleOp::Is, false)), "bcc");
         assert_eq!(
             at(&gmail, RuleField::ToOrCc, (RuleOp::Contains, false)),
             "bcc"

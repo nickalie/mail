@@ -152,6 +152,29 @@ fn an_open_editor_follows_its_rule_until_the_user_edits_it() {
     assert!(ui.get_editing());
 }
 
+#[test]
+fn an_open_editor_shows_where_its_rule_runs_after_a_pass() {
+    let (app, _runtime, _dir) = installed();
+    let ui = app.global::<MailRules>();
+    let rule = MailRule {
+        account_id: Some(1),
+        ..rule("Shop")
+    };
+    with_controller(|controller| {
+        *controller.rules.borrow_mut() = vec![rule.clone()];
+        controller.show(&app, two_accounts(), Some(rule.clone()));
+    });
+    assert_ne!(ui.get_place(), "gmail");
+    // The pass links the rule to Gmail, and changes nothing else.
+    with_controller(|controller| {
+        *controller.syncs.borrow_mut() = gmail_syncs();
+        controller.follow(&app, two_accounts());
+    });
+    assert!(ui.get_editing());
+    assert_eq!(ui.get_place(), "gmail");
+    assert_eq!(ui.get_place_sync(), "gmail");
+}
+
 fn account(
     id: i64,
     provider: Provider,

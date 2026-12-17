@@ -565,6 +565,26 @@ async fn an_edit_in_gmail_changes_the_rule_and_keeps_what_gmail_cant() {
         })
     );
     assert!(entry.activity.undoable);
+    // A change that a newer version wrote another way gives no Undo.
+    let id = entry.activity.id;
+    let replace = |value: String| {
+        core.db.write(move |conn| {
+            let old: String = conn.query_row(
+                "SELECT value FROM app_settings WHERE key = 'agent-undo:' || ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE app_settings SET value = ?2 WHERE key = 'agent-undo:' || ?1",
+                rusqlite::params![id, value],
+            )?;
+            Ok(old)
+        })
+    };
+    let readable = replace("{\"newer\":true}".into()).await.unwrap();
+    assert!(!log(&core).await[0].activity.undoable);
+    replace(readable).await.unwrap();
+    assert!(log(&core).await[0].activity.undoable);
     // After the user changes the rule, the log gives no Undo, as undo would
     // find nothing to take back.
     core.save_mail_rule(MailRule {

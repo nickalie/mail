@@ -768,6 +768,8 @@ pub fn name(rule: &MailRule) -> String {
 /// What the editor tells under `condition` of a rule that syncs with
 /// Gmail, where Gmail matches a little differently. A comparison that
 /// Gmail can't do gets no note, as the rule then runs only on this device.
+/// The editor does not give the value, thus "is" on To or Cc keeps the Bcc
+/// note: it syncs for a whole address, the usual value.
 pub fn note(condition: &RuleCondition) -> Option<SyncNote> {
     match (condition.field, condition.op) {
         (_, RuleOp::Matches | RuleOp::StartsWith | RuleOp::EndsWith) => None,

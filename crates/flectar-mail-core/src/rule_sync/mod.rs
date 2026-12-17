@@ -893,12 +893,14 @@ impl Core {
                 repo::agent_activity::list_tool(conn, TOOL, limit, now)?
                     .into_iter()
                     .map(|mut activity| {
-                        // No Undo for a change that the user changed since.
-                        if activity.undoable
-                            && let Some(change) =
-                                repo::agent_activity::undoable(conn, activity.id, now)?.rule_change
-                        {
-                            activity.undoable = crate::agent_rules::can_take_back(conn, &change)?;
+                        // No Undo for a change that the user changed since,
+                        // or for one that this version can't read.
+                        if activity.undoable {
+                            let undo = repo::agent_activity::undoable(conn, activity.id, now)?;
+                            activity.undoable = match &undo.rule_change {
+                                Some(change) => crate::agent_rules::can_take_back(conn, change)?,
+                                None => !undo.is_empty(),
+                            };
                         }
                         let event = repo::agent_activity::note(conn, activity.id)?
                             .and_then(|note| serde_json::from_value(note).ok());
