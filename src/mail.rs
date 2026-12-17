@@ -3401,7 +3401,8 @@ impl CoreMailSource {
     }
 
     /// Sync the rules of `account_id`, or of each account for None, with
-    /// Gmail now, when the sync is on, so that the page shows the newest.
+    /// Gmail or Outlook now, when the sync is on, so that the page shows
+    /// the newest.
     pub async fn refresh_synced_rules(&self, account_id: Option<i64>) -> Result<(), String> {
         self.core
             .refresh_synced_rules(account_id)

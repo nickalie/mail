@@ -73,6 +73,8 @@ fn link(rule_id: i64, digest: String) -> Link {
         local: Local::default(),
         origin: Origin::App,
         synced_at: 1,
+        sequence: None,
+        moving: None,
     }
 }
 

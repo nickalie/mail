@@ -83,6 +83,29 @@ pub(super) fn id_of(filter: &Value) -> Option<&str> {
     filter.get("id").and_then(Value::as_str)
 }
 
+/// The place of each item of `listed` that stays, by its index there, in
+/// the order that the server runs them: by Outlook's `sequence`. A Gmail
+/// filter has none, so the filters keep the order of the list.
+fn run_places(listed: &[Value], doomed: &[String]) -> HashMap<usize, usize> {
+    let mut running = listed
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| id_of(item).is_some_and(|id| !doomed.iter().any(|d| d == id)))
+        .map(|(at, item)| {
+            (
+                item.get("sequence").and_then(Value::as_i64).unwrap_or(0),
+                at,
+            )
+        })
+        .collect::<Vec<_>>();
+    running.sort_unstable();
+    running
+        .into_iter()
+        .enumerate()
+        .map(|(place, (_, at))| (at, place))
+        .collect()
+}
+
 /// When each rule of account `account_id` last changed on this device.
 fn updated(conn: &Connection, account_id: i64) -> Result<HashMap<i64, i64>> {
     let mut statement =
@@ -573,6 +596,7 @@ pub(super) fn plan(
     let (mut from_server, mut same, mut from_device) = (0, 0, 0);
     // The new names of the Outlook rules of the one-way push.
     let mut renames = Vec::new();
+    let run_places = run_places(listed, &state.doomed);
     state.read_only.clear();
     for at in unknown {
         let Some(server_id) = id_of(&listed[at]) else {
@@ -661,7 +685,7 @@ pub(super) fn plan(
                 server_id: server_id.to_owned(),
                 item: listed[at].clone(),
                 why,
-                place: at,
+                place: run_places.get(&at).copied().unwrap_or(at),
             }),
         }
     }

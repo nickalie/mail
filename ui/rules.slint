@@ -45,7 +45,8 @@ export struct RuleSyncEntry {
     id: int,
     // "changed", "deleted", "added", "local-newer", "server-newer",
     // "kept-here", "changed-then-deleted", "now-read-only", "removed",
-    // "merged", or "" for one this version can't tell.
+    // "merged", "reordered", "order-local-newer", "move-refused", or "" for
+    // one this version can't tell.
     kind: string,
     // "Gmail" or "Outlook".
     provider: string,
@@ -278,6 +279,9 @@ export global MailRules {
             : entry.kind == "now-read-only" ? @tr("{} changed the rule “{}” into one that Flectar Mail can't edit. It still runs there.", entry.provider, entry.name)
             : entry.kind == "removed" ? @tr("The rule “{}” was removed from {}, as it can't run it now. It runs on this device.", entry.name, entry.provider)
             : entry.kind == "merged" ? @tr("Synced the rules with {} for {}: {} from {}, {} from this device, {} the same on both.", entry.provider, entry.account, entry.from-server, entry.provider, entry.from-device, entry.same)
+            : entry.kind == "reordered" ? @tr("{} changed the order of the rules. The rules on this device took the new order.", entry.provider)
+            : entry.kind == "order-local-newer" ? @tr("{} changed the order of the rules too. The order on this device was newer.", entry.provider)
+            : entry.kind == "move-refused" ? @tr("The rules went back to their order in {}. The move needs a new place for the rule “{}”, which Flectar Mail can't edit.", entry.provider, entry.name)
             : @tr("{} changed the rules.", entry.provider);
     }
 }

@@ -151,7 +151,8 @@ pub struct ReadOnlyItem {
     /// Outlook's name of the item. Empty for a Gmail filter, which has none.
     pub name: String,
     pub why: ReadOnlyWhy,
-    /// Its place among the server's items, from 0.
+    /// Its place, from 0, among the server's items that stay, in the order
+    /// that the server runs them.
     pub place: usize,
     /// What it tests, then what it does.
     pub lines: Vec<ItemLine>,

@@ -92,7 +92,8 @@ pub struct ReadOnly {
     /// The item as the server gave it.
     pub item: Value,
     pub why: ReadOnlyWhy,
-    /// Its place among the server's items, from 0.
+    /// Its place, from 0, among the server's items that stay (not doomed),
+    /// in the order that the server runs them.
     pub place: usize,
 }
 

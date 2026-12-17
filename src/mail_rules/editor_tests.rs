@@ -381,6 +381,8 @@ fn the_switch_of_a_rule_follows_the_question_and_the_rule() {
                 local: Local::default(),
                 origin: Origin::App,
                 synced_at: 1,
+                sequence: None,
+                moving: None,
             });
             state.read_only.push(ReadOnly {
                 server_id: "F2".into(),

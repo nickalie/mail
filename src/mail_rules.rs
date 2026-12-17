@@ -829,9 +829,9 @@ impl Controller {
         app.global::<MailRules>().set_moves(moves);
     }
 
-    /// Syncs the rules with Gmail now, for account `account_id` or each, so
-    /// that the page and the editor show the newest. The page follows as
-    /// the rules change.
+    /// Syncs the rules with Gmail or Outlook now, for account `account_id`
+    /// or each, so that the page and the editor show the newest. The page
+    /// follows as the rules change.
     fn sync_now(&self, account_id: Option<i64>) {
         let Some(core) = self.core() else {
             return;

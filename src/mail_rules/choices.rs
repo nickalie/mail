@@ -506,6 +506,9 @@ pub(super) fn event_parts(event: Option<&SyncEvent>) -> (&'static str, String, [
             same,
             ..
         } => ("merged", String::new(), [*from_server, *from_device, *same]),
+        SyncEvent::Reordered { .. } => ("reordered", String::new(), [0; 3]),
+        SyncEvent::OrderLocalNewer { .. } => ("order-local-newer", String::new(), [0; 3]),
+        SyncEvent::MoveRefused { name } => ("move-refused", name.clone(), [0; 3]),
     }
 }
 
@@ -1165,6 +1168,22 @@ mod tests {
                 same: 1,
             })),
             ("merged", String::new(), [2, 1, 1])
+        );
+        // The changes of Outlook's order.
+        let email = || "ana@example.com".to_owned();
+        assert_eq!(
+            event_parts(Some(&SyncEvent::Reordered { email: email() })),
+            ("reordered", String::new(), [0; 3])
+        );
+        assert_eq!(
+            event_parts(Some(&SyncEvent::OrderLocalNewer { email: email() })),
+            ("order-local-newer", String::new(), [0; 3])
+        );
+        assert_eq!(
+            event_parts(Some(&SyncEvent::MoveRefused {
+                name: "Boss".into()
+            })),
+            ("move-refused", "Boss".to_owned(), [0; 3])
         );
         assert_eq!(event_parts(None), ("", String::new(), [0; 3]));
     }

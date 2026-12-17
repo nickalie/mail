@@ -665,6 +665,30 @@ async fn a_move_here_changes_the_places_of_synced_rules_alone() {
 }
 
 #[tokio::test]
+async fn a_read_only_rule_keeps_the_place_where_outlook_runs_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    // Graph lists the rule that forwards first, but Outlook runs it last.
+    outlook.add(forward(3));
+    outlook.add(inbox_rule("Y", "Y", 1, "y@shop.example"));
+    outlook.add(inbox_rule("X", "X", 2, "x@shop.example"));
+    sync(&core).await;
+    let place = async || state(&core).await.unwrap().read_only[0].place;
+    assert_eq!(place().await, 2);
+    // Outlook refuses the delete of Y. The doomed item has no place.
+    let y = rules(&core).await[0].id;
+    core.db
+        .write(move |conn| repo::rules::delete(conn, y))
+        .await
+        .unwrap();
+    outlook.refuse("Y");
+    sync(&core).await;
+    assert_eq!(state(&core).await.unwrap().doomed, vec!["Y".to_owned()]);
+    assert_eq!(place().await, 1);
+}
+
+#[tokio::test]
 async fn a_move_that_needs_a_read_only_rule_to_move_goes_back() {
     // O4: Y and X have one place, just before the rule that forwards, so X
     // can't come after Y without a move of that rule.

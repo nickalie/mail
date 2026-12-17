@@ -14368,6 +14368,23 @@ msgid ""
 msgstr ""
 
 #: ui/rules.slint
+msgid ""
+"{} changed the order of the rules. The rules on this device took the new "
+"order."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"{} changed the order of the rules too. The order on this device was newer."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"The rules went back to their order in {}. The move needs a new place for the "
+"rule “{}”, which Flectar Mail can't edit."
+msgstr ""
+
+#: ui/rules.slint
 msgid "{} changed the rules."
 msgstr ""
 
