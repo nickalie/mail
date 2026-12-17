@@ -3,6 +3,11 @@
 //! conversation and after a sync, and another draft of the agent stays. The
 //! calls are those that the agent tools `create_draft`, `read_message` and
 //! `send_draft` make.
+//!
+//! Nothing runs at the same time in this test. It does not test the thread
+//! lock of the Gmail reader, and it also passes without that lock. It is a
+//! guard that the lock does not stop the delete of a draft that Gmail does
+//! not have any more.
 //! This file keeps to one test, as `support/gmail.rs` explains.
 #![cfg(all(desktop, unix, not(target_vendor = "apple")))]
 

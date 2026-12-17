@@ -1,6 +1,12 @@
 //! An agent writes a new draft, not a reply, while a pass of the sync runs,
 //! against a local Gmail server. The calls are those that the agent tools
 //! `create_draft`, `read_message` and `send_draft` make.
+//!
+//! This test does not race the thread lock of the Gmail reader. The sync
+//! actor runs the pass and the upload of the draft one after the other. Thus
+//! the draft row has no Gmail message while the pass is held, and the pass
+//! must keep that row. The test also passes without the thread lock; it is a
+//! guard against a regression, and `gmail_reply_draft_read` tests the lock.
 //! This file keeps to one test, as `support/gmail.rs` explains.
 #![cfg(all(desktop, unix, not(target_vendor = "apple")))]
 
@@ -46,7 +52,7 @@ fn a_new_draft_stays_while_a_sync_pass_runs() {
         sync(&core).await;
 
         // New mail comes, and the next pass of the sync reads its
-        // conversation. Gmail is slow to answer.
+        // conversation. Gmail is slow to answer, and the test holds the answer.
         let news = "Subject: news\r\nFrom: ann@mail.example\r\n\
                     Message-ID: <news@mail.example>\r\n\r\nThe plan changed.";
         let release = Arc::new(tokio::sync::Notify::new());
@@ -92,12 +98,9 @@ fn a_new_draft_stays_while_a_sync_pass_runs() {
                 .await
                 .unwrap();
 
-            // The draft goes to Gmail as soon as it can. Then Gmail answers
-            // the pass of the sync.
-            let uploaded = wait_for(Duration::from_secs(2), async || {
-                gmail_message(&core, draft).await.is_some()
-            });
-            uploaded.await;
+            // The actor uploads the draft only after the pass. Thus the draft
+            // has no Gmail message while Gmail holds the answer of the pass.
+            assert!(gmail_message(&core, draft).await.is_none());
             release.notify_one();
             draft
         };
