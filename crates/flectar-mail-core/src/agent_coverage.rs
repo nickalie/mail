@@ -146,8 +146,13 @@ fn coverage(
                 )?;
                 let mut waits = false;
                 for folder in &synced {
-                    // A message that did not download is tried again.
-                    waits |= !folder.backfill_done || failed.exists(params![folder.id])?;
+                    // New mail up to UIDNEXT is still to read, or a message
+                    // that did not download is tried again.
+                    waits |= !folder.backfill_done
+                        || folder
+                            .uidnext
+                            .is_some_and(|next| folder.last_seen_uid.saturating_add(1) < next)
+                        || failed.exists(params![folder.id])?;
                 }
                 waits
             }
@@ -263,6 +268,11 @@ mod tests {
                 "imap",
                 "UPDATE folders SET backfill_done = 0",
                 "UPDATE folders SET backfill_done = 1",
+            ),
+            (
+                "imap",
+                "UPDATE folders SET uidnext = 20, last_seen_uid = 9",
+                "UPDATE folders SET last_seen_uid = 19",
             ),
             (
                 "imap",

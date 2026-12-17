@@ -2270,9 +2270,6 @@ async fn run_cycle(
     }
 
     let mut left_inbox = false;
-    // A folder with more new mail than one pass fetches reads on at once, so
-    // the account does not show as idle with mail still to come.
-    let mut forward_remaining = false;
     let mut refused = Vec::new();
     // The folders the server turned down before, which show what it said
     // until a sync of them goes through (#979).
@@ -2305,8 +2302,7 @@ async fn run_cycle(
         )
         .await
         {
-            Ok(more) => {
-                forward_remaining |= more;
+            Ok(_) => {
                 listing.refused_but_listed.remove(&folder.id);
                 if refusals.remove(&folder.id).is_some() {
                     note_refusal(ctx, account_id, folder.id, None).await?;
@@ -2380,7 +2376,7 @@ async fn run_cycle(
         .write(move |conn| repo::actions::gc(conn, now_ms() - 7 * 24 * 3600 * 1000))
         .await;
 
-    Ok(listed_new || forward_remaining)
+    Ok(listed_new)
 }
 
 /// Notes on a folder what the server said when it turned down its sync, or
@@ -2934,11 +2930,17 @@ async fn sync_folder(
             // The exact UID batch was scanned successfully. Advance even when
             // messages disappeared between SEARCH and FETCH, or every row was
             // already present; parse failures and the messages a cut-short
-            // FETCH left out are persisted for retry.
+            // FETCH left out are persisted for retry. When SEARCH had no more
+            // UIDs, the folder is read up to UIDNEXT, past expunged UIDs at
+            // the top: agents are told it is complete only then.
+            let read_through = match selected_high {
+                Some(high) if !forward_remaining => scanned_through.max(high),
+                _ => scanned_through,
+            };
             let fid = fresh_folder.id;
             ctx.db
                 .write(move |conn| {
-                    repo::folders::set_last_seen_uid(conn, fid, i64::from(scanned_through))
+                    repo::folders::set_last_seen_uid(conn, fid, i64::from(read_through))
                 })
                 .await?;
             if let Some(closed) = closed {

@@ -1657,6 +1657,42 @@ async fn a_header_fetch_the_server_turns_down_skips_no_mail() {
     server.await.unwrap();
 }
 
+/// A pass that reads all new mail records the folder as read up to UIDNEXT,
+/// also when the newest UIDs are gone. Agents are told that the folder is
+/// complete only then.
+#[tokio::test]
+async fn a_folder_read_to_its_end_is_seen_up_to_uidnext() {
+    let (port, _commands, server) = cutting_short_server("43 44", |set, tag| {
+        assert_eq!(set, "43:44");
+        format!(
+            "{}{}{tag} OK fetched\r\n",
+            header_reply(1, 43),
+            header_reply(2, 44)
+        )
+    })
+    .await;
+    let (_dir, ctx, config, folder) = deleted_mail_context(port).await;
+    let folder = seen_through(&ctx, folder.id, 42).await;
+    let mut session = connect(&ctx, &config).await.unwrap();
+    let (hist_tx, _hist_rx) = mpsc::channel(1);
+
+    let synced = sync_folder(
+        &ctx,
+        &config,
+        &mut session,
+        &folder,
+        NO_CHECK,
+        &hist_tx,
+        &mut None,
+    )
+    .await;
+    assert!(matches!(synced, Ok(false)), "{synced:?}");
+    assert_eq!(stored_uids(&ctx, folder.id).await, [43, 44]);
+    assert_eq!(last_seen(&ctx, folder.id).await, 45);
+    imap::logout(session).await;
+    server.await.unwrap();
+}
+
 /// Dovecot closes the session over a message it can't read rather than
 /// answer NO. The headers it sent before stay, and the messages it left out
 /// wait in the ledger as for a NO, so a message that does this every time
@@ -2316,102 +2352,6 @@ async fn list_status_opens_only_the_folders_that_changed() {
         })
         .await
         .unwrap();
-}
-
-/// A folder other than the Inbox with more new mail than one pass fetches
-/// has the cycle read on at once, as the Inbox does. The account then does
-/// not show as idle while mail is still to come. The next pass opens the
-/// folder also when its counts are as at the last sync: here as many
-/// messages expired as arrived.
-#[tokio::test]
-async fn a_folder_with_more_new_mail_than_a_pass_fetches_reads_on_at_once() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = serve(listener, Arc::default(), |command, fields| {
-        let tag = fields[0];
-        match (fields[1], fields.get(2).copied()) {
-            ("LOGIN", _) => format!("{tag} OK logged in\r\n"),
-            ("CAPABILITY", _) => {
-                format!("* CAPABILITY IMAP4rev1 IDLE LIST-STATUS\r\n{tag} OK capability\r\n")
-            }
-            ("LIST", _) => format!(
-                "* LIST () \"/\" INBOX\r\n\
-                 * STATUS INBOX (MESSAGES 3 UIDNEXT 10 UNSEEN 0 UIDVALIDITY 7)\r\n\
-                 * LIST () \"/\" Lists\r\n\
-                 * STATUS Lists (MESSAGES 50 UIDNEXT 252 UNSEEN 0 UIDVALIDITY 7)\r\n\
-                 {tag} OK list completed\r\n"
-            ),
-            ("SELECT", _) => {
-                let (exists, uid_next) = if command.contains("Lists") {
-                    (251, 252)
-                } else {
-                    (3, 10)
-                };
-                format!(
-                    "* {exists} EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n\
-                     * OK [UIDNEXT {uid_next}] next\r\n{tag} OK [READ-WRITE] selected\r\n"
-                )
-            }
-            ("UID", Some("SEARCH")) => {
-                let uids = (51..=251).map(|uid| uid.to_string()).collect::<Vec<_>>();
-                format!("* SEARCH {}\r\n{tag} OK search\r\n", uids.join(" "))
-            }
-            ("UID", Some("FETCH")) => {
-                let mut reply = String::new();
-                for part in fields[3].split(',') {
-                    let (first, last) = part.split_once(':').unwrap_or((part, part));
-                    // Only the new mail of Lists has headers to send.
-                    for uid in first.parse::<u32>().unwrap().max(51)..=last.parse().unwrap() {
-                        reply.push_str(&header_reply(uid - 50, uid));
-                    }
-                }
-                format!("{reply}{tag} OK fetched\r\n")
-            }
-            _ => panic!("unexpected command {command:?}"),
-        }
-    });
-
-    let (_dir, ctx, config, inbox) = deleted_mail_context(port).await;
-    let account_id = config.id;
-    let inbox_id = inbox.id;
-    let lists_id = ctx
-        .db
-        .write(move |conn| {
-            repo::folders::set_uid_state(conn, inbox_id, Some(7), Some(10), None)?;
-            repo::folders::set_last_seen_uid(conn, inbox_id, 9)?;
-            synced_folder(conn, account_id, "Lists", 51, 50, 0)
-        })
-        .await
-        .unwrap();
-
-    let mut session = connect(&ctx, &config).await.unwrap();
-    let (hist_tx, _hist_rx) = mpsc::channel(1);
-    let cycle = |immediate_follow_up| CycleMode {
-        cycle: 1,
-        foreground_only: false,
-        immediate_follow_up,
-        list_status: true,
-        inbox_pushed: PushedChanges::default(),
-        folders: FolderSync::default(),
-    };
-    let mut listing = listed_now();
-    for (immediate_follow_up, reads_on, seen) in [(false, true, 250), (true, false, 251)] {
-        let remaining = run_cycle(
-            &ctx,
-            &config,
-            &mut session,
-            &hist_tx,
-            &mut None,
-            &mut listing,
-            cycle(immediate_follow_up),
-        )
-        .await
-        .unwrap();
-        assert_eq!(remaining, reads_on);
-        assert_eq!(last_seen(&ctx, lists_id).await, seen);
-    }
-    imap::logout(session).await;
-    server.await.unwrap();
 }
 
 /// A folder list read just now, so a cycle doesn't read it again.
