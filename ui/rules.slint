@@ -19,8 +19,12 @@ export struct RuleRow {
     // waits to go there, or "app" when it stays on this device. "" when no
     // server of its accounts runs rules.
     place: string,
-    // "gmail" or "outlook": the rule syncs with that server, or waits to.
-    // For a locked row, the server that keeps the item.
+    // The first or the last of the rules, which can't move further up or
+    // down. Locked rows don't count.
+    first: bool,
+    last: bool,
+    // For a locked row, the server that keeps the item: "gmail" or
+    // "outlook".
     sync: string,
     // A server item that rules can't express. The server keeps running it,
     // and only the server can change it. `id` is its place in the items

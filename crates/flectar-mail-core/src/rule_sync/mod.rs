@@ -557,6 +557,10 @@ async fn pass(ctx: &SyncCtx, config: &AccountConfig, server: Server<'_>) -> Resu
     .await;
     // What a write cut short did is in the state, which the next pass reads.
     save(ctx, account_id, &state).await?;
+    // Settings shows the links, the read-only filters and the log too. A
+    // pass can change them while the rules run where they did, and also when
+    // a write fails.
+    ctx.bus.emit(CoreEvent::ServerRulesChanged { account_id });
     written?;
     let checked = ctx
         .db

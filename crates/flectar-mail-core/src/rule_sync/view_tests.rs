@@ -91,6 +91,10 @@ fn rows_tell_what_syncs_what_waits_and_what_stays_here() {
         &conn,
         rule(Some(1), "Club", RuleOp::Contains, "club.example"),
     );
+    let refused = save(
+        &conn,
+        rule(Some(1), "Boss", RuleOp::Contains, "boss.example"),
+    );
     let pattern = save(&conn, rule(Some(1), "Codes", RuleOp::Matches, "^[0-9]+$"));
     let twin = save(
         &conn,
@@ -108,6 +112,7 @@ fn rows_tell_what_syncs_what_waits_and_what_stays_here() {
     state.links = vec![
         link(synced.id, gmail::digest(&synced)),
         link(edited.id, "an older version".into()),
+        link(refused.id, "an older version".into()),
     ];
     state.read_only.push(ReadOnly {
         server_id: "F9".into(),
@@ -121,17 +126,24 @@ fn rows_tell_what_syncs_what_waits_and_what_stays_here() {
         place: 4,
     });
     state::write(&conn, 1, &state).unwrap();
-    // The last pass found that Gmail has the twin's filter for News.
+    // The last pass found that Gmail has the twin's filter for News, and
+    // that Gmail refuses the new filter for Boss.
     repo::server_rules::store(
         &conn,
         &ServerRules {
             account_id: 1,
             state: ServerRulesState::Runs,
             on_server: vec![synced.id],
-            here: vec![RuleHere {
-                rule_id: twin.id,
-                why: RuleHereWhy::Twin,
-            }],
+            here: vec![
+                RuleHere {
+                    rule_id: twin.id,
+                    why: RuleHereWhy::Twin,
+                },
+                RuleHere {
+                    rule_id: refused.id,
+                    why: RuleHereWhy::Unsupported,
+                },
+            ],
             checked_at: 1,
         },
         None,
@@ -154,8 +166,10 @@ fn rows_tell_what_syncs_what_waits_and_what_stays_here() {
             .map(|rule| rule.place)
     };
     assert_eq!(place_of(synced.id), Some(SyncPlace::Synced));
-    assert_eq!(place_of(edited.id), Some(SyncPlace::Waiting));
-    assert_eq!(place_of(new.id), Some(SyncPlace::Waiting));
+    assert_eq!(place_of(edited.id), Some(SyncPlace::Changed));
+    // Gmail still runs the filter from before the edit that it refused.
+    assert_eq!(place_of(refused.id), Some(SyncPlace::Changed));
+    assert_eq!(place_of(new.id), Some(SyncPlace::New));
     assert_eq!(
         place_of(pattern.id),
         Some(SyncPlace::Here(RuleHereWhy::Pattern))
@@ -207,9 +221,18 @@ fn a_state_of_another_address_shows_nothing_synced() {
     switch(&conn, true, true);
     let views = views(&conn).unwrap();
     assert_eq!(views.len(), 2, "both accounts sync");
-    assert_eq!(views[0].rules[0].place, SyncPlace::Waiting);
+    assert_eq!(views[0].rules[0].place, SyncPlace::New);
     assert!(views[0].read_only.is_empty());
     assert_eq!(views[1].provider, SyncProvider::Outlook);
+    // A work account, until its sign-in tells a personal one.
+    assert!(!views[1].personal_microsoft);
+    conn.execute(
+        "UPDATE accounts SET settings_json =
+           json_set(settings_json, '$.microsoftTenant', ?1) WHERE id = 2",
+        params![crate::models::PERSONAL_MICROSOFT_TENANT],
+    )
+    .unwrap();
+    assert!(super::views(&conn).unwrap()[1].personal_microsoft);
 }
 
 #[test]
@@ -232,7 +255,10 @@ fn outlook_rules_read_in_plain_parts() {
                 "senderContains": ["shop.example", "store.example"],
                 "withinSizeRange": { "minimumSize": 101, "maximumSize": 2_147_483_647 },
             },
-            "exceptions": { "subjectContains": ["Receipt"] },
+            "exceptions": {
+                "subjectContains": ["Receipt"],
+                "withinSizeRange": { "minimumSize": 101, "maximumSize": 499 },
+            },
             "actions": {
                 "stopProcessingRules": true,
                 "forwardTo": [{ "emailAddress": { "address": "kim@example.org" } }],
@@ -263,6 +289,8 @@ fn outlook_rules_read_in_plain_parts() {
             ("larger", "100", false),
             ("condition", "importance", false),
             ("subject", "Receipt", true),
+            ("larger", "100", true),
+            ("smaller", "500", true),
             ("categories", "Orange", false),
             ("forward", "kim@example.org", false),
             ("mark-read", "", false),

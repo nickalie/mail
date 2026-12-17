@@ -13,7 +13,7 @@ use i_slint_core::item_tree::ItemRc;
 use i_slint_core::items::{AccessibleRole, ScrollBehavior};
 use i_slint_core::window::WindowInner;
 use slint::platform::{
-    Platform, WindowAdapter,
+    Key, Platform, WindowAdapter, WindowEvent,
     software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
 };
 use slint::{ComponentHandle, ModelRc, Rgb8Pixel, SharedString, VecModel};
@@ -111,6 +111,9 @@ fn rules_that_sync_show_where_they_are_and_what_changed() {
     let undone = Rc::new(RefCell::new(Vec::new()));
     let undo = undone.clone();
     rules.on_undo_sync(move |id| undo.borrow_mut().push(id));
+    let moves = Rc::new(RefCell::new(Vec::new()));
+    let moved = moves.clone();
+    rules.on_move(move |id, by| moved.borrow_mut().push((id, by)));
     let cancelled = Rc::new(RefCell::new(0));
     let cancel = cancelled.clone();
     rules.on_cancel_turn_off(move || *cancel.borrow_mut() += 1);
@@ -118,11 +121,15 @@ fn rules_that_sync_show_where_they_are_and_what_changed() {
     let mut locked = row(0, "From: sam@example.org", "", "gmail");
     locked.locked = true;
     rules.set_rows(ModelRc::new(VecModel::from(vec![
-        row(1, "Receipts", "gmail", "gmail"),
+        RuleRow {
+            first: true,
+            ..row(1, "Receipts", "gmail", "gmail")
+        },
         row(2, "Newsletters", "waiting", "gmail"),
         row(3, "Codes", "app", ""),
         RuleRow {
             account: "team@example.com".into(),
+            last: true,
             ..row(4, "Team", "server", "")
         },
         locked,
@@ -163,6 +170,17 @@ fn rules_that_sync_show_where_they_are_and_what_changed() {
     ] {
         assert!(shows(&app, caption), "no caption {caption:?}");
     }
+    // The ends of the rules move no further, also with a locked row below.
+    for button in [
+        "Move Receipts up",
+        "Move Receipts down",
+        "Move Team up",
+        "Move Team down",
+    ] {
+        all_labelled(&app, button, Some(AccessibleRole::Button))[0]
+            .accessible_action(&AccessibilityAction::Default);
+    }
+    assert_eq!(*moves.borrow(), [(1, 1), (4, -1)]);
     // The locked row has no switch and no Edit, but Details.
     assert!(all_labelled(&app, "From: sam@example.org", Some(AccessibleRole::Switch)).is_empty());
     assert!(all_labelled(&app, "Edit From: sam@example.org", None).is_empty());
@@ -326,5 +344,22 @@ fn rules_that_sync_show_where_they_are_and_what_changed() {
     draw();
     assert_eq!(*cancelled.borrow(), 1);
     assert!(!rules.get_turn_off_open());
+
+    // Escape closes Details, and then Settings.
+    let escape = || {
+        let text = SharedString::from(Key::Escape);
+        app.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        app.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        draw();
+    };
+    rules.set_details_open(true);
+    draw();
+    escape();
+    assert!(!rules.get_details_open());
+    assert_eq!(app.get_active_view(), "settings");
+    escape();
+    assert_ne!(app.get_active_view(), "settings");
     app.hide().unwrap();
 }

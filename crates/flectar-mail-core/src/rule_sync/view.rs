@@ -17,10 +17,22 @@ use serde_json::Value;
 pub enum SyncPlace {
     /// The server has the rule as it is here.
     Synced,
-    /// The rule can sync, but a change of it is not on the server yet.
-    Waiting,
-    /// The rule stays on this device, for this reason.
+    /// The server has the rule as it was before a change here, which waits
+    /// to go there.
+    Changed,
+    /// The rule can sync, but the server doesn't have it yet.
+    New,
+    /// The rule stays on this device, for this reason, and the server has
+    /// nothing of it.
     Here(RuleHereWhy),
+}
+
+impl SyncPlace {
+    /// Whether the server has an item for the rule, which a delete of the
+    /// rule also deletes.
+    pub fn on_server(self) -> bool {
+        matches!(self, Self::Synced | Self::Changed)
+    }
 }
 
 /// A rule of an account that syncs, and where it is.
@@ -150,6 +162,8 @@ pub struct ReadOnlyItem {
 pub struct SyncView {
     pub account_id: i64,
     pub provider: SyncProvider,
+    /// A personal Microsoft account, which has its own Outlook on the web.
+    pub personal_microsoft: bool,
     /// The account's own rules, in order.
     pub rules: Vec<SyncedRule>,
     /// In the server's order.
@@ -211,6 +225,7 @@ pub(crate) fn views(conn: &Connection) -> Result<Vec<SyncView>> {
         views.push(SyncView {
             account_id: config.id,
             provider,
+            personal_microsoft: config.personal_microsoft_account(),
             rules,
             read_only,
         });
@@ -218,9 +233,11 @@ pub(crate) fn views(conn: &Connection) -> Result<Vec<SyncView>> {
     Ok(views)
 }
 
-/// Where `rule` is, as it syncs with `provider`. The reason that the last
-/// pass gave comes first, as Gmail can refuse a filter that the rule
-/// renders.
+/// Where `rule` is, as it syncs with `provider`. The link tells first: the
+/// server runs the item of a linked rule, also when it refused a change of
+/// it, which the next pass tries again. Without a link, the reason that the
+/// last pass gave comes before the render, as Gmail can refuse a filter that
+/// the rule renders.
 fn place(
     rule: &MailRule,
     provider: SyncProvider,
@@ -228,25 +245,29 @@ fn place(
     server: Option<&ServerRules>,
     gmail: Option<&gmail::Context>,
 ) -> SyncPlace {
+    if let Some(link) =
+        state.and_then(|state| state.links.iter().find(|link| link.rule_id == rule.id))
+    {
+        let digest = match provider {
+            SyncProvider::Gmail => gmail::digest(rule),
+            SyncProvider::Outlook => outlook::digest(rule),
+        };
+        return if link.rule == digest {
+            SyncPlace::Synced
+        } else {
+            SyncPlace::Changed
+        };
+    }
     if let Some(here) =
         server.and_then(|server| server.here.iter().find(|here| here.rule_id == rule.id))
     {
         return SyncPlace::Here(here.why);
     }
-    let link = state.and_then(|state| state.links.iter().find(|link| link.rule_id == rule.id));
-    let digest = match provider {
-        SyncProvider::Gmail => gmail::digest(rule),
-        SyncProvider::Outlook => outlook::digest(rule),
-    };
-    match link {
-        Some(link) if link.rule == digest => SyncPlace::Synced,
-        Some(_) => SyncPlace::Waiting,
-        // A Gmail rule that can't render stays here. The Outlook render
-        // needs the folders that Graph knows, and the next pass tells.
-        None => match gmail.map(|context| gmail::render(rule, context)) {
-            Some(Err(why)) => SyncPlace::Here(why),
-            _ => SyncPlace::Waiting,
-        },
+    // A Gmail rule that can't render stays here. The Outlook render needs
+    // the folders that Graph knows, and the next pass tells.
+    match gmail.map(|context| gmail::render(rule, context)) {
+        Some(Err(why)) => SyncPlace::Here(why),
+        _ => SyncPlace::New,
     }
 }
 
@@ -411,27 +432,35 @@ fn predicate_lines(predicates: &Value, except: bool) -> Vec<ItemLine> {
     let mut lines = Vec::new();
     for key in keys {
         let value = &predicates[key];
-        let found = match key.as_str() {
-            "fromAddresses" | "senderContains" => Some(line(ItemPart::From, joined(value))),
-            "sentToAddresses" | "recipientContains" => Some(line(ItemPart::To, joined(value))),
-            "subjectContains" => Some(line(ItemPart::Subject, joined(value))),
-            "bodyContains" => Some(line(ItemPart::Body, joined(value))),
-            "hasAttachments" if value.as_bool() == Some(true) => {
-                Some(line(ItemPart::Attachments, ""))
+        let mut add = |part, value: String| {
+            lines.push(ItemLine {
+                part,
+                value,
+                except,
+            });
+        };
+        match key.as_str() {
+            "fromAddresses" | "senderContains" => add(ItemPart::From, joined(value)),
+            "sentToAddresses" | "recipientContains" => add(ItemPart::To, joined(value)),
+            "subjectContains" => add(ItemPart::Subject, joined(value)),
+            "bodyContains" => add(ItemPart::Body, joined(value)),
+            "hasAttachments" => {
+                if value.as_bool() == Some(true) {
+                    add(ItemPart::Attachments, String::new());
+                }
             }
-            "hasAttachments" => None,
             "withinSizeRange" => {
                 let least = value["minimumSize"].as_i64().unwrap_or(0);
-                let most = value["maximumSize"].as_i64().unwrap_or(i64::from(i32::MAX));
-                Some(if least > 0 {
-                    line(ItemPart::Larger, (least - 1).to_string())
-                } else {
-                    line(ItemPart::Smaller, (most + 1).to_string())
-                })
+                let most = value["maximumSize"].as_i64().unwrap_or(outlook::MOST_KB);
+                if least > 0 {
+                    add(ItemPart::Larger, (least - 1).to_string());
+                }
+                if most < outlook::MOST_KB {
+                    add(ItemPart::Smaller, (most + 1).to_string());
+                }
             }
-            other => Some(line(ItemPart::Condition, other)),
-        };
-        lines.extend(found.map(|found| ItemLine { except, ..found }));
+            other => add(ItemPart::Condition, other.to_owned()),
+        }
     }
     lines
 }

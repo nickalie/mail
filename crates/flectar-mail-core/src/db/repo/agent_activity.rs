@@ -160,11 +160,6 @@ pub fn record_noted(
     forget_rule_changes(conn, entry.occurred_at)
 }
 
-/// The newest `limit` entries, newest first, as of `now`.
-pub fn list(conn: &Connection, limit: i64, now: i64) -> Result<Vec<AgentActivity>> {
-    list_where(conn, Tool::Any, limit, now)
-}
-
 /// The newest `limit` entries of tools other than `tool`, newest first, as
 /// of `now`.
 pub fn list_without(
@@ -173,7 +168,7 @@ pub fn list_without(
     limit: i64,
     now: i64,
 ) -> Result<Vec<AgentActivity>> {
-    list_where(conn, Tool::Not(tool), limit, now)
+    list_where(conn, tool, false, limit, now)
 }
 
 /// The newest `limit` entries of tool `tool`, newest first, as of `now`.
@@ -183,15 +178,7 @@ pub fn list_tool(
     limit: i64,
     now: i64,
 ) -> Result<Vec<AgentActivity>> {
-    list_where(conn, Tool::Only(tool), limit, now)
-}
-
-/// The entries that a list takes, by their tool.
-#[derive(Clone, Copy)]
-enum Tool<'a> {
-    Any,
-    Only(&'a str),
-    Not(&'a str),
+    list_where(conn, tool, true, limit, now)
 }
 
 /// The note of entry `activity_id`, if it has one.
@@ -206,9 +193,12 @@ pub fn note(conn: &Connection, activity_id: i64) -> Result<Option<serde_json::Va
     Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
+/// The entries of tool `tool`, or those of every other tool for `only`
+/// false.
 fn list_where(
     conn: &Connection,
-    tool: Tool<'_>,
+    tool: &str,
+    only: bool,
     limit: i64,
     now: i64,
 ) -> Result<Vec<AgentActivity>> {
@@ -225,15 +215,10 @@ fn list_where(
                            OR EXISTS (SELECT 1 FROM app_settings s
                                       WHERE s.key = '{RULE_CHANGE_KEY}' || a.id))))
          FROM agent_activity a
-         WHERE (?3 IS NULL OR a.tool = ?3) AND (?4 IS NULL OR a.tool != ?4)
+         WHERE (a.tool = ?3) = ?4
          ORDER BY a.occurred_at DESC, a.id DESC LIMIT ?1"
     ))?;
-    let (only, not) = match tool {
-        Tool::Any => (None, None),
-        Tool::Only(tool) => (Some(tool), None),
-        Tool::Not(tool) => (None, Some(tool)),
-    };
-    let rows = stmt.query_map(params![limit, now, only, not], |r| {
+    let rows = stmt.query_map(params![limit, now, tool, only], |r| {
         Ok(AgentActivity {
             id: r.get(0)?,
             occurred_at: r.get(1)?,
@@ -350,6 +335,11 @@ mod tests {
             label_changes: Vec::new(),
             rule_change: None,
         }
+    }
+
+    /// The entries of every tool.
+    fn list(conn: &Connection, limit: i64, now: i64) -> Result<Vec<AgentActivity>> {
+        list_without(conn, "", limit, now)
     }
 
     #[test]

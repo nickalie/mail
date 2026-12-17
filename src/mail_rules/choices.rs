@@ -346,7 +346,7 @@ pub(super) fn where_runs(
         let provider = provider_name(view.provider);
         return match found.place {
             SyncPlace::Synced => (provider, "", provider),
-            SyncPlace::Waiting => ("waiting", "", provider),
+            SyncPlace::Changed | SyncPlace::New => ("waiting", "", provider),
             SyncPlace::Here(why) => ("app", why_name(why), provider),
         };
     }
@@ -362,24 +362,21 @@ pub(super) fn where_runs(
     }
 }
 
-/// The server that a change of `rule` also goes to: "gmail" or "outlook"
-/// when the rule's account syncs, and the server has the rule or waits for
-/// it. A Gmail rule that is off has no filter.
-pub(super) fn syncs_with(rule: &MailRule, syncs: &[SyncView]) -> &'static str {
-    let Some(view) = syncs
+/// Whether the server of `view` has rule `id`, as it is or as it was before
+/// a change here.
+fn on_server(view: &SyncView, id: i64) -> bool {
+    view.rules
         .iter()
-        .find(|view| Some(view.account_id) == rule.account_id)
-    else {
-        return "";
-    };
-    let on_server = view.rules.iter().any(|found| {
-        found.rule_id == rule.id && matches!(found.place, SyncPlace::Synced | SyncPlace::Waiting)
-    });
-    match view.provider {
-        SyncProvider::Gmail if !rule.enabled => "",
-        provider if on_server => provider_name(provider),
-        _ => "",
-    }
+        .any(|found| found.rule_id == id && found.place.on_server())
+}
+
+/// The server that has rule `id`, so that turning the rule off or deleting
+/// it also goes there: "gmail", "outlook", or "" for none.
+pub(super) fn server_of(id: i64, syncs: &[SyncView]) -> &'static str {
+    syncs
+        .iter()
+        .find(|view| on_server(view, id))
+        .map_or("", |view| provider_name(view.provider))
 }
 
 /// What the editor tells under each condition of a rule that syncs with
@@ -451,15 +448,10 @@ pub(super) fn locked_places(rules: &[MailRule], syncs: &[SyncView]) -> Vec<(usiz
     let mut places = Vec::new();
     for (index, view) in syncs.iter().enumerate() {
         // The account's rules that Outlook has, by their place in `rules`.
-        let on_server = rules
+        let there = rules
             .iter()
             .enumerate()
-            .filter(|(_, rule)| {
-                view.rules.iter().any(|found| {
-                    found.rule_id == rule.id
-                        && matches!(found.place, SyncPlace::Synced | SyncPlace::Waiting)
-                })
-            })
+            .filter(|(_, rule)| on_server(view, rule.id))
             .map(|(at, _)| at)
             .collect::<Vec<_>>();
         for (item, found) in view.read_only.iter().enumerate() {
@@ -471,9 +463,9 @@ pub(super) fn locked_places(rules: &[MailRule], syncs: &[SyncView]) -> Vec<(usiz
                         .iter()
                         .filter(|other| other.place < found.place)
                         .count();
-                    match on_server.get(found.place.saturating_sub(before)) {
+                    match there.get(found.place.saturating_sub(before)) {
                         Some(at) => *at,
-                        None => on_server.last().map_or(rules.len(), |last| last + 1),
+                        None => there.last().map_or(rules.len(), |last| last + 1),
                     }
                 }
             };
@@ -995,6 +987,7 @@ mod tests {
         SyncView {
             account_id,
             provider,
+            personal_microsoft: false,
             rules: rules
                 .iter()
                 .map(
@@ -1030,8 +1023,9 @@ mod tests {
             SyncProvider::Gmail,
             &[
                 (10, SyncPlace::Synced),
-                (11, SyncPlace::Waiting),
+                (11, SyncPlace::Changed),
                 (12, SyncPlace::Here(RuleHereWhy::Twin)),
+                (15, SyncPlace::New),
             ],
             &[],
         )];
@@ -1048,6 +1042,7 @@ mod tests {
         let at = |rule: &MailRule| where_runs(rule, &accounts, &servers, &syncs);
         assert_eq!(at(&mail_rule(10, Some(1))), ("gmail", "", "gmail"));
         assert_eq!(at(&mail_rule(11, Some(1))), ("waiting", "", "gmail"));
+        assert_eq!(at(&mail_rule(15, Some(1))), ("waiting", "", "gmail"));
         assert_eq!(at(&mail_rule(12, Some(1))), ("app", "twin", "gmail"));
         // Rules of accounts that don't sync are as before.
         assert_eq!(at(&mail_rule(14, Some(2))), ("server", "", ""));
@@ -1059,20 +1054,10 @@ mod tests {
         };
         assert_eq!(at(&off), ("", "", ""));
 
-        // A change goes to Gmail for the rules it has or waits for. A Gmail
-        // rule that is off has no filter there.
-        assert_eq!(syncs_with(&mail_rule(10, Some(1)), &syncs), "gmail");
-        assert_eq!(syncs_with(&mail_rule(11, Some(1)), &syncs), "gmail");
-        assert_eq!(syncs_with(&mail_rule(12, Some(1)), &syncs), "");
-        assert_eq!(syncs_with(&mail_rule(14, Some(2)), &syncs), "");
-        assert_eq!(syncs_with(&off, &syncs), "");
-        let outlook = [view(
-            1,
-            SyncProvider::Outlook,
-            &[(10, SyncPlace::Synced)],
-            &[],
-        )];
-        assert_eq!(syncs_with(&off, &outlook), "outlook");
+        // Gmail has a rule that waits with a change, but not a new one.
+        for (id, server) in [(10, "gmail"), (11, "gmail"), (12, ""), (14, ""), (15, "")] {
+            assert_eq!(server_of(id, &syncs), server, "rule {id}");
+        }
     }
 
     #[test]
@@ -1089,7 +1074,7 @@ mod tests {
             SyncProvider::Outlook,
             &[
                 (1, SyncPlace::Synced),
-                (3, SyncPlace::Waiting),
+                (3, SyncPlace::Changed),
                 (4, SyncPlace::Here(RuleHereWhy::Field)),
             ],
             &[0, 2, 4, 5],
@@ -1099,6 +1084,14 @@ mod tests {
             locked_places(&rules, &[outlook, gmail]),
             [(0, 0, 0), (2, 0, 1), (3, 0, 2), (3, 0, 3), (4, 1, 0)]
         );
+        // Outlook has rule 3, then S1. Rule 1 is new.
+        let new = view(
+            1,
+            SyncProvider::Outlook,
+            &[(1, SyncPlace::New), (3, SyncPlace::Synced)],
+            &[1],
+        );
+        assert_eq!(locked_places(&rules, &[new]), [(3, 0, 0)]);
         // An account with no rule on the server puts its items at the end.
         let alone = view(1, SyncProvider::Outlook, &[], &[0, 1]);
         assert_eq!(locked_places(&rules, &[alone]), [(4, 0, 0), (4, 0, 1)]);

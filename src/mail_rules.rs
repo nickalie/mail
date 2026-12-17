@@ -53,15 +53,13 @@ struct Controller {
     servers: RefCell<Vec<ServerRules>>,
     /// The accounts whose rules sync with Gmail or Outlook, as last shown.
     syncs: RefCell<Vec<SyncView>>,
-    /// The server items of the locked rows, by their `id`, with the server
-    /// and the account's address.
+    /// The server items of the locked rows, by their `id`.
     locked: RefCell<Vec<Locked>>,
     sync_log: Rc<VecModel<RuleSyncEntry>>,
     /// The rule that the question to turn it off is about.
     turning_off: Cell<i64>,
-    /// The server of the item that Details shows, and the account's
-    /// address.
-    details: RefCell<Option<(SyncProvider, String)>>,
+    /// The page on the web where the user edits the item that Details shows.
+    details_page: RefCell<String>,
     editor: RefCell<Editor>,
 }
 
@@ -69,6 +67,8 @@ struct Controller {
 struct Locked {
     provider: SyncProvider,
     account: String,
+    /// The account is a personal Microsoft one.
+    personal_microsoft: bool,
     item: ReadOnlyItem,
 }
 
@@ -108,7 +108,7 @@ pub(super) fn install(
         locked: RefCell::default(),
         sync_log: Rc::new(VecModel::default()),
         turning_off: Cell::new(0),
-        details: RefCell::default(),
+        details_page: RefCell::default(),
         editor: RefCell::default(),
     });
     let ui = app.global::<MailRules>();
@@ -252,6 +252,7 @@ fn locked_row(app: &AppWindow, id: usize, locked: &Locked) -> RuleRow {
         place: SharedString::new(),
         sync: provider_name(locked.provider).into(),
         locked: true,
+        ..Default::default()
     }
 }
 
@@ -280,35 +281,21 @@ fn log_row(entry: &SyncLogEntry, accounts: &[Account]) -> RuleSyncEntry {
     }
 }
 
-/// The page of Gmail or Outlook on the web where `account` edits its
-/// filters or rules.
-fn server_page(provider: SyncProvider, account: &str) -> String {
-    match provider {
+/// The page of Gmail or Outlook on the web where the user edits `locked`.
+fn server_page(locked: &Locked) -> String {
+    match locked.provider {
         SyncProvider::Gmail => {
             let mut url =
                 url::Url::parse("https://mail.google.com/mail/").expect("a valid address");
-            url.query_pairs_mut().append_pair("authuser", account);
+            url.query_pairs_mut()
+                .append_pair("authuser", &locked.account);
             url.set_fragment(Some("settings/filters"));
             url.to_string()
         }
-        SyncProvider::Outlook => {
-            // Personal accounts, also in their national domains, such as
-            // hotmail.co.uk, use Outlook.com.
-            let domain = account
-                .rsplit('@')
-                .next()
-                .unwrap_or_default()
-                .to_lowercase();
-            let personal = domain == "msn.com"
-                || ["outlook.", "hotmail.", "live."]
-                    .iter()
-                    .any(|start| domain.starts_with(start));
-            if personal {
-                "https://outlook.live.com/mail/0/options/mail/rules".into()
-            } else {
-                "https://outlook.office.com/mail/options/mail/rules".into()
-            }
+        SyncProvider::Outlook if locked.personal_microsoft => {
+            "https://outlook.live.com/mail/0/options/mail/rules".into()
         }
+        SyncProvider::Outlook => "https://outlook.office.com/mail/options/mail/rules".into(),
     }
 }
 
@@ -352,6 +339,7 @@ impl Controller {
                             let found = Locked {
                                 provider: view.provider,
                                 account: email(Some(view.account_id)),
+                                personal_microsoft: view.personal_microsoft,
                                 item: view.read_only[item].clone(),
                             };
                             rows.push(locked_row(&app, locked.len(), &found));
@@ -367,8 +355,9 @@ impl Controller {
                             enabled: rule.enabled,
                             problem: !targets_exist(rule, &folders, &labels),
                             place: where_runs(rule, &accounts, &servers, &syncs).0.into(),
-                            sync: syncs_with(rule, &syncs).into(),
-                            locked: false,
+                            first: at == 0,
+                            last: at + 1 == rules.len(),
+                            ..Default::default()
                         });
                     }
                     controller.notices.set_vec(
@@ -394,7 +383,8 @@ impl Controller {
                     *controller.syncs.borrow_mut() = syncs;
                     *controller.locked.borrow_mut() = locked;
                     // In place, so a switch that was just turned keeps its
-                    // row.
+                    // row. The switch writes to the row, so that the row
+                    // tells what the switch shows.
                     if controller.rows.row_count() == rows.len() {
                         for (index, row) in rows.into_iter().enumerate() {
                             if controller.rows.row_data(index).as_ref() != Some(&row) {
@@ -466,7 +456,7 @@ impl Controller {
         // The user edits the newest form of a rule that syncs: the editor
         // follows the sync, as it follows an agent.
         if let Some(rule) = &rule
-            && !syncs_with(rule, &self.syncs.borrow()).is_empty()
+            && !server_of(rule.id, &self.syncs.borrow()).is_empty()
         {
             self.sync_now(rule.account_id);
         }
@@ -857,17 +847,14 @@ impl Controller {
         ui.set_details_lines(ModelRc::new(VecModel::from(
             found.item.lines.iter().map(item_line).collect::<Vec<_>>(),
         )));
-        *self.details.borrow_mut() = Some((found.provider, found.account.clone()));
+        *self.details_page.borrow_mut() = server_page(found);
         ui.set_details_open(true);
     }
 
     /// Opens Gmail or Outlook on the web where the user edits the item that
     /// Details shows.
     fn open_server(&self) {
-        let Some((provider, account)) = self.details.borrow().clone() else {
-            return;
-        };
-        if let Err(error) = self.opener.open_web_page(&server_page(provider, &account))
+        if let Err(error) = self.opener.open_web_page(&self.details_page.borrow())
             && let Some(app) = self.app.upgrade()
         {
             crate::undo::tell(&app, UiMessage::detail("Could not open link: {}", error));
@@ -1236,7 +1223,7 @@ impl Controller {
         if ui.get_busy() {
             return;
         }
-        let sync = syncs_with(&rule, &self.syncs.borrow());
+        let sync = server_of(rule.id, &self.syncs.borrow());
         if sync.is_empty() {
             self.delete_now();
             return;
@@ -1289,7 +1276,7 @@ impl Controller {
             .cloned();
         if !enabled
             && let Some(rule) = rule
-            && syncs_with(&rule, &self.syncs.borrow()) == "gmail"
+            && server_of(rule.id, &self.syncs.borrow()) == "gmail"
             && let Some(app) = self.app.upgrade()
         {
             let ui = app.global::<MailRules>();
@@ -1313,10 +1300,23 @@ impl Controller {
 
     /// The question's Cancel: the rule stays on, and so does its switch.
     fn cancel_turn_off(&self) {
-        self.turning_off.set(0);
-        // The switch turned itself off. Rows made again show the rules as
-        // they are.
-        self.rows.set_vec(self.rows.iter().collect::<Vec<_>>());
+        let id = self.turning_off.replace(0);
+        // The switch turned itself and its row off.
+        let found = self
+            .rows
+            .iter()
+            .position(|row| !row.locked && i64::from(row.id) == id);
+        if let Some(index) = found
+            && let Some(row) = self.rows.row_data(index)
+        {
+            self.rows.set_row_data(
+                index,
+                RuleRow {
+                    enabled: true,
+                    ..row
+                },
+            );
+        }
     }
 
     fn switch(&self, id: i64, enabled: bool) {

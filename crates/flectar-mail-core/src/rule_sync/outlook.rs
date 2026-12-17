@@ -18,7 +18,7 @@ use crate::server_rules::outlook::whole_address;
 use serde_json::{Map, Value, json};
 
 /// Graph keeps sizes in KB as 32-bit numbers.
-const MOST_KB: i64 = i32::MAX as i64;
+pub(super) const MOST_KB: i64 = i32::MAX as i64;
 /// The predicates that hold whole addresses.
 const ADDRESSES: [&str; 2] = ["fromAddresses", "sentToAddresses"];
 /// The predicates that hold text.

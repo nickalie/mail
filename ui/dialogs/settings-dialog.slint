@@ -914,6 +914,7 @@ export component SettingsDialog inherits Rectangle {
         || root.account_form_open
         || root.profile-editor-open
         || MailRules.editing
+        || MailRules.details-open
         || (root.account-profile-picker-open
             && root.account-profile-picker-account.id == root.account-profile-picker-id)
         || AccountMailPreferences.default-sender-picker-open
@@ -1756,6 +1757,7 @@ export component SettingsDialog inherits Rectangle {
         || root.account_form_open
         || root.profile-editor-open
         || MailRules.editing
+        || MailRules.details-open
         || root.account-profile-picker-open
         || AccountMailPreferences.default-sender-picker-open
         || root.font-picker-open
@@ -3359,7 +3361,8 @@ export component SettingsDialog inherits Rectangle {
                                             padding-bottom: 10px;
                                             spacing: 12px;
                                             Switch {
-                                                checked: rule.enabled;
+                                                // Both ways, so that the row can turn it back.
+                                                checked <=> rule.enabled;
                                                 control-label: rule.name;
                                                 toggled => { MailRules.toggle(rule.id, self.checked); }
                                             }
@@ -3408,7 +3411,7 @@ export component SettingsDialog inherits Rectangle {
                                             IconButton {
                                                 width: LayoutMetrics.desktop-icon-button-size;
                                                 height: LayoutMetrics.desktop-icon-button-size;
-                                                interactive: index > 0;
+                                                interactive: !rule.first;
                                                 icon: Icons.chevron-up;
                                                 icon-color: root.secondary-text;
                                                 ghost: true;
@@ -3419,7 +3422,7 @@ export component SettingsDialog inherits Rectangle {
                                             IconButton {
                                                 width: LayoutMetrics.desktop-icon-button-size;
                                                 height: LayoutMetrics.desktop-icon-button-size;
-                                                interactive: index < MailRules.rows.length - 1;
+                                                interactive: !rule.last;
                                                 icon: Icons.chevron-down;
                                                 icon-color: root.secondary-text;
                                                 ghost: true;

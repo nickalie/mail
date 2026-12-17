@@ -1070,6 +1070,71 @@ async fn the_sync_on_demand_reads_gmail_now() {
     assert!(core.refresh_synced_rules(None).await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn settings_hears_of_each_pass_also_when_the_rules_run_where_they_did() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    let mut events = core.bus.subscribe();
+    let mut told = || {
+        let mut told = false;
+        while let Ok(event) = events.try_recv() {
+            told |= matches!(event, CoreEvent::ServerRulesChanged { account_id: 1 });
+        }
+        told
+    };
+    let place = async || {
+        let views = core.rule_sync_view().await.unwrap();
+        let found = views[0].rules.iter().find(|rule| rule.rule_id == a.id);
+        found.unwrap().place
+    };
+    let edit = |value: &str| MailRule {
+        conditions: vec![from(value)],
+        ..a.clone()
+    };
+
+    // An edit here that Gmail takes: the rule waits no longer.
+    put(&core, edit("letters.example")).await;
+    assert_eq!(place().await, view::SyncPlace::Changed);
+    told();
+    sync(&core).await;
+    assert_eq!(place().await, view::SyncPlace::Synced);
+    assert!(told());
+
+    // A new filter that rules can't express.
+    gmail.add(a_forwards("fwd"));
+    sync(&core).await;
+    assert!(read_only_ids(&core).await.contains(&"fwd".to_owned()));
+    assert!(told());
+
+    // A pass that a write stops after it changed the state.
+    gmail.set(FAILS_CREATE);
+    put(&core, edit("digest.example")).await;
+    assert!(try_sync(&core).await.is_err());
+    told();
+    gmail.remove("fwd");
+    assert!(try_sync(&core).await.is_err(), "it fails as before");
+    assert!(!read_only_ids(&core).await.contains(&"fwd".to_owned()));
+    assert!(told());
+}
+
+#[tokio::test]
+async fn the_log_of_agents_leaves_the_sync_out_and_its_clear_keeps_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    gmail.remove("F0");
+    sync(&core).await;
+    assert_eq!(get(&core, a.id).await, None);
+    let kept = log(&core).await;
+    assert!(kept[0].activity.undoable);
+    assert!(core.agent_activity(20).await.unwrap().is_empty());
+    core.clear_agent_activity().await.unwrap();
+    assert_eq!(log(&core).await, kept);
+    assert!(core.undo_agent_activity(kept[0].activity.id).await.unwrap());
+    assert!(get(&core, a.id).await.is_some());
+}
+
 /// Gmail's filter `id` for A, as the user changed it in Gmail: it also
 /// forwards, which rules can't do.
 fn a_forwards(id: &str) -> Value {
