@@ -1,19 +1,124 @@
 //! The two-way sync of rules with Gmail filters and Outlook rules (#238).
-//! One rule syncs with exactly one server item. This part holds the mapping
-//! both ways and the state that the sync keeps between passes. Nothing calls
-//! it yet.
+//! One rule syncs with exactly one server item. This module holds the
+//! mapping both ways, the state that the sync keeps between passes, and the
+//! pass for Gmail, which runs in place of the one-way push when the user
+//! turns the sync on.
 //!
 //! The mapping keeps one rule for the round trip: a server item becomes a
 //! rule only when the rule renders back to the same canonical item. Thus an
 //! edit in the app never changes an item that the app can't read.
+//!
+//! The server is the store that the devices share: each device with the
+//! sync on runs the same pass against it. What the pass changes on this
+//! device goes to the activity log, with undo, under the tool [`TOOL`].
 
 pub mod gmail;
+mod merge;
 pub mod outlook;
 pub mod state;
 
-use crate::models::{MailRule, RuleAction};
+use crate::Core;
+use crate::agent_rules::RuleChange;
+use crate::db::repo;
+use crate::db::repo::agent_activity::NewAgentActivity;
+use crate::error::{CoreError, Result};
+use crate::events::CoreEvent;
+use crate::models::{
+    AccountConfig, AgentActivity, AgentOutcome, MailRule, ReadOnlyWhy, RuleAction, RuleHere,
+    RuleHereWhy, ServerRules, ServerRulesState, now_ms,
+};
+use crate::server_rules::{Backend, backend};
+use crate::sync::engine::SyncCtx;
+use merge::Write;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use state::{Link, State, SyncProvider};
+
+/// The tool of the activity log entries of the sync.
+pub const TOOL: &str = "rules-sync";
+/// The agent of the entries of the sync with Gmail.
+pub const GMAIL: &str = "Gmail";
+/// At most this many writes to the server in one pass. The rest go in the
+/// next pass.
+pub(crate) const MOST_WRITES: usize = 50;
+
+/// What a sync did to a rule on this device, for the activity log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SyncEvent {
+    /// The server changed the rule.
+    Changed { name: String },
+    /// The server deleted the rule.
+    Deleted { name: String },
+    /// A new server item became the rule.
+    Added { name: String },
+    /// The server had another version of the rule. The edit on this device
+    /// was newer, and the server got it.
+    LocalNewer { name: String },
+    /// The server changed the rule after the edit on this device.
+    ServerNewer { name: String },
+    /// The server deleted the rule. The edit on this device was newer and
+    /// kept it.
+    KeptHere { name: String },
+    /// The server changed the rule before it was deleted on this device.
+    ChangedThenDeleted { name: String },
+    /// The server changed the rule into one that rules can't express. The
+    /// item stays on the server as it is, and the rule went.
+    NowReadOnly { name: String, why: ReadOnlyWhy },
+    /// An edit made the rule one that the server can't run, so its item
+    /// went from the server. The rule stays on this device.
+    Removed { name: String, why: RuleHereWhy },
+    /// The first sync of the account merged both sides.
+    #[serde(rename_all = "camelCase")]
+    Merged {
+        email: String,
+        from_server: usize,
+        from_device: usize,
+        same: usize,
+    },
+}
+
+/// An entry of the log of the sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncLogEntry {
+    pub activity: AgentActivity,
+    /// None for an entry that a newer version wrote another way.
+    pub event: Option<SyncEvent>,
+}
+
+/// Keeps `event`, with `change` for undo, in the activity log at `now`.
+fn log(
+    conn: &Connection,
+    account_id: i64,
+    now: i64,
+    event: &SyncEvent,
+    change: Option<RuleChange>,
+) -> Result<()> {
+    let items = match event {
+        SyncEvent::Merged {
+            from_server,
+            from_device,
+            same,
+            ..
+        } => (from_server + from_device + same) as i64,
+        _ => 1,
+    };
+    let entry = NewAgentActivity {
+        occurred_at: now,
+        agent: GMAIL.into(),
+        tool: TOOL.into(),
+        account_id: Some(account_id),
+        folder_id: None,
+        items,
+        outcome: AgentOutcome::Done,
+        action_ids: Vec::new(),
+        label_changes: Vec::new(),
+        rule_change: change,
+    };
+    repo::agent_activity::record_noted(conn, &entry, Some(&serde_json::to_value(event)?))
+}
 
 /// Tells `value` from any other, its key order aside.
 fn digest(value: &Value) -> String {
@@ -42,3 +147,356 @@ fn synced_actions(rule: &MailRule) -> Vec<&RuleAction> {
         .filter(|action| !matches!(action, RuleAction::ShowIn { .. }))
         .collect()
 }
+
+/// Whether the rules of Gmail accounts sync with their filters.
+pub(crate) async fn syncs_gmail(ctx: &SyncCtx) -> Result<bool> {
+    ctx.db
+        .read(|conn| Ok(repo::settings::get(conn)?.rules_sync_gmail))
+        .await
+}
+
+/// Test servers that stand in for Gmail, by the data folder of the core.
+#[cfg(test)]
+pub(crate) static TEST_GMAIL: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The filters of Gmail account `config`.
+fn filters(ctx: &SyncCtx, config: &AccountConfig) -> Result<crate::sync::gmail::Filters> {
+    #[cfg(test)]
+    if let Some(origin) = TEST_GMAIL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&ctx.paths.data_dir)
+    {
+        return crate::sync::gmail::Filters::with_base(ctx.clone(), config.clone(), origin);
+    }
+    crate::sync::gmail::Filters::new(ctx.clone(), config.clone())
+}
+
+/// Syncs Gmail account `config`'s rules with its filters, both ways, once
+/// the user lets the app change the account's Gmail settings, and gives
+/// where the rules run.
+pub(crate) async fn sync_gmail(ctx: &SyncCtx, config: &AccountConfig) -> Result<ServerRules> {
+    let account_id = config.id;
+    let mirror = ctx
+        .db
+        .read(move |conn| repo::server_rules::mirror(conn, account_id))
+        .await?;
+    let state = if mirror.refused {
+        // Asking again would only loop through the same refusal.
+        ServerRulesState::Failed(crate::server_rules::REFUSED.into())
+    } else if !mirror.allowed {
+        ServerRulesState::Allow
+    } else {
+        let filters = filters(ctx, config)?;
+        return match pass(ctx, config, &filters).await {
+            // The permission is gone, or the sign-in: allowing it again signs
+            // in again too.
+            Err(CoreError::NeedsReauth | CoreError::Auth(_)) => {
+                stored(ctx, account_id, ServerRulesState::Allow).await
+            }
+            other => other,
+        };
+    };
+    stored(ctx, account_id, state).await
+}
+
+/// Keeps that account `account_id`'s rules run in the app alone, for
+/// `state`'s reason, and gives that.
+async fn stored(ctx: &SyncCtx, account_id: i64, state: ServerRulesState) -> Result<ServerRules> {
+    let checked = ServerRules {
+        account_id,
+        state,
+        on_server: Vec::new(),
+        here: Vec::new(),
+        checked_at: now_ms(),
+    };
+    crate::server_rules::store(ctx, &checked, None).await?;
+    Ok(checked)
+}
+
+/// The id of `filter`, as Gmail gives it.
+fn id_of(filter: &Value) -> Option<String> {
+    filter.get("id").and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Keeps `state` as account `account_id`'s.
+async fn save(ctx: &SyncCtx, account_id: i64, state: &State) -> Result<()> {
+    let state = state.clone();
+    ctx.db
+        .write(move |conn| state::write(conn, account_id, &state))
+        .await
+}
+
+/// One pass of the sync with Gmail account `config`'s `filters`.
+async fn pass(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    filters: &crate::sync::gmail::Filters,
+) -> Result<ServerRules> {
+    let account_id = config.id;
+    let listed = filters.list().await?;
+    let email = config.email.clone();
+    let plan = ctx
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let plan = merge::plan(&tx, account_id, &email, &listed, now_ms())?;
+            state::write(&tx, account_id, &plan.state)?;
+            tx.commit()?;
+            Ok(plan)
+        })
+        .await?;
+    if plan.changed || plan.first {
+        ctx.bus.emit(CoreEvent::MailRulesChanged);
+    }
+    let mut state = plan.state;
+    let mut here = plan.here;
+    let written = write(ctx, account_id, filters, &mut state, plan.writes, &mut here).await;
+    // What a write cut short did is in the state, which the next pass reads.
+    save(ctx, account_id, &state).await?;
+    written?;
+    let checked = ctx
+        .db
+        .read(move |conn| where_rules_run(conn, account_id, &state, &here))
+        .await?;
+    crate::server_rules::store(ctx, &checked, None).await?;
+    Ok(checked)
+}
+
+/// Carries out `writes` on Gmail, at most [`MOST_WRITES`], and keeps in
+/// `state` what each did, as it goes.
+async fn write(
+    ctx: &SyncCtx,
+    account_id: i64,
+    filters: &crate::sync::gmail::Filters,
+    state: &mut State,
+    writes: Vec<Write>,
+    here: &mut Vec<RuleHere>,
+) -> Result<()> {
+    let mut done = 0;
+    for write in writes {
+        if done >= MOST_WRITES {
+            break;
+        }
+        match write {
+            Write::Delete(id) => {
+                filters.delete(&id).await?;
+                done += 1;
+                state.doomed.retain(|doomed| *doomed != id);
+            }
+            Write::Create {
+                rule_id,
+                item,
+                digest,
+                origin,
+            } => {
+                let form = gmail::canonical(&item);
+                // Should the answer get lost, the next pass knows what this
+                // made.
+                state.pending = Some(merge::pending(rule_id, &item, &digest, origin));
+                save(ctx, account_id, state).await?;
+                let made = match filters.create(&item).await {
+                    Ok(made) => id_of(&made).ok_or_else(|| {
+                        CoreError::Network("Gmail made a filter without an id".into())
+                    })?,
+                    // Gmail keeps one filter of a kind, and refuses another
+                    // ("Filter already exists").
+                    Err(refused @ CoreError::Other(_)) => {
+                        state.pending = None;
+                        let listed = filters.list().await?;
+                        let Some(there) = listed
+                            .iter()
+                            .find(|filter| gmail::canonical(filter) == form)
+                            .and_then(id_of)
+                        else {
+                            return Err(refused);
+                        };
+                        let owner = state
+                            .links
+                            .iter()
+                            .find(|link| link.server_id == there)
+                            .map(|link| link.rule_id);
+                        if owner.is_some_and(|owner| owner != rule_id)
+                            || state.doomed.contains(&there)
+                        {
+                            // Another rule here does the same.
+                            here.push(RuleHere {
+                                rule_id,
+                                why: RuleHereWhy::Twin,
+                            });
+                            save(ctx, account_id, state).await?;
+                            continue;
+                        }
+                        // The user's own, or another device's: they become
+                        // one.
+                        there
+                    }
+                    Err(error) => return Err(error),
+                };
+                done += 1;
+                state.pending = None;
+                let now = now_ms();
+                let replaced = match state.links.iter_mut().find(|link| link.rule_id == rule_id) {
+                    Some(link) => {
+                        let old = std::mem::replace(&mut link.server_id, made.clone());
+                        link.server = form;
+                        link.rule = digest;
+                        link.synced_at = now;
+                        (old != made).then_some(old)
+                    }
+                    None => {
+                        state.links.push(Link {
+                            rule_id,
+                            server_id: made,
+                            server: form,
+                            rule: digest,
+                            local: Default::default(),
+                            origin,
+                            synced_at: now,
+                        });
+                        None
+                    }
+                };
+                if let Some(old) = replaced {
+                    state.doomed.push(old.clone());
+                    save(ctx, account_id, state).await?;
+                    filters.delete(&old).await?;
+                    done += 1;
+                    state.doomed.retain(|doomed| *doomed != old);
+                }
+            }
+        }
+        save(ctx, account_id, state).await?;
+    }
+    Ok(())
+}
+
+/// Where account `account_id`'s rules run, as `state` links them, with the
+/// rules that a pass found stay `here`.
+fn where_rules_run(
+    conn: &Connection,
+    account_id: i64,
+    state: &State,
+    here: &[RuleHere],
+) -> Result<ServerRules> {
+    let context = gmail::Context::load(conn, account_id)?;
+    let mut checked = ServerRules {
+        account_id,
+        state: ServerRulesState::Runs,
+        on_server: Vec::new(),
+        here: Vec::new(),
+        checked_at: now_ms(),
+    };
+    for rule in repo::rules::enabled_for(conn, account_id)? {
+        if state.links.iter().any(|link| link.rule_id == rule.id) {
+            checked.on_server.push(rule.id);
+            continue;
+        }
+        let why = match here.iter().find(|found| found.rule_id == rule.id) {
+            Some(found) => Some(found.why),
+            None => gmail::render(&rule, &context).err(),
+        };
+        // A rule without a reason waits for its write.
+        if let Some(why) = why {
+            checked.here.push(RuleHere {
+                rule_id: rule.id,
+                why,
+            });
+        }
+    }
+    Ok(checked)
+}
+
+/// The name of another rule that syncs with Gmail and makes the same filter
+/// as `rule`, if `rule` is to sync with Gmail. Gmail keeps one filter of a
+/// kind.
+pub(crate) fn gmail_twin(conn: &Connection, rule: &MailRule) -> Result<Option<String>> {
+    let Some(account_id) = rule.account_id else {
+        return Ok(None);
+    };
+    if !rule.enabled || !repo::settings::get(conn)?.rules_sync_gmail {
+        return Ok(None);
+    }
+    let Some(config) = repo::accounts::get_config(conn, account_id)? else {
+        return Ok(None);
+    };
+    if backend(&config) != Some(Backend::Gmail) {
+        return Ok(None);
+    }
+    let Some(state) = state::read(conn, account_id, SyncProvider::Gmail, &config.email)? else {
+        return Ok(None);
+    };
+    let context = gmail::Context::load(conn, account_id)?;
+    let Ok(item) = gmail::render(rule, &context) else {
+        return Ok(None);
+    };
+    let form = gmail::canonical(&item);
+    for link in state.links.iter().filter(|link| link.rule_id != rule.id) {
+        if let Some(other) = repo::rules::get(conn, link.rule_id)?
+            && other.account_id == Some(account_id)
+            && other.enabled
+            && gmail::render(&other, &context).map(|item| gmail::canonical(&item))
+                == Ok(form.clone())
+        {
+            return Ok(Some(other.name));
+        }
+    }
+    Ok(None)
+}
+
+impl Core {
+    /// Syncs the rules of each Gmail account, `account_id`'s or, for None,
+    /// every one's, with its filters now, when the sync is on: as Settings →
+    /// Rules or the editor of a synced rule opens, so that the user edits
+    /// the newest form. Gives where the rules run for each account that
+    /// synced. An account that fails is left out, and keeps its failure.
+    pub async fn refresh_synced_rules(&self, account_id: Option<i64>) -> Result<Vec<ServerRules>> {
+        let ctx = self.sync_ctx();
+        if !syncs_gmail(&ctx).await? {
+            return Ok(Vec::new());
+        }
+        let configs = self
+            .db
+            .read(|conn| repo::accounts::list_configs(conn))
+            .await?;
+        let mut synced = Vec::new();
+        for config in configs {
+            if account_id.is_some_and(|id| id != config.id)
+                || backend(&config) != Some(Backend::Gmail)
+            {
+                continue;
+            }
+            match crate::server_rules::mirror_now(&ctx, &config, None).await {
+                Ok(Some(checked)) => synced.push(checked),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(account_id = config.id, %error, "rules sync failed");
+                }
+            }
+        }
+        Ok(synced)
+    }
+
+    /// The newest `limit` entries of the log of the sync of rules, newest
+    /// first.
+    pub async fn rule_sync_log(&self, limit: i64) -> Result<Vec<SyncLogEntry>> {
+        self.db
+            .read(move |conn| {
+                repo::agent_activity::list_tool(conn, TOOL, limit, now_ms())?
+                    .into_iter()
+                    .map(|activity| {
+                        let event = repo::agent_activity::note(conn, activity.id)?
+                            .and_then(|note| serde_json::from_value(note).ok());
+                        Ok(SyncLogEntry { activity, event })
+                    })
+                    .collect()
+            })
+            .await
+    }
+}
+
+#[cfg(test)]
+#[path = "pass_tests.rs"]
+mod pass_tests;

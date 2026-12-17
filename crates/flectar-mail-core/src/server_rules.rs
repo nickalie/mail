@@ -17,7 +17,7 @@
 //! that matches, in no order, and Microsoft runs the app's inbox rules after
 //! the user's own, as mail reached the app after those before.
 
-mod gmail;
+pub(crate) mod gmail;
 pub(crate) mod outlook;
 
 use crate::Core;
@@ -56,8 +56,10 @@ const FORMAT: &str = "1";
 /// One writer at a time for each account's script on its server.
 static WRITERS: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
-/// The accounts whose servers are about to hear of changed rules.
-static PENDING: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Default::default);
+/// The accounts whose servers are about to hear of changed rules, by the
+/// data folder of their core, which tells the cores of tests apart.
+static PENDING: LazyLock<Mutex<HashSet<(std::path::PathBuf, i64)>>> =
+    LazyLock::new(Default::default);
 
 /// Held while the app's script on account `account_id`'s server is read and
 /// written, for rules or for automatic replies.
@@ -72,7 +74,7 @@ pub(crate) fn writer(account_id: i64) -> Arc<tokio::sync::Mutex<()>> {
 
 /// Where an account's server keeps rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Backend {
+pub(crate) enum Backend {
     /// In a Sieve script of the app's own, which a generic IMAP or JMAP
     /// server may run.
     Sieve,
@@ -85,7 +87,7 @@ enum Backend {
 /// Where account `config`'s server keeps rules, if it runs any the app can
 /// put there. A POP3 account's server files mail into folders the app never
 /// downloads.
-fn backend(config: &AccountConfig) -> Option<Backend> {
+pub(crate) fn backend(config: &AccountConfig) -> Option<Backend> {
     match (config.provider, config.mail_protocol) {
         (Provider::Generic, MailProtocol::Imap | MailProtocol::Jmap) => Some(Backend::Sieve),
         (Provider::Gmail, MailProtocol::Gmail) => Some(Backend::Gmail),
@@ -277,7 +279,7 @@ pub(crate) async fn mirror(
 /// Keeps where account `checked.account_id`'s rules run, and the digest of
 /// the rules this device put there when it wrote them, and tells the app
 /// when that changed.
-async fn store(
+pub(crate) async fn store(
     ctx: &SyncCtx,
     checked: &ServerRules,
     written: Option<Option<String>>,
@@ -330,6 +332,17 @@ pub(crate) async fn mirror_now(
     };
     let writer = writer(config.id);
     let _writing = writer.lock().await;
+    // With the sync on, the rules and the filters follow each other both
+    // ways, in place of the push.
+    if backend == Backend::Gmail && crate::rule_sync::syncs_gmail(ctx).await? {
+        return match crate::rule_sync::sync_gmail(ctx, config).await {
+            Ok(checked) => Ok(Some(checked)),
+            Err(error) => {
+                store_state(ctx, config.id, ServerRulesState::Failed(error.to_string())).await?;
+                Err(error)
+            }
+        };
+    }
     if backend != Backend::Sieve {
         return match put_remote(ctx, config, backend, answer).await {
             Ok(checked) => Ok(Some(checked)),
@@ -659,7 +672,7 @@ async fn put_wanted(
 
 /// The failure a provider refusing the app, right after the user allowed
 /// it, leaves until the user tries again.
-const REFUSED: &str = "The server didn't let Flectar Mail change this account's rules";
+pub(crate) const REFUSED: &str = "The server didn't let Flectar Mail change this account's rules";
 
 /// Puts account `config`'s rules on its Gmail or Microsoft server, as far as
 /// it runs them as the app does, and keeps where they run.
@@ -869,10 +882,11 @@ impl Core {
                 {
                     continue;
                 }
+                let key = (ctx.paths.data_dir.clone(), config.id);
                 if !PENDING
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(config.id)
+                    .insert(key.clone())
                 {
                     continue;
                 }
@@ -882,7 +896,7 @@ impl Core {
                     PENDING
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&config.id);
+                        .remove(&key);
                     if let Err(error) = mirror_now(&ctx, &config, None).await {
                         tracing::warn!(account_id = config.id, %error, "rules on the server failed");
                     }

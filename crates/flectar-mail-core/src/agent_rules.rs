@@ -92,10 +92,10 @@ impl Core {
                     // As in Settings, a rule whose folder is gone can still
                     // be turned off.
                     if !only_switched(before, &rule) {
-                        rules::check(&tx, &rule)?;
+                        rules::check_saved(&tx, &rule)?;
                     }
                 } else {
-                    rules::check(&tx, &rule)?;
+                    rules::check_saved(&tx, &rule)?;
                 }
                 let saved = repo::rules::save(&tx, &rule, now_ms())?;
                 tx.commit()?;

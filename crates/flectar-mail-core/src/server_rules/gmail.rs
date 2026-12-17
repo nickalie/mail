@@ -74,6 +74,24 @@ pub(super) fn wanted(conn: &Connection, account_id: i64) -> Result<Wanted> {
     Ok(compile(&rules))
 }
 
+/// The filters that the one-way push makes for `rule` alone, of account
+/// `account_id`, as it makes them. The sync of rules tells by them which
+/// rule a filter of the app's came from.
+pub(crate) fn one_way(
+    conn: &Connection,
+    account_id: i64,
+    rule: &crate::models::MailRule,
+) -> Result<Vec<Value>> {
+    let rule = Rule {
+        id: rule.id,
+        match_all: rule.match_all,
+        labels: labels(conn, account_id, &rule.actions)?,
+        conditions: rule.conditions.clone(),
+        stop: rule.stop,
+    };
+    Ok(filters(&rule).unwrap_or_default())
+}
+
 /// The Gmail label of the user's that `column`, a folder or a label of the
 /// app's, is.
 fn user_label(conn: &Connection, account_id: i64, column: &str, id: i64) -> Result<Option<String>> {
@@ -268,7 +286,7 @@ fn size(condition: &RuleCondition) -> std::result::Result<Value, RuleHereWhy> {
 
 /// A filter's criteria and action, as compared: what it does and to what,
 /// whoever made it.
-fn work(filter: &Value) -> Value {
+pub(crate) fn work(filter: &Value) -> Value {
     super::canonical(&json!({
         "criteria": filter.get("criteria"),
         "action": filter.get("action"),

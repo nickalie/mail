@@ -5861,7 +5861,7 @@ impl Core {
         let (saved, before) = self
             .db
             .write(move |conn| {
-                rules::check(conn, &rule)?;
+                rules::check_saved(conn, &rule)?;
                 let before = repo::rules::get(conn, rule.id)?.map(|before| before.account_id);
                 Ok((repo::rules::save(conn, &rule, now_ms())?, before))
             })

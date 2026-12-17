@@ -56,8 +56,12 @@ impl Undo {
 /// the entry's id.
 const RULE_CHANGE_KEY: &str = "agent-undo:";
 
+/// What a sync of rules with Gmail or Outlook did in an entry, as JSON, is
+/// kept in `app_settings` under this and the entry's id.
+const NOTE_KEY: &str = "rules-sync-log:";
+
 /// Forgets what entries did to the rules once they are gone, undone or too
-/// old to undo at `now`.
+/// old to undo at `now`, and their notes once they are gone or that old.
 pub fn forget_rule_changes(conn: &Connection, now: i64) -> Result<()> {
     conn.execute(
         &format!(
@@ -68,12 +72,32 @@ pub fn forget_rule_changes(conn: &Connection, now: i64) -> Result<()> {
         ),
         params![now],
     )?;
+    // An undone entry keeps its note, which tells what was undone.
+    conn.execute(
+        &format!(
+            "DELETE FROM app_settings
+             WHERE key GLOB '{NOTE_KEY}*'
+               AND key NOT IN (SELECT '{NOTE_KEY}' || id FROM agent_activity
+                               WHERE occurred_at > ?1 - {UNDO_FOR_MS})"
+        ),
+        params![now],
+    )?;
     Ok(())
 }
 
 /// Add `entry`, keeping the newest `KEPT` entries. An account or folder that
 /// no longer exists is left out, so the entry stays.
 pub fn record(conn: &Connection, entry: &NewAgentActivity) -> Result<()> {
+    record_noted(conn, entry, None)
+}
+
+/// Add `entry` as [`record`] does, with `note`, what a sync of rules did,
+/// which [`note`] gives back.
+pub fn record_noted(
+    conn: &Connection,
+    entry: &NewAgentActivity,
+    note: Option<&serde_json::Value>,
+) -> Result<()> {
     // Before the entry takes its id, which a cleared one can have had.
     forget_rule_changes(conn, entry.occurred_at)?;
     conn.execute(
@@ -122,6 +146,12 @@ pub fn record(conn: &Connection, entry: &NewAgentActivity) -> Result<()> {
             ],
         )?;
     }
+    if let Some(note) = note {
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+            params![format!("{NOTE_KEY}{activity_id}"), note.to_string()],
+        )?;
+    }
     conn.execute(
         "DELETE FROM agent_activity WHERE id NOT IN
            (SELECT id FROM agent_activity ORDER BY occurred_at DESC, id DESC LIMIT ?1)",
@@ -132,6 +162,37 @@ pub fn record(conn: &Connection, entry: &NewAgentActivity) -> Result<()> {
 
 /// The newest `limit` entries, newest first, as of `now`.
 pub fn list(conn: &Connection, limit: i64, now: i64) -> Result<Vec<AgentActivity>> {
+    list_where(conn, None, limit, now)
+}
+
+/// The newest `limit` entries of tool `tool`, newest first, as of `now`.
+pub fn list_tool(
+    conn: &Connection,
+    tool: &str,
+    limit: i64,
+    now: i64,
+) -> Result<Vec<AgentActivity>> {
+    list_where(conn, Some(tool), limit, now)
+}
+
+/// The note of entry `activity_id`, if it has one.
+pub fn note(conn: &Connection, activity_id: i64) -> Result<Option<serde_json::Value>> {
+    let json = conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![format!("{NOTE_KEY}{activity_id}")],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+fn list_where(
+    conn: &Connection,
+    tool: Option<&str>,
+    limit: i64,
+    now: i64,
+) -> Result<Vec<AgentActivity>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT a.id, a.occurred_at, a.agent, a.tool, a.account_id, a.folder_id, a.items,
                 a.outcome, a.undone_at IS NOT NULL,
@@ -144,9 +205,10 @@ pub fn list(conn: &Connection, limit: i64, now: i64) -> Result<Vec<AgentActivity
                                    WHERE c.activity_id = a.id)
                            OR EXISTS (SELECT 1 FROM app_settings s
                                       WHERE s.key = '{RULE_CHANGE_KEY}' || a.id))))
-         FROM agent_activity a ORDER BY a.occurred_at DESC, a.id DESC LIMIT ?1"
+         FROM agent_activity a WHERE ?3 IS NULL OR a.tool = ?3
+         ORDER BY a.occurred_at DESC, a.id DESC LIMIT ?1"
     ))?;
-    let rows = stmt.query_map(params![limit, now], |r| {
+    let rows = stmt.query_map(params![limit, now, tool], |r| {
         Ok(AgentActivity {
             id: r.get(0)?,
             occurred_at: r.get(1)?,
@@ -334,6 +396,48 @@ mod tests {
         assert!(list(&conn, 10, 10).unwrap()[0].undoable);
         crate::db::repo::actions::gc(&conn, i64::MAX).unwrap();
         assert!(!list(&conn, 10, 10).unwrap()[0].undoable);
+    }
+
+    #[test]
+    fn a_note_goes_with_its_entry() {
+        let conn = testutil::conn();
+        let kept = serde_json::json!({ "kind": "deleted", "name": "Bills" });
+        let noted = |at| {
+            record_noted(&conn, &entry(at, None), Some(&kept)).unwrap();
+            list(&conn, 1, at).unwrap()[0].id
+        };
+        let key_count = || -> i64 {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM app_settings WHERE key GLOB '{NOTE_KEY}*'"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let id = noted(100);
+        assert_eq!(note(&conn, id).unwrap(), Some(kept.clone()));
+        assert_eq!(
+            list_tool(&conn, "search_messages", 10, 100).unwrap().len(),
+            1
+        );
+        assert!(list_tool(&conn, "rules-sync", 10, 100).unwrap().is_empty());
+        // Undone, it keeps its note.
+        claim_undo(&conn, id, 100).unwrap();
+        forget_rule_changes(&conn, 100).unwrap();
+        assert_eq!(note(&conn, id).unwrap(), Some(kept.clone()));
+        // Too old, it loses it.
+        forget_rule_changes(&conn, 100 + UNDO_FOR_MS).unwrap();
+        assert_eq!(note(&conn, id).unwrap(), None);
+        // With the entries that go.
+        let id = noted(200);
+        conn.execute("DELETE FROM agent_activity WHERE id = ?1", params![id])
+            .unwrap();
+        record(&conn, &entry(201, None)).unwrap();
+        assert_eq!(note(&conn, id).unwrap(), None);
+        noted(300);
+        assert_eq!(key_count(), 1);
+        clear(&conn).unwrap();
+        assert_eq!(key_count(), 0);
     }
 
     #[test]

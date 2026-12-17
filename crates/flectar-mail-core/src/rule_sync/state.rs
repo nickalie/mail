@@ -106,6 +106,10 @@ pub struct State {
     /// The item that a write was making when it stopped.
     #[serde(default)]
     pub pending: Option<Value>,
+    /// The ids of server items that the app must still delete: those of
+    /// deleted rules, and those that a new item replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doomed: Vec<String>,
 }
 
 impl State {
@@ -119,6 +123,7 @@ impl State {
             links: Vec::new(),
             read_only: Vec::new(),
             pending: None,
+            doomed: Vec::new(),
         }
     }
 }
