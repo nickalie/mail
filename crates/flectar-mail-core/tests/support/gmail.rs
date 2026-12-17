@@ -72,6 +72,9 @@ pub struct Gmail {
     /// thread is at that time, but only after the test releases it: a slow
     /// answer of Gmail.
     pub held: Option<Held>,
+    /// The same as `held`, but for a read in the metadata format, as a pass
+    /// of the history reads a thread that changed.
+    pub held_metadata: Option<Held>,
     /// The method and path of every request to the Gmail API, in order.
     pub requests: Vec<String>,
     /// The method and target, with the query, of every request, in order.
@@ -188,10 +191,12 @@ impl Gmail {
     fn hold(&mut self, method: &str, target: &str) -> Option<Arc<tokio::sync::Notify>> {
         let (path, query) = target.split_once('?')?;
         let thread = path.strip_prefix("/gmail/v1/users/me/threads/")?;
-        let full = !query.contains("format=metadata");
-        let held = self
-            .held
-            .take_if(|held| method == "GET" && full && held.thread == thread)?;
+        let held = if query.contains("format=metadata") {
+            &mut self.held_metadata
+        } else {
+            &mut self.held
+        };
+        let held = held.take_if(|held| method == "GET" && held.thread == thread)?;
         Some(held.release)
     }
 
