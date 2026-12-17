@@ -280,13 +280,17 @@ pub(crate) fn fits_send_mime(raw: &[u8]) -> bool {
 /// in base64 as `text/plain`. Graph reads the recipients from its fields, so
 /// `raw` keeps its Bcc. Exchange files the copy in Sent Items.
 ///
-/// `before_send` runs just before the request goes out, from where Graph may
-/// take the message. A request that then ends without Graph's own answer is
-/// [`CoreError::SendUncertain`], never a failure to try again.
+/// `deadline` is as in [`crate::smtp::send_raw_before`]: the request never
+/// starts after it, and stops at it. `before_send` runs just before the
+/// request goes out, from where Graph may take the message. A request that
+/// then ends without Graph's own answer is [`CoreError::SendUncertain`],
+/// never a failure to try again. Only a connection that never opened is a
+/// network failure, which is tried again.
 pub(crate) async fn send_mime(
     owner: Owner,
     access_token: &str,
     raw: &[u8],
+    deadline: Option<i64>,
     before_send: crate::smtp::BeforeEnd,
 ) -> Result<MimeSend> {
     use base64::Engine;
@@ -295,13 +299,24 @@ pub(crate) async fn send_mime(
     }
     let url = validated_graph_url("/me/sendMail")?;
     let (url, client) = endpoint(owner, access_token, url)?;
+    let body = base64::engine::general_purpose::STANDARD.encode(raw);
+    before_send.await?;
+    let mut timeout = crate::net::timeouts::scaled(SEND_MIME_TIMEOUT);
+    if let Some(deadline) = deadline {
+        let left = deadline.saturating_sub(crate::models::now_ms());
+        if left <= 0 {
+            return Err(CoreError::Network(
+                "the time to send this message ended before it went out".into(),
+            ));
+        }
+        timeout = timeout.min(std::time::Duration::from_millis(left.unsigned_abs()));
+    }
     let request = client
         .post(url)
         .bearer_auth(access_token)
-        .timeout(crate::net::timeouts::scaled(SEND_MIME_TIMEOUT))
+        .timeout(timeout)
         .header(reqwest::header::CONTENT_TYPE, "text/plain")
-        .body(base64::engine::general_purpose::STANDARD.encode(raw));
-    before_send.await?;
+        .body(body);
     let uncertain = |what: String| {
         CoreError::SendUncertain(format!(
             "Microsoft 365 may have accepted the message, but {what}; check Sent before sending it again"

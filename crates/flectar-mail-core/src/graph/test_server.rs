@@ -15,6 +15,11 @@ pub(super) fn endpoint(token: &str) -> Option<String> {
     endpoints().lock().unwrap().get(token).cloned()
 }
 
+/// From here on, a request with `token` goes to `origin`.
+pub(crate) fn route(token: &str, origin: String) {
+    endpoints().lock().unwrap().insert(token.to_owned(), origin);
+}
+
 type Grants = HashMap<(String, String), Option<String>>;
 
 /// The token each stand-in sign-in gets, by its refresh token and the scope,

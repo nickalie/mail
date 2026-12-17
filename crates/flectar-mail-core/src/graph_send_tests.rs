@@ -7,7 +7,7 @@ use crate::config::Paths;
 use crate::graph::test_server::{MockGraph, Request, Response, grant};
 use crate::models::{
     AccountSettings, Address, ConnectionSecurity, MailConnectionSettings, QueueSendArgs,
-    SaveDraftArgs, SentCopyPolicy, roles,
+    SaveDraftArgs, SentCopyPolicy, now_ms, roles,
 };
 use crate::queue::execute_due_sends;
 use base64::Engine;
@@ -681,6 +681,51 @@ async fn a_message_over_four_megabytes_goes_only_over_smtp() {
     outlook.send_due().await.unwrap();
     assert_eq!(outlook.state(action).await, "done");
     assert_eq!(outlook.smtp.messages.lock().unwrap().len(), 1);
+}
+
+/// Graph gets no request once the time to send the message ended, and the
+/// request stops at that time, as an SMTP send does.
+#[tokio::test]
+async fn a_graph_send_keeps_to_the_deadline_of_the_message() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let token = format!("graph-deadline-{}", address.port());
+    crate::graph::test_server::route(&token, format!("http://{address}"));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connections);
+    // It takes each request and never answers.
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            held.push(tcp);
+        }
+    });
+    let raw = b"Subject: Plans\r\n\r\nHello.\r\n";
+    let owner = crate::net::proxy::Owner::App;
+
+    // The time ends while the send notes that it starts.
+    let slow: smtp::BeforeEnd = Box::pin(async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        Ok(())
+    });
+    let sent = graph::send_mime(owner, &token, raw, Some(now_ms() + 100), slow).await;
+    assert!(matches!(sent, Err(CoreError::Network(_))), "{sent:?}");
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+    let started = std::time::Instant::now();
+    let sent = graph::send_mime(
+        owner,
+        &token,
+        raw,
+        Some(now_ms() + 500),
+        Box::pin(async { Ok(()) }),
+    )
+    .await;
+    assert!(matches!(sent, Err(CoreError::SendUncertain(_))), "{sent:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 #[test]

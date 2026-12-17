@@ -7,7 +7,7 @@ use crate::db::repo;
 use crate::error::{CoreError, Result};
 use crate::exchange::BeforeSend;
 use crate::graph::{self, MimeSend};
-use crate::models::{AccountConfig, AuthKind, MailProtocol, Provider, now_ms};
+use crate::models::{AccountConfig, AuthKind, MailProtocol, Provider};
 use crate::oauth::providers::MS_MAIL_SEND_SCOPE;
 use crate::smtp;
 use crate::sync::engine::{self, SyncCmd, SyncCtx};
@@ -167,15 +167,14 @@ async fn through_graph(
             }
             error => error,
         })?;
-    if message
-        .deadline
-        .is_some_and(|deadline| now_ms() >= deadline)
-    {
-        return Err(CoreError::Network(
-            "the time to send this message ended before it went out".into(),
-        ));
-    }
-    graph::send_mime(config.proxy_owner(), &token, message.raw, before()).await
+    graph::send_mime(
+        config.proxy_owner(),
+        &token,
+        message.raw,
+        message.deadline,
+        before(),
+    )
+    .await
 }
 
 async fn through_smtp(
