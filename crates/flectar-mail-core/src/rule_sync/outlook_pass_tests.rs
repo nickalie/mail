@@ -1056,6 +1056,96 @@ async fn a_linked_rule_that_outlook_marks_read_only_gets_no_writes() {
 }
 
 #[tokio::test]
+async fn a_rule_whose_outlook_rule_became_read_only_stays_after_undo() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let (core, news) = synced(&directory, &outlook).await;
+    let item = link_of(&core, news.id).await.unwrap().server_id;
+    // Only the mark changes, and there is no edit here.
+    outlook.change(&item, |rule| rule["isReadOnly"] = json!(true));
+    let before = outlook.rule(&item).unwrap();
+    let from = outlook.count();
+    sync(&core).await;
+    assert_eq!(get(&core, news.id).await, None);
+    let entry = log(&core).await.remove(0);
+    assert!(matches!(entry.event, Some(SyncEvent::NowReadOnly { .. })));
+    assert!(core.undo_agent_activity(entry.activity.id).await.unwrap());
+    // The rule here gets an inbox rule of its own. It never becomes one
+    // with the read-only rule, which has the same content.
+    until("the rule came back to Outlook", || {
+        outlook.rules().len() == 2
+    })
+    .await;
+    sync(&core).await;
+    sync(&core).await;
+    assert_eq!(get(&core, news.id).await.unwrap().name, "News");
+    assert_ne!(link_of(&core, news.id).await.unwrap().server_id, item);
+    assert_eq!(outlook.rule(&item).unwrap(), before);
+    assert!(
+        outlook
+            .writes_since(from)
+            .iter()
+            .all(|(_, id, _)| *id != item)
+    );
+}
+
+#[tokio::test]
+async fn a_one_way_rule_that_outlook_marks_read_only_stays() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    put(
+        &core,
+        rule(
+            "Old",
+            vec![from("old@shop.example")],
+            vec![RuleAction::MarkRead],
+        ),
+    )
+    .await;
+    outlook.add(json!({
+        "id": "L1",
+        "displayName": "Flectar Mail: Old",
+        "sequence": 1,
+        "isEnabled": true,
+        "hasError": true,
+        "conditions": { "fromAddresses": [{ "emailAddress": { "address": "old@shop.example" } }] },
+        "actions": { "markAsRead": true },
+    }));
+    core.db
+        .write(|conn| {
+            repo::server_rules::set_mirror(
+                conn,
+                1,
+                &Mirror {
+                    allowed: true,
+                    ids: vec!["L1".into()],
+                    ..Mirror::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let before = outlook.rule("L1").unwrap();
+    let from = outlook.count();
+    sync(&core).await;
+    assert!(
+        outlook
+            .writes_since(from)
+            .iter()
+            .all(|(_, id, _)| id != "L1")
+    );
+    assert_eq!(outlook.rule("L1").unwrap(), before);
+    let state = state(&core).await.unwrap();
+    assert!(
+        state
+            .read_only
+            .iter()
+            .any(|read_only| read_only.server_id == "L1")
+    );
+}
+
+#[tokio::test]
 async fn a_rename_of_a_one_way_rule_that_stops_goes_at_the_next_pass() {
     let directory = tempfile::tempdir().unwrap();
     let outlook = Outlook::start().await;

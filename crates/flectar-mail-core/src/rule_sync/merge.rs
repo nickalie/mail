@@ -578,35 +578,41 @@ pub(super) fn plan(
         let Some(server_id) = id_of(&listed[at]) else {
             continue;
         };
-        // An item just like one that a rule here makes: they become one.
-        if let Some(found) = free.iter().position(|(_, form, _)| *form == canonical[at]) {
-            let (rule_id, ..) = free.remove(found);
-            let rule = by_rule(conn, rule_id)?;
-            state.links.push(link(
-                side,
-                &rule,
-                server_id,
-                canonical[at].clone(),
-                Origin::Merged,
-                now,
-            ));
-            same += 1;
-            continue;
-        }
-        if made.contains(server_id) {
-            // The one-way push made it for a rule here that can sync now,
-            // also one that this pass linked: the rule's own item takes its
-            // place.
-            let mut from_rule = false;
-            for (rule, _) in &syncable {
-                if one_way_of(conn, side, account_id, rule, &listed[at])? {
-                    from_rule = true;
-                    break;
-                }
-            }
-            if from_rule {
-                state.doomed.push(server_id.to_owned());
+        // The canonical form leaves out the read-only marks. An item that
+        // the server marks read-only never becomes one with a rule here and
+        // never gives its place to one (2.3): `parse` refuses it, and it
+        // goes to `read_only`.
+        if side.locked(&listed[at]).is_none() {
+            // An item just like one that a rule here makes: they become one.
+            if let Some(found) = free.iter().position(|(_, form, _)| *form == canonical[at]) {
+                let (rule_id, ..) = free.remove(found);
+                let rule = by_rule(conn, rule_id)?;
+                state.links.push(link(
+                    side,
+                    &rule,
+                    server_id,
+                    canonical[at].clone(),
+                    Origin::Merged,
+                    now,
+                ));
+                same += 1;
                 continue;
+            }
+            if made.contains(server_id) {
+                // The one-way push made it for a rule here that can sync now,
+                // also one that this pass linked: the rule's own item takes its
+                // place.
+                let mut from_rule = false;
+                for (rule, _) in &syncable {
+                    if one_way_of(conn, side, account_id, rule, &listed[at])? {
+                        from_rule = true;
+                        break;
+                    }
+                }
+                if from_rule {
+                    state.doomed.push(server_id.to_owned());
+                    continue;
+                }
             }
         }
         match side.parse(&listed[at]) {
