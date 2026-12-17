@@ -15,3 +15,8 @@ of the synced rules among their own places never needs one.
 
 Possible fix: a check in `rules::check`-style for a reorder, from the state (`links[].sequence`,
 `readOnly[].item.sequence`), that refuses the move before it is saved, with the same text.
+
+Note for this fix: the doc of `Link::sequence` (`state.rs:74`) and the first sentence of the `arrange` doc say that
+`sequence` is the place on which the two sides last agreed. Since the `moving` field came, `sequence` is the place of
+the rule on Outlook at the last pass that placed it. While `moving` is set, the agreed place is `moving`, so a check
+must use `moving.or(sequence)`. Correct the two docs with this fix.
