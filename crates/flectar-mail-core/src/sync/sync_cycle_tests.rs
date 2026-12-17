@@ -2535,7 +2535,7 @@ async fn list_status_opens_only_the_folders_that_changed() {
     let mut session = connect(&ctx, &config).await.unwrap();
     let offered = imap::capabilities(&mut session).await.unwrap();
     assert!(offered.list_status);
-    let (hist_tx, _hist_rx) = mpsc::channel(1);
+    let (hist_tx, mut hist_rx) = mpsc::channel(1);
     let remaining = run_cycle(
         &ctx,
         &config,
@@ -2559,6 +2559,10 @@ async fn list_status_opens_only_the_folders_that_changed() {
     server.await.unwrap();
 
     let commands = commands.lock().unwrap().clone();
+    assert!(
+        hist_rx.try_recv().is_err(),
+        "folders whose older mail is all downloaded do not wake the history worker"
+    );
     assert!(
         !commands.iter().any(|command| command.contains(" STATUS ")),
         "LIST-STATUS answered for every folder: {commands:?}"
