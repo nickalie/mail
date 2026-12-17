@@ -990,7 +990,8 @@ async fn a_message_of_one_part_reads_through_the_message() {
     assert_eq!(
         fetch_attachment_bytes(&f.ctx, &mut active, attachment_id)
             .await
-            .unwrap(),
+            .unwrap()
+            .bytes,
         [0, 1, 2, 255]
     );
     f.ctx
@@ -1016,7 +1017,8 @@ async fn a_message_of_one_part_reads_through_the_message() {
     assert_eq!(
         fetch_attachment_bytes(&f.ctx, &mut active, attachment_id)
             .await
-            .unwrap(),
+            .unwrap()
+            .bytes,
         [0, 1, 2, 255]
     );
     let kept = f

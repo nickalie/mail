@@ -15,6 +15,7 @@ mod cleanup;
 pub mod config;
 pub mod db;
 pub mod device_sync;
+mod draft_files;
 pub mod embed;
 pub mod error;
 mod event_categories;
@@ -140,6 +141,9 @@ struct StoredAttachment {
     parent_id: Option<i64>,
     /// Whether the files inside it list in its place, once it's read.
     unpacked: Option<bool>,
+    /// Whether its cached copy is in UTF-8 and the bytes of its sender are
+    /// beside it.
+    converted: bool,
 }
 
 /// A body with the images it shows drawn in, and the attachments it draws.
@@ -174,10 +178,10 @@ pub const MAX_DRAFT_ATTACHMENTS: usize = 32;
 pub const MAX_DRAFT_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const MAX_DRAFT_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
-/// The most bytes of winmail.dat files opening mail fetches to list the
-/// files inside them (#257), as much as a preview reads. Larger ones wait
-/// for a click.
-const MAX_WINMAIL_BYTES_ON_OPEN: i64 = 16 * 1024 * 1024;
+/// The most bytes of winmail.dat and Outlook message files opening mail
+/// fetches to list what they hold (#257), as much as a preview reads.
+/// Larger ones wait for a click.
+const MAX_HOLDING_BYTES_ON_OPEN: i64 = 16 * 1024 * 1024;
 /// Notification rows one database write settles; a dispatch keeps going until
 /// nothing more is due.
 const NOTIFICATION_BATCH: usize = 32;
@@ -626,7 +630,16 @@ fn lowercase_names(names: &[String]) -> Vec<String> {
 fn hides_folders(protocol: MailProtocol) -> bool {
     matches!(
         protocol,
-        MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Pop3
+        MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Pop3 | MailProtocol::Exchange
+    )
+}
+
+/// Whether an account's protocol syncs each folder on its own, so this
+/// device can leave some out (#253).
+fn syncs_per_folder(protocol: MailProtocol) -> bool {
+    matches!(
+        protocol,
+        MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Exchange
     )
 }
 
@@ -2192,7 +2205,8 @@ impl Core {
                     // The next sync weighs skipped server messages against
                     // the new boundary.
                     MailProtocol::Pop3 => {}
-                    // Its mail doesn't sync yet (#809).
+                    // Its next sync lists the folders again when the history
+                    // reaches further back than their listings did.
                     MailProtocol::Exchange => {}
                     MailProtocol::Local => {
                         return Err(CoreError::Other(
@@ -2217,6 +2231,8 @@ impl Core {
     /// Choose what an account downloads ahead of time within its mail history
     /// (#253). An IMAP or JMAP account's worker downloads messages unless only
     /// their headers are wanted, and attachments as well when everything is.
+    /// Gmail and Exchange accounts download whole messages, attachments
+    /// included, unless only their headers are wanted.
     pub async fn set_account_download(
         &self,
         account_id: i64,
@@ -2230,7 +2246,10 @@ impl Core {
                     .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?;
                 if !matches!(
                     config.mail_protocol,
-                    MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Gmail
+                    MailProtocol::Imap
+                        | MailProtocol::Jmap
+                        | MailProtocol::Gmail
+                        | MailProtocol::Exchange
                 ) {
                     return Err(CoreError::Other(format!(
                         "{} downloads mail as its provider allows",
@@ -2349,9 +2368,9 @@ impl Core {
         .await
     }
 
-    /// Choose whether an IMAP or JMAP account's server tells of new mail as
-    /// it arrives (IMAP IDLE, JMAP's event source), or the account checks at
-    /// its interval instead (#251).
+    /// Choose whether an IMAP, JMAP or Gmail account's server tells of new
+    /// mail as it arrives (IMAP IDLE, JMAP's event source; #677 for Gmail),
+    /// or the account checks at its interval instead (#251).
     pub async fn set_account_push(&self, account_id: i64, push: bool) -> Result<()> {
         self.update_sync_settings(account_id, move |settings| settings.push = push)
             .await
@@ -2537,11 +2556,8 @@ impl Core {
                     )));
                 }
                 let hidden_ids = repo::folders::hidden_ids(conn, Some(account_id))?;
-                // IMAP and JMAP accounts choose which folders sync.
-                let per_folder = matches!(
-                    config.mail_protocol,
-                    MailProtocol::Imap | MailProtocol::Jmap
-                );
+                // IMAP, JMAP and Exchange accounts choose which folders sync.
+                let per_folder = syncs_per_folder(config.mail_protocol);
                 let mut folders = repo::folders::list_info(conn, Some(account_id))?
                     .into_iter()
                     .map(|folder| {
@@ -2614,8 +2630,8 @@ impl Core {
         Ok(())
     }
 
-    /// Choose whether this device syncs a folder of an IMAP or JMAP account in
-    /// the background (#253). One left out is checked when it's opened, and
+    /// Choose whether this device syncs a folder of an IMAP, JMAP or Exchange
+    /// account in the background (#253). One left out is checked when it's opened, and
     /// keeps the mail it has. The Inbox, Sent, Drafts and Scheduled always
     /// sync.
     pub async fn set_folder_synced(&self, folder_id: i64, synced: bool) -> Result<()> {
@@ -2627,10 +2643,7 @@ impl Core {
                     .ok_or_else(|| CoreError::NotFound(format!("folder {folder_id}")))?;
                 let mut config = repo::accounts::get_config(&tx, folder.account_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("account {}", folder.account_id)))?;
-                if !matches!(
-                    config.mail_protocol,
-                    MailProtocol::Imap | MailProtocol::Jmap
-                ) {
+                if !syncs_per_folder(config.mail_protocol) {
                     return Err(CoreError::Other(format!(
                         "{} syncs all its folders together",
                         config.email
@@ -2679,12 +2692,7 @@ impl Core {
                     return Ok(None);
                 };
                 let unsynced = repo::accounts::get_config(conn, folder.account_id)?
-                    .filter(|config| {
-                        matches!(
-                            config.mail_protocol,
-                            MailProtocol::Imap | MailProtocol::Jmap
-                        )
-                    })
+                    .filter(|config| syncs_per_folder(config.mail_protocol))
                     .is_some_and(|config| {
                         !repo::folders::syncs(&folder, &config.settings.unsynced_folders)
                     });
@@ -3663,6 +3671,14 @@ impl Core {
             })
             .await?
             .ok_or_else(|| CoreError::NotFound("account".into()))?;
+        // An Exchange account signs in at its organization's own page.
+        if account.mail_protocol == MailProtocol::Exchange && account.auth_kind == AuthKind::Oauth2
+        {
+            credentials::check_available_async(self.credentials.clone()).await?;
+            return self
+                .reauth_exchange(account, &exchange::oauth::REDIRECT_PORTS, open_url)
+                .await;
+        }
         // Only OAuth mailboxes reauth through the browser; password/IMAP
         // accounts recover by re-entering credentials in the account editor.
         let google_scopes;
@@ -3696,6 +3712,222 @@ impl Core {
             }
         };
         self.reconnect(account, outcome).await
+    }
+
+    /// Add an Exchange account that signs in through its organization's
+    /// sign-in page, which `open_url` opens in the browser (#809). An
+    /// Exchange account at the address that signs in this way already signs
+    /// in again.
+    pub async fn add_exchange_account_oauth(
+        &self,
+        args: AddExchangeOAuthArgs,
+        open_url: impl FnOnce(String) -> std::result::Result<(), String> + Send,
+    ) -> Result<Account> {
+        self.add_exchange_account_oauth_at(args, &exchange::oauth::REDIRECT_PORTS, open_url)
+            .await
+    }
+
+    /// [`Core::add_exchange_account_oauth`], with the browser coming back
+    /// at the first of `ports` that's free.
+    pub(crate) async fn add_exchange_account_oauth_at(
+        &self,
+        args: AddExchangeOAuthArgs,
+        ports: &[u16],
+        open_url: impl FnOnce(String) -> std::result::Result<(), String> + Send,
+    ) -> Result<Account> {
+        net::tls::trusted_certificates(&args.connection.trusted_certificate_pem)?;
+        let email = normalize_account_email(&args.email)
+            .ok_or_else(|| CoreError::Auth("enter a valid email address".into()))?;
+        if args.ews_url.len() > 2048 {
+            return Err(CoreError::Auth("an account field is too long".into()));
+        }
+        let ews_url = exchange::web_services_url(&args.ews_url)?;
+        let display_name = args
+            .display_name
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let mut connection = args.connection;
+        // Its mail comes and goes through its web services, over HTTPS.
+        connection.incoming_security = ConnectionSecurity::Tls;
+        connection.smtp_security = ConnectionSecurity::Tls;
+        credentials::check_available_async(self.credentials.clone()).await?;
+        self.recover_incomplete_account_credentials().await?;
+
+        let existing = self
+            .db
+            .read({
+                let email = email.clone();
+                move |conn| repo::accounts::find_by_mailbox(conn, &email)
+            })
+            .await?;
+        if let Some(existing) = existing {
+            if existing.mail_protocol != MailProtocol::Exchange
+                || existing.auth_kind != AuthKind::Oauth2
+            {
+                return Err(CoreError::Auth(format!(
+                    "{} is already added",
+                    existing.email
+                )));
+            }
+            return self.reauth_exchange(existing, ports, open_url).await;
+        }
+
+        // A new account connects as the app does.
+        let endpoint = exchange::Endpoint {
+            url: ews_url.clone(),
+            trusted_certificate_pem: connection.trusted_certificate_pem.clone(),
+            owner: net::proxy::Owner::App,
+        };
+        let (granted, issuer) = self
+            .exchange_sign_in(
+                &endpoint,
+                &email,
+                connection.server_timeout(),
+                ports,
+                open_url,
+            )
+            .await?;
+        let id = self
+            .db
+            .write(move |conn| {
+                repo::accounts::insert_with_sync_state(
+                    conn,
+                    &repo::accounts::NewAccount {
+                        email: &email,
+                        display_name: display_name.as_deref(),
+                        avatar_url: None,
+                        provider: Provider::Generic,
+                        auth_kind: AuthKind::Oauth2,
+                        mail_protocol: MailProtocol::Exchange,
+                        username: &email,
+                        jmap_url: "",
+                        jmap_account_id: None,
+                        ews_url: &ews_url,
+                        incoming_host: "",
+                        incoming_port: 0,
+                        smtp_host: "",
+                        smtp_port: 0,
+                    },
+                    &AccountSettings::new(connection),
+                    repo::accounts::CREDENTIAL_SETUP_STATE,
+                )
+            })
+            .await?;
+        if let Err(error) = self
+            .tokens
+            .store_issued(
+                id,
+                granted.access_token,
+                granted.expires_in,
+                granted.refresh_token,
+                exchange::oauth::CLIENT_ID.to_owned(),
+                issuer.renewal(),
+            )
+            .await
+        {
+            self.rollback_incomplete_account_credentials(id).await;
+            return Err(error);
+        }
+        if let Err(error) = self
+            .db
+            .write(move |conn| repo::accounts::set_sync_state(conn, id, "idle"))
+            .await
+        {
+            self.rollback_incomplete_account_credentials(id).await;
+            return Err(error);
+        }
+        let cfg = self
+            .db
+            .read(move |conn| repo::accounts::get_config(conn, id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound("account".into()))?;
+        self.spawn_actor(cfg).await;
+        self.db
+            .read(move |conn| repo::accounts::get(conn, id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound("account".into()))
+    }
+
+    /// Sign the Exchange account `account` in again through its
+    /// organization's sign-in page, as it signed in before.
+    pub(crate) async fn reauth_exchange(
+        &self,
+        account: Account,
+        ports: &[u16],
+        open_url: impl FnOnce(String) -> std::result::Result<(), String> + Send,
+    ) -> Result<Account> {
+        let account_id = account.id;
+        let config = self
+            .db
+            .read(move |conn| repo::accounts::get_config(conn, account_id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound("account".into()))?;
+        let endpoint = exchange::Endpoint {
+            url: config.ews_url.clone(),
+            trusted_certificate_pem: config.settings.connection.trusted_certificate_pem.clone(),
+            owner: config.proxy_owner(),
+        };
+        let (granted, issuer) = self
+            .exchange_sign_in(
+                &endpoint,
+                &config.email,
+                config.settings.connection.server_timeout(),
+                ports,
+                open_url,
+            )
+            .await?;
+        self.tokens
+            .store_issued(
+                account_id,
+                granted.access_token,
+                granted.expires_in,
+                granted.refresh_token,
+                exchange::oauth::CLIENT_ID.to_owned(),
+                issuer.renewal(),
+            )
+            .await?;
+        self.share_fresh_sign_in(account_id).await;
+        self.resume_account(account_id).await?;
+        self.db
+            .read(move |conn| repo::accounts::get(conn, account_id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound("account".into()))
+    }
+
+    /// Sign in to the Exchange server at `endpoint` through its
+    /// organization's sign-in page, and check that the sign-in opens the
+    /// mailbox of `email`. The requests to the servers wait as long as
+    /// `server_timeout` says, and the browser as long as sign-ins do.
+    async fn exchange_sign_in(
+        &self,
+        endpoint: &exchange::Endpoint,
+        email: &str,
+        server_timeout: std::time::Duration,
+        ports: &[u16],
+        open_url: impl FnOnce(String) -> std::result::Result<(), String> + Send,
+    ) -> Result<(exchange::oauth::Granted, exchange::oauth::Issuer)> {
+        let token = Arc::new(exchange::oauth::SignInToken::default());
+        let client = exchange::Client::with_tokens(endpoint, token.clone())?;
+        let issuer = net::timeouts::scope(
+            server_timeout,
+            exchange::oauth::find_issuer(&client, endpoint.owner),
+        )
+        .await?;
+        let granted = tokio::select! {
+            granted = exchange::oauth::sign_in(
+                &issuer,
+                ports,
+                &self.oauth_redirects,
+                endpoint.owner,
+                open_url,
+            ) => granted?,
+            _ = self.oauth_cancel.notified() => {
+                return Err(CoreError::Auth("sign-in cancelled".into()));
+            }
+        };
+        token.set(granted.access_token.clone());
+        net::timeouts::scope(server_timeout, client.check_mailbox(email)).await?;
+        Ok((granted, issuer))
     }
 
     /// Store a completed sign-in for an existing account and resume its sync,
@@ -4889,7 +5121,7 @@ impl Core {
             .read(move |conn| repo::messages::latest_in_thread(conn, thread_id))
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("thread {thread_id}")))?;
-        self.load_body(id, Some(thread_id), InlineImageLimits::READER)
+        self.load_body(id, Some(thread_id), InlineImageLimits::READER, true)
             .await
     }
 
@@ -4900,11 +5132,13 @@ impl Core {
             .read(move |conn| {
                 let thread = repo::threads::get_summary(conn, thread_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("thread {thread_id}")))?;
-                let messages = repo::messages::list_for_thread(conn, thread_id)?;
+                let mut messages = repo::messages::list_for_thread(conn, thread_id)?;
+                repo::messages::show_messages_inside(conn, &mut messages)?;
                 Ok(ThreadDetail { thread, messages })
             })
             .await?;
         let t_db = t0.elapsed();
+        self.show_draft_files(&mut detail.messages).await?;
         // Resolve embedded cid: images to data: URIs for the native HTML
         // renderer, which cannot fetch cid: URLs. Batched: one DB read and one
         // encode pass for the whole thread.
@@ -4924,7 +5158,8 @@ impl Core {
             };
             mark_shown_attachments(m, &shown);
         }
-        // A winmail.dat lists the files inside it, the newest mail's first.
+        // A winmail.dat lists the files inside it, and an Outlook message
+        // file the message it holds, the newest mail's first.
         self.unpack_on_open(
             detail
                 .messages
@@ -4994,14 +5229,18 @@ impl Core {
     /// A message to read, with the images its body shows drawn in, each
     /// naming its attachment for the reader's menu.
     pub async fn get_body(&self, message_id: i64) -> Result<MessageDetail> {
-        self.load_body(message_id, None, InlineImageLimits::READER)
+        self.load_body(message_id, None, InlineImageLimits::READER, true)
             .await
     }
 
     /// A message to reply to, forward or edit as new: as [`Self::get_body`],
-    /// but its images name no attachment, since what it carries goes out.
+    /// but its images name no attachment, since what it carries goes out,
+    /// and its body as it was written. A message it carries, or one an
+    /// Outlook message file holds, goes along as that file, not in the text,
+    /// as Thunderbird leaves attached messages out of what it quotes
+    /// (`mail.reply_quote_inline`) (#257).
     pub async fn get_body_for_compose(&self, message_id: i64) -> Result<MessageDetail> {
-        self.load_body(message_id, None, InlineImageLimits::QUOTE)
+        self.load_body(message_id, None, InlineImageLimits::QUOTE, false)
             .await
     }
 
@@ -5078,17 +5317,27 @@ impl Core {
         }
     }
 
+    /// `as_shown` is whether its body is as the reader shows it, with the
+    /// messages it carries and those inside its Outlook message files below
+    /// its text, or as it was written (#257).
     async fn load_body(
         &self,
         message_id: i64,
         preview_thread: Option<i64>,
         limits: InlineImageLimits,
+        as_shown: bool,
     ) -> Result<MessageDetail> {
         self.read_body_again(message_id).await;
         let (mut detail, cached_raw_path) = self
             .db
             .read(move |conn| {
-                let detail = repo::messages::detail(conn, message_id)?;
+                let mut detail = repo::messages::detail(conn, message_id)?;
+                if as_shown {
+                    repo::messages::show_messages_inside(conn, std::slice::from_mut(&mut detail))?;
+                } else if let Some(written) = repo::messages::written_body(conn, message_id)? {
+                    detail.text_body = written.text;
+                    detail.html_body = written.html;
+                }
                 let cached_raw_path = if detail.sender_verification.is_verified() {
                     None
                 } else {
@@ -5124,6 +5373,8 @@ impl Core {
         if detail.body_state == "none" {
             self.request_body(detail.account_id, message_id).await;
         }
+        self.show_draft_files(std::slice::from_mut(&mut detail))
+            .await?;
         let mut shown = HashSet::new();
         if let Some(html) = detail.html_body.take() {
             let drawn = if let Some(thread_id) = preview_thread {
@@ -5141,7 +5392,8 @@ impl Core {
             }
         }
         mark_shown_attachments(&mut detail, &shown);
-        // A winmail.dat lists the files inside it.
+        // A winmail.dat lists the files inside it, and an Outlook message
+        // file the message it holds.
         self.unpack_on_open(detail.attachments.iter());
         Ok(detail)
     }
@@ -6236,7 +6488,52 @@ impl Core {
                     })
                     .await?
             }
-            MailProtocol::Exchange => return Err(exchange::mail_not_synced()),
+            MailProtocol::Exchange => {
+                let config = self.folder_account_config(account_id).await?;
+                if name.contains(repo::ews::DELIMITER) {
+                    return Err(CoreError::Other(format!(
+                        "folder names cannot contain the hierarchy separator {:?}",
+                        repo::ews::DELIMITER
+                    )));
+                }
+                let parent_local_id = parent.as_ref().map(|folder| folder.id);
+                let parent_remote = match parent_local_id {
+                    Some(folder_id) => Some(
+                        self.db
+                            .read(move |conn| repo::ews::folder_ews_id(conn, account_id, folder_id))
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::NotFound(format!("remote folder {folder_id}"))
+                            })?,
+                    ),
+                    None => None,
+                };
+                let created = sync::exchange_actions::create_folder(
+                    &self.sync_ctx(),
+                    &config,
+                    parent_remote.as_deref(),
+                    &name,
+                )
+                .await?;
+                let path = parent
+                    .as_ref()
+                    .map(|parent| format!("{}{}{name}", parent.path, repo::ews::DELIMITER))
+                    .unwrap_or(name);
+                self.db
+                    .write(move |conn| {
+                        let tx = conn.transaction()?;
+                        let folder_id = repo::ews::add_folder(
+                            &tx,
+                            account_id,
+                            &created,
+                            parent_local_id,
+                            &path,
+                        )?;
+                        tx.commit()?;
+                        Ok(folder_id)
+                    })
+                    .await?
+            }
             MailProtocol::Pop3 | MailProtocol::Local => {
                 self.db
                     .write(move |conn| {
@@ -6408,7 +6705,30 @@ impl Core {
                     })
                     .await?;
             }
-            MailProtocol::Exchange => return Err(exchange::mail_not_synced()),
+            MailProtocol::Exchange => {
+                let config = self.folder_account_config(account_id).await?;
+                let remote_id = self
+                    .db
+                    .read(move |conn| repo::ews::folder_ews_id(conn, account_id, folder_id))
+                    .await?
+                    .ok_or_else(|| CoreError::NotFound(format!("remote folder {folder_id}")))?;
+                sync::exchange_actions::rename_folder(&self.sync_ctx(), &config, &remote_id, &name)
+                    .await?;
+                let new_name = parent_prefix
+                    .map(|parent| format!("{parent}{delimiter}{name}"))
+                    .unwrap_or_else(|| name.clone());
+                self.db
+                    .write(move |conn| {
+                        let tx = conn.transaction()?;
+                        repo::ews::rename_in_tree(&tx, account_id, &remote_id, &name)?;
+                        repo::folders::rename_tree(
+                            &tx, account_id, &old_name, &new_name, &delimiter,
+                        )?;
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await?;
+            }
             MailProtocol::Pop3 | MailProtocol::Local => {
                 let new_name = parent_prefix
                     .map(|parent| format!("{parent}{delimiter}{name}"))
@@ -6513,7 +6833,40 @@ impl Core {
                 sync::delete_folder_tree(&self.sync_ctx(), account_id, folder.path, delimiter)
                     .await?;
             }
-            MailProtocol::Exchange => return Err(exchange::mail_not_synced()),
+            MailProtocol::Exchange => {
+                let config = self.folder_account_config(account_id).await?;
+                let remote_ids = self
+                    .db
+                    .read({
+                        let ids = tree
+                            .iter()
+                            .map(|candidate| candidate.id)
+                            .collect::<Vec<_>>();
+                        move |conn| {
+                            let mut remote_ids = Vec::new();
+                            for id in ids {
+                                remote_ids.extend(repo::ews::folder_ews_id(conn, account_id, id)?);
+                            }
+                            Ok(remote_ids)
+                        }
+                    })
+                    .await?;
+                // The folder goes with those in it, so it alone is named.
+                let remote_id = self
+                    .db
+                    .read(move |conn| repo::ews::folder_ews_id(conn, account_id, folder_id))
+                    .await?
+                    .ok_or_else(|| CoreError::NotFound(format!("remote folder {folder_id}")))?;
+                sync::exchange_actions::delete_folder(&self.sync_ctx(), &config, &remote_id)
+                    .await?;
+                self.db
+                    .write(move |conn| {
+                        repo::ews::change_tree(conn, account_id, &[], &remote_ids, false)
+                    })
+                    .await?;
+                sync::delete_folder_tree(&self.sync_ctx(), account_id, folder.path, delimiter)
+                    .await?;
+            }
             // The folders and their mail exist only here.
             MailProtocol::Pop3 | MailProtocol::Local => {
                 sync::delete_folder_tree(&self.sync_ctx(), account_id, folder.path, delimiter)
@@ -7724,7 +8077,9 @@ impl Core {
                 let tx = conn.transaction()?;
                 // An agent changes only its own draft, unchanged and not in
                 // Trash or Spam. The check is part of the save transaction.
-                if agent.is_some()
+                // Also a draft that the user changed or threw away while the
+                // files of the agent were read stays as it is.
+                if by_agent
                     && let Some(id) = in_place
                     && !repo::agent_drafts::unchanged(&tx, id)?
                 {
@@ -7895,6 +8250,11 @@ impl Core {
                                                            html_body = excluded.html_body",
                     rusqlite::params![draft_id, args.body_text, args.body_html],
                 )?;
+                // What was written is all its body now (#257).
+                tx.execute(
+                    "DELETE FROM written_bodies WHERE message_id = ?1",
+                    rusqlite::params![draft_id],
+                )?;
                 tx.execute(
                     "UPDATE messages SET body_state = 'cached', snippet = ?2 WHERE id = ?1",
                     rusqlite::params![draft_id, crate::mime::make_snippet(&args.body_text)],
@@ -8031,14 +8391,20 @@ impl Core {
             .read(move |conn| {
                 let mut draft = conn
                     .query_row(
+                        // Its body as it was written, without a message it
+                        // carries, which goes along as a file (#257).
                         "SELECT m.account_id, m.from_name, m.from_addr,
                                 m.to_json, m.cc_json, m.bcc_json, m.subject,
-                                COALESCE(b.text_body, ''), b.html_body,
+                                COALESCE(CASE WHEN w.message_id IS NULL THEN b.text_body
+                                              ELSE w.text_body END, ''),
+                                CASE WHEN w.message_id IS NULL THEN b.html_body
+                                     ELSE w.html_body END,
                                 COALESCE(dm.mode, 'new'), dm.in_reply_to_message_id,
                                 m.is_draft, dm.in_reply_to_header, m.receipt_to IS NOT NULL,
                                 m.importance
                          FROM messages m
                          LEFT JOIN message_bodies b ON b.message_id = m.id
+                         LEFT JOIN written_bodies w ON w.message_id = m.id
                          LEFT JOIN drafts_meta dm ON dm.message_id = m.id
                          WHERE m.id = ?1",
                         rusqlite::params![draft_id],
@@ -8167,7 +8533,7 @@ impl Core {
                     .query_row(
                         "SELECT m.account_id, m.thread_id, m.folder_id, m.uid, m.is_draft,
                                 COALESCE(f.role, ''), m.gm_msgid, m.gmail_draft_id,
-                                a.mail_protocol, m.jmap_id
+                                a.mail_protocol, m.jmap_id, m.ews_id IS NOT NULL
                          FROM messages m LEFT JOIN folders f ON f.id = m.folder_id
                          JOIN accounts a ON a.id = m.account_id
                          WHERE m.id = ?1",
@@ -8184,6 +8550,7 @@ impl Core {
                                 row.get::<_, Option<String>>(7)?,
                                 row.get::<_, MailProtocol>(8)?,
                                 row.get::<_, Option<String>>(9)?,
+                                row.get::<_, bool>(10)?,
                             ))
                         },
                     )
@@ -8289,10 +8656,13 @@ impl Core {
                         staged_paths = repo::messages::take_draft_attachment_paths(conn, draft_id)?;
                         repo::messages::delete(conn, draft_id)?;
                     }
-                    MailProtocol::Imap if row.3.is_some() && row.5 != roles::TRASH => {
-                        // This draft exists on IMAP. Move it optimistically and
-                        // queue the matching remote move so the next sync cannot
-                        // resurrect the local row in Drafts.
+                    MailProtocol::Imap | MailProtocol::Exchange
+                        if (row.3.is_some() || row.10) && row.5 != roles::TRASH =>
+                    {
+                        // This draft exists on the IMAP or Exchange server.
+                        // Move it optimistically and queue the matching remote
+                        // move so the next sync cannot resurrect the local row
+                        // in Drafts.
                         let trash = repo::folders::by_role(conn, row.0, roles::TRASH)?
                             .ok_or_else(|| CoreError::NotFound("no trash folder".into()))?;
                         let payload = serde_json::json!({
@@ -8670,10 +9040,26 @@ impl Core {
 
     /// Return a stable cached attachment path. Legacy messages extract from
     /// their raw MIME; selectively-cached messages download only the requested
-    /// IMAP section through the priority reader. A file inside a winmail.dat
+    /// IMAP section through the priority reader. A file of a draft gives the
+    /// file that the composer or an agent attached. A file inside a winmail.dat
     /// comes out of the winmail.dat's copy, and a winmail.dat lists the files
     /// inside it in its place once it's here (#257).
     pub async fn get_attachment(&self, attachment_id: i64) -> Result<String> {
+        self.attachment_file(attachment_id, false).await
+    }
+
+    /// As [`Self::get_attachment`], but the file has the bytes of its sender.
+    /// The other file has text in UTF-8.
+    pub async fn original_attachment(&self, attachment_id: i64) -> Result<String> {
+        self.attachment_file(attachment_id, true).await
+    }
+
+    async fn attachment_file(&self, attachment_id: i64, original: bool) -> Result<String> {
+        // A file of a draft is already here, as the composer or an agent
+        // attached it.
+        if let Some(row_id) = draft_files::staged_row_id(attachment_id) {
+            return self.staged_file_path(row_id).await;
+        }
         let fetch_lock = self.attachment_lock(attachment_id).await;
         let _fetch_guard = fetch_lock.lock().await;
 
@@ -8684,17 +9070,35 @@ impl Core {
             return self.file_inside(container_id, attachment_id, stored).await;
         }
         let unread = stored.unpacked.is_none()
-            && crate::mime::tnef::is_tnef(stored.mime_type.as_deref(), stored.filename.as_deref());
-        let path = self.cached_attachment(attachment_id, stored).await?;
+            && crate::mime::holds_files(stored.mime_type.as_deref(), stored.filename.as_deref());
+        if unread && let Some(path) = &stored.file_path {
+            // An older version cached text in UTF-8, with the bytes of the
+            // sender beside it. After a second use of an id, those bytes can be
+            // of a different file. Thus they replace only their own UTF-8 copy.
+            let original = std::path::Path::new(path).with_file_name(ORIGINAL_ATTACHMENT);
+            if let Ok(bytes) =
+                crate::file_io::read(original, MAX_CACHED_MESSAGE_BYTES, "attachment cache").await
+                && let Ok(copy) =
+                    crate::file_io::read(path, MAX_CACHED_MESSAGE_BYTES, "attachment cache").await
+                && copy == String::from_utf8_lossy(&bytes).as_bytes()
+            {
+                crate::file_io::write_atomic(path, &bytes, "attachment cache").await?;
+            }
+        }
+        let name = stored.filename.clone();
+        let path = self
+            .cached_attachment(attachment_id, stored, original)
+            .await?;
         if unread {
-            self.unpack(attachment_id, &path).await;
+            self.unpack(attachment_id, &path, name).await;
         }
         Ok(path)
     }
 
     /// What attachment `attachment_id` stands for (#257): the files inside a
-    /// winmail.dat, which is fetched and read first if need be, or else
-    /// itself. The reader lists these in its place, and a forward sends them.
+    /// winmail.dat, or the message an Outlook message file holds, fetched and
+    /// read first if need be, or else itself. The reader lists these in its
+    /// place, with the files of that message, and a forward sends them.
     pub async fn files_inside(&self, attachment_id: i64) -> Result<Vec<AttachmentMeta>> {
         self.get_attachment(attachment_id).await?;
         self.db
@@ -8707,7 +9111,12 @@ impl Core {
             .read(move |conn| {
                 conn.query_row(
                     "SELECT message_id, part_id, imap_section, filename, mime_type, file_path,
-                            jmap_blob_id, parent_id, unpacked
+                            jmap_blob_id, parent_id, unpacked,
+                            -- Text that the MIME parser changed to UTF-8.
+                            jmap_blob_id IS NULL AND (mime_type IS NULL OR mime_type LIKE 'text%')
+                              AND (imap_section IS NOT NULL OR EXISTS (
+                                SELECT 1 FROM messages m
+                                WHERE m.id = attachments.message_id AND m.raw_path IS NOT NULL))
                      FROM attachments WHERE id = ?1",
                     rusqlite::params![attachment_id],
                     |r| {
@@ -8721,6 +9130,7 @@ impl Core {
                             jmap_blob_id: r.get(6)?,
                             parent_id: r.get(7)?,
                             unpacked: r.get(8)?,
+                            converted: r.get(9)?,
                         })
                     },
                 )
@@ -8744,11 +9154,14 @@ impl Core {
     }
 
     /// The cached copy of attachment `attachment_id`, whose row is `stored`,
-    /// downloaded or extracted first if need be.
+    /// downloaded or extracted first if need be. With `original`, the copy has
+    /// the bytes of its sender. The copy that this stores of a winmail.dat
+    /// always has them.
     async fn cached_attachment(
         &self,
         attachment_id: i64,
         stored: StoredAttachment,
+        original: bool,
     ) -> Result<String> {
         let StoredAttachment {
             message_id,
@@ -8758,9 +9171,19 @@ impl Core {
             mime_type,
             file_path,
             jmap_blob_id,
+            converted,
             ..
         } = stored;
-        if let Some(path) = self.still_cached(attachment_id, file_path).await {
+        if original && converted {
+            // A file that an older version cached has no original. Read it
+            // again.
+            if let Some(path) = &file_path {
+                let path = std::path::Path::new(path).with_file_name(ORIGINAL_ATTACHMENT);
+                if tokio::fs::metadata(&path).await.is_ok() {
+                    return Ok(path.to_string_lossy().into_owned());
+                }
+            }
+        } else if let Some(path) = self.still_cached(attachment_id, file_path).await {
             return Ok(path);
         }
 
@@ -8803,7 +9226,7 @@ impl Core {
             }
             _ => None,
         };
-        let (bytes, parsed_name) = if let Some(value) = legacy {
+        let (mut file, parsed_name) = if let Some(value) = legacy {
             value
         } else {
             let handle = self
@@ -8815,18 +9238,26 @@ impl Core {
                 .ok_or_else(|| CoreError::NotFound(format!("account {}", row.account_id)))?;
             (handle.fetch_attachment(attachment_id).await?, None)
         };
+        // A winmail.dat or an Outlook message file is not text, also if its
+        // part gives no type.
+        if crate::mime::holds_files(mime_type.as_deref(), filename.as_deref())
+            && let Some(bytes) = &file.original
+        {
+            file.bytes.clone_from(bytes);
+        }
         self.store_attachment_file(
             attachment_id,
             row.account_id,
             filename.or(parsed_name),
             mime_type.as_deref(),
-            &bytes,
+            &file,
+            original,
         )
         .await
     }
 
     /// The copy of file `attachment_id`, whose row is `stored`, which
-    /// winmail.dat `container_id` holds (#257): cut out of the winmail.dat's
+    /// attachment `container_id` holds (#257): cut out of the container's
     /// own copy, fetched first if need be.
     async fn file_inside(
         &self,
@@ -8845,9 +9276,7 @@ impl Core {
         if let Some(path) = self.still_cached(attachment_id, file_path).await {
             return Ok(path);
         }
-        let index = part_id
-            .and_then(|index| index.parse::<usize>().ok())
-            .ok_or_else(|| CoreError::NotFound("attachment part".into()))?;
+        let part_id = part_id.ok_or_else(|| CoreError::NotFound("attachment part".into()))?;
         let account_id = self
             .db
             .read(move |conn| repo::messages::get_row(conn, message_id))
@@ -8858,44 +9287,38 @@ impl Core {
             let fetch_lock = self.attachment_lock(container_id).await;
             let _fetch_guard = fetch_lock.lock().await;
             let stored = self.stored_attachment(container_id).await?;
-            self.cached_attachment(container_id, stored).await?
+            self.cached_attachment(container_id, stored, false).await?
         };
         let stream =
             crate::file_io::read(&container, MAX_CACHED_MESSAGE_BYTES, "attachment cache").await?;
         let name = filename.clone();
-        let bytes = tokio::task::spawn_blocking(move || {
-            let file = crate::mime::tnef::files(&stream)?.into_iter().nth(index)?;
-            // Only ever the file it was listed as.
-            if file.name != name {
-                return None;
-            }
-            let mut bytes = stream;
-            bytes.truncate(file.data.end);
-            bytes.drain(..file.data.start);
-            Some(bytes)
-        })
-        .await
-        .map_err(|error| CoreError::Other(error.to_string()))?
-        .ok_or_else(|| CoreError::NotFound("attachment part".into()))?;
+        let bytes =
+            tokio::task::spawn_blocking(move || cut_file_inside(stream, &part_id, name.as_deref()))
+                .await
+                .map_err(|error| CoreError::Other(error.to_string()))?
+                .ok_or_else(|| CoreError::NotFound("attachment part".into()))?;
         self.store_attachment_file(
             attachment_id,
             account_id,
             filename,
             mime_type.as_deref(),
-            &bytes,
+            &bytes.into(),
+            false,
         )
         .await
     }
 
-    /// Writes `bytes`, attachment `attachment_id` of account `account_id`,
+    /// Writes `file`, attachment `attachment_id` of account `account_id`,
     /// named `name`, to its stable place in the cache, and records it there.
+    /// With `original`, gives the copy with the bytes of its sender.
     async fn store_attachment_file(
         &self,
         attachment_id: i64,
         account_id: i64,
         name: Option<String>,
         mime_type: Option<&str>,
-        bytes: &[u8],
+        file: &crate::mime::AttachmentBytes,
+        original: bool,
     ) -> Result<String> {
         let mut safe_name = safe_filename(
             &name
@@ -8926,7 +9349,11 @@ impl Core {
                 "attachment name did not reduce to a safe file name".into(),
             ));
         }
-        crate::file_io::write_atomic(&path, bytes, "attachment cache").await?;
+        let original_path = path.with_file_name(ORIGINAL_ATTACHMENT);
+        if let Some(bytes) = &file.original {
+            crate::file_io::write_atomic(&original_path, bytes, "attachment cache").await?;
+        }
+        crate::file_io::write_atomic(&path, &file.bytes, "attachment cache").await?;
 
         let path_str = path.to_string_lossy().to_string();
         let p = path_str.clone();
@@ -8942,25 +9369,40 @@ impl Core {
         if let Err(error) = self.index_attachment_text(attachment_id, &path).await {
             tracing::debug!(%error,"attachment text indexing deferred");
         }
+        if original && file.original.is_some() {
+            return Ok(original_path.to_string_lossy().into_owned());
+        }
         Ok(path_str)
     }
 
-    /// Lists the files inside winmail.dat `attachment_id` in its place, read
-    /// from its copy at `path` (#257), or, when it can't be read or holds
-    /// none, the winmail.dat itself as it would any other file, as eM Client
-    /// and Roundcube do. Its download stands either way.
-    async fn unpack(&self, attachment_id: i64, path: &str) {
-        let files = match read_winmail(path).await {
-            Ok(files) => files,
+    /// Lists in place of attachment `attachment_id`, named `name`, what it
+    /// holds, read from its copy at `path` (#257): the files inside a
+    /// winmail.dat, or the message an Outlook message file holds, as a .eml
+    /// file, and that message's files. That message also shows below the
+    /// text of its mail. One that can't be read, or holds nothing, lists as
+    /// itself as any other file does, as eM Client and Roundcube list them.
+    /// Its download stands either way.
+    async fn unpack(&self, attachment_id: i64, path: &str, name: Option<String>) {
+        let inside = match read_inside(path, name).await {
+            Ok(inside) => inside,
             Err(error) => {
-                tracing::debug!(attachment_id, %error, "winmail.dat not read");
+                tracing::debug!(attachment_id, %error, "attachment holding files not read");
                 return;
             }
+        };
+        let (files, message) = match inside {
+            Some(Inside { files, message }) => (Some(files), message),
+            None => (None, None),
         };
         match self
             .db
             .write(move |conn| {
-                repo::messages::set_files_inside(conn, attachment_id, files.as_deref())
+                repo::messages::set_files_inside(
+                    conn,
+                    attachment_id,
+                    files.as_deref(),
+                    message.as_ref(),
+                )
             })
             .await
         {
@@ -8969,17 +9411,17 @@ impl Core {
             }),
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(attachment_id, %error, "could not list the files of a winmail.dat");
+                tracing::warn!(attachment_id, %error, "could not list the files an attachment holds");
             }
         }
     }
 
-    /// Reads in the background the winmail.dat files among `attachments`,
-    /// newest first, that [`winmail_to_unpack`] picks, so opening their mail
-    /// shows the files inside them (#257). A MailUpdated event brings those
-    /// files.
+    /// Reads in the background the attachments holding files among
+    /// `attachments`, newest first, that [`to_unpack_on_open`] picks, so
+    /// opening their mail shows what they hold (#257). A MailUpdated event
+    /// brings it.
     fn unpack_on_open<'a>(&self, attachments: impl Iterator<Item = &'a AttachmentMeta>) {
-        let ids = winmail_to_unpack(attachments);
+        let ids = to_unpack_on_open(attachments);
         if ids.is_empty() {
             return;
         }
@@ -8987,7 +9429,7 @@ impl Core {
         tokio::spawn(async move {
             for id in ids {
                 if let Err(error) = core.get_attachment(id).await {
-                    tracing::debug!(attachment_id = id, %error, "winmail.dat not fetched");
+                    tracing::debug!(attachment_id = id, %error, "attachment holding files not fetched");
                 }
             }
         });
@@ -14387,11 +14829,12 @@ async fn copy_model_files(
     Ok(())
 }
 
-/// The winmail.dat files among `attachments`, in their order, that opening
-/// their mail reads (#257), as many as fit in MAX_WINMAIL_BYTES_ON_OPEN
-/// together. One of unknown size waits until it's opened.
-fn winmail_to_unpack<'a>(attachments: impl Iterator<Item = &'a AttachmentMeta>) -> Vec<i64> {
-    let mut budget = MAX_WINMAIL_BYTES_ON_OPEN;
+/// The attachments holding files among `attachments`, in their order, that
+/// opening their mail reads (#257), as many as fit in
+/// MAX_HOLDING_BYTES_ON_OPEN together. One of unknown size waits until it's
+/// opened.
+fn to_unpack_on_open<'a>(attachments: impl Iterator<Item = &'a AttachmentMeta>) -> Vec<i64> {
+    let mut budget = MAX_HOLDING_BYTES_ON_OPEN;
     attachments
         .filter(|attachment| attachment.holds_files)
         .filter(|attachment| match attachment.size {
@@ -14405,16 +14848,101 @@ fn winmail_to_unpack<'a>(attachments: impl Iterator<Item = &'a AttachmentMeta>) 
         .collect()
 }
 
-/// The files inside the winmail.dat at `path` as they list (#257), or None
-/// when it isn't one or is too large to read.
-async fn read_winmail(path: &str) -> Result<Option<Vec<repo::messages::FileInside>>> {
+/// What an attachment holding files holds (#257).
+struct Inside {
+    /// What lists in its place.
+    files: Vec<repo::messages::FileInside>,
+    /// The message an Outlook message file holds, as the body shows it.
+    message: Option<crate::mime::EmbeddedMessage>,
+}
+
+/// What the attachment at `path`, named `name`, holds (#257), or None when
+/// it holds nothing that reads or is too large to read.
+async fn read_inside(path: &str, name: Option<String>) -> Result<Option<Inside>> {
     if tokio::fs::metadata(path).await?.len() > MAX_CACHED_MESSAGE_BYTES as u64 {
         return Ok(None);
     }
     let stream = crate::file_io::read(path, MAX_CACHED_MESSAGE_BYTES, "attachment cache").await?;
-    tokio::task::spawn_blocking(move || winmail_files(&stream))
+    tokio::task::spawn_blocking(move || inside(&stream, name.as_deref()))
         .await
         .map_err(|error| CoreError::Other(error.to_string()))
+}
+
+/// What attachment `stream`, named `name`, holds (#257): what an Outlook
+/// message file holds when it is one, else the files of a winmail.dat.
+fn inside(stream: &[u8], name: Option<&str>) -> Option<Inside> {
+    if crate::mime::msg::is_compound_file(stream) {
+        return message_file_inside(stream, name);
+    }
+    Some(Inside {
+        files: winmail_files(stream)?,
+        message: None,
+    })
+}
+
+/// What Outlook message file `stream`, named `name`, holds as it lists
+/// (#257): the message, as a .eml file named after it, then the message's
+/// files as those of a message forwarded inside another list, which a forward
+/// leaves inside the message.
+fn message_file_inside(stream: &[u8], name: Option<&str>) -> Option<Inside> {
+    let file = crate::mime::message_file(stream)?;
+    let name = name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(crate::mime::msg::message_name)
+        .or_else(|| crate::mime::message_file_name(&file.shown.headers.subject));
+    let mut files = Vec::with_capacity(file.files.len() + 1);
+    files.push(repo::messages::FileInside {
+        part_id: "0".to_owned(),
+        name,
+        mime_type: "message/rfc822".to_owned(),
+        content_id: None,
+        size: i64::try_from(file.eml.len()).unwrap_or(i64::MAX),
+        is_inline: false,
+    });
+    files.extend(file.files.into_iter().map(|part| {
+        repo::messages::FileInside {
+            part_id: format!("0.{}", part.part_id),
+            name: part.filename,
+            mime_type: part
+                .mime_type
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            content_id: part.content_id,
+            size: part.size,
+            is_inline: part.is_inline,
+        }
+    }));
+    Some(Inside {
+        files,
+        message: Some(file.shown),
+    })
+}
+
+/// File `part_id` of attachment `stream` (#257) while it is the file named
+/// `name` it was listed as: inside a winmail.dat, the file at that index;
+/// inside an Outlook message file, `0` for the message it holds, and `0.`
+/// and a part id for one of that message's files.
+fn cut_file_inside(stream: Vec<u8>, part_id: &str, name: Option<&str>) -> Option<Vec<u8>> {
+    if crate::mime::msg::is_compound_file(&stream) {
+        let eml = crate::mime::msg::to_eml(&stream)?;
+        let Some(part_id) = part_id.strip_prefix("0.") else {
+            return (part_id == "0").then_some(eml);
+        };
+        let (file, listed) = crate::mime::extract_attachment(&eml, part_id).ok()?;
+        // Text stays as the sender sent it, as in a winmail.dat.
+        let bytes = file.original.unwrap_or(file.bytes);
+        // A message named after its subject has no name of its own.
+        return (listed.is_none() || listed.as_deref() == name).then_some(bytes);
+    }
+    let index = part_id.parse::<usize>().ok()?;
+    let file = crate::mime::tnef::files(&stream)?.into_iter().nth(index)?;
+    if file.name.as_deref() != name {
+        return None;
+    }
+    let mut bytes = stream;
+    bytes.truncate(file.data.end);
+    bytes.drain(..file.data.start);
+    Some(bytes)
 }
 
 /// The files inside winmail.dat `stream` as they list (#257), or None when
@@ -14425,7 +14953,10 @@ fn winmail_files(stream: &[u8]) -> Option<Vec<repo::messages::FileInside>> {
     Some(
         files
             .into_iter()
-            .map(|file| repo::messages::FileInside {
+            .enumerate()
+            .map(|(index, file)| repo::messages::FileInside {
+                part_id: index.to_string(),
+                is_inline: false,
                 mime_type: file
                     .mime_type
                     .filter(|media| media != "application/octet-stream")
@@ -14490,7 +15021,7 @@ fn ext_for_mime(mime: &str) -> Option<&'static str> {
 /// name escape the cache. The reserved device names (`CON`, `NUL`, `COM1`, ...)
 /// cannot be opened as files on Windows either, so they are defused too.
 /// Stripping all of this unconditionally keeps one portable cache layout.
-fn safe_filename(name: &str) -> String {
+pub fn safe_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
@@ -14520,6 +15051,10 @@ fn safe_filename(name: &str) -> String {
         base
     }
 }
+
+/// The bytes that the sender gave a text attachment, beside its cached file.
+/// `safe_filename` gives no name that starts with a dot.
+const ORIGINAL_ATTACHMENT: &str = ".original";
 
 /// Longest cached attachment name, in bytes. File systems allow 255 bytes per
 /// name (ext4, APFS) or 255 UTF-16 code units (NTFS), and a UTF-8 byte count is
@@ -15865,7 +16400,8 @@ fn apply_thread_action_keeping(
     // Most thread actions intentionally ignore drafts. Archive and Trash are
     // exceptions: users can file or discard a draft from the Drafts view, and
     // excluding it here made the optimistic removal snap back on reconciliation.
-    // A draft chosen on its own is acted on like any other message.
+    // A draft chosen on its own is acted on like any other message, unless it
+    // waits to be sent.
     let include_drafts = only.is_some()
         || matches!(
             kind,
@@ -17836,6 +18372,67 @@ mod draft_staging_tests {
             request_read_receipt: false,
             importance: Default::default(),
         }
+    }
+
+    /// A draft carrying a message opens as it was written, without the
+    /// message the reader shows below it, and a save here writes all of its
+    /// body (#257).
+    #[tokio::test]
+    async fn issue_257_a_draft_opens_as_it_was_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        core.db
+            .write(|conn| {
+                db::testutil::seed_account(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let source = temp.path().join("note.txt");
+        tokio::fs::write(&source, b"note").await.unwrap();
+        let id = core
+            .save_draft(draft_args(None, &source, "note.txt"))
+            .await
+            .unwrap();
+        // As a draft synced from elsewhere is kept.
+        core.db
+            .write(move |conn| {
+                repo::messages::store_body(
+                    conn,
+                    id,
+                    Some("body\n\n---------- Forwarded message ----------"),
+                    Some("<p>body</p><div class=\"flectar-embedded-message\"></div>"),
+                    None,
+                    true,
+                    None,
+                )?;
+                repo::messages::store_written_body(
+                    conn,
+                    id,
+                    &crate::mime::WrittenBody {
+                        text: Some("body".into()),
+                        html: Some("<p>body</p>".into()),
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let draft = core.get_draft(id).await.unwrap();
+        assert_eq!(draft.body_text, "body");
+        assert_eq!(draft.body_html.as_deref(), Some("<p>body</p>"));
+
+        core.save_draft(SaveDraftArgs {
+            body_text: "edited".into(),
+            body_html: None,
+            ..draft
+        })
+        .await
+        .unwrap();
+        let draft = core.get_draft(id).await.unwrap();
+        assert_eq!(draft.body_text, "edited");
+        assert_eq!(draft.body_html, None);
     }
 
     #[tokio::test]
@@ -22794,6 +23391,7 @@ mod winmail_tests {
             is_inline: false,
             in_body: false,
             holds_files,
+            inside_message: false,
         };
         let mib = 1024 * 1024;
         let attachments = [
@@ -22808,16 +23406,33 @@ mod winmail_tests {
             file(6, true, Some(6 * mib)),
             file(7, true, Some(1)),
         ];
-        assert_eq!(winmail_to_unpack(attachments.iter()), [1, 6]);
+        assert_eq!(to_unpack_on_open(attachments.iter()), [1, 6]);
     }
 
     /// A message of account 1 kept on this device, carrying a winmail.dat
-    /// of `stream`: its thread, its id and the winmail.dat's.
+    /// of `stream`, whose part gives the type `mime_type`: its thread, its id
+    /// and the winmail.dat's.
     async fn kept_with_winmail(
         core: &Core,
         dir: &std::path::Path,
         stream: &[u8],
+        mime_type: Option<&'static str>,
     ) -> (i64, i64, i64) {
+        kept_with(core, dir, "winmail.dat", mime_type, stream).await
+    }
+
+    /// A message of account 1 kept on this device, carrying file `bytes`
+    /// named `name`, whose part gives the type `media_type`: its thread, its id and the file's.
+    async fn kept_with(
+        core: &Core,
+        dir: &std::path::Path,
+        name: &'static str,
+        media_type: Option<&'static str>,
+        bytes: &[u8],
+    ) -> (i64, i64, i64) {
+        let content_type = media_type
+            .map(|value| format!("Content-Type: {value}; name=\"{name}\"\r\n"))
+            .unwrap_or_default();
         let raw = format!(
             "From: sender@example.com\r\n\
              To: me@test.dev\r\n\
@@ -22830,18 +23445,17 @@ mod winmail_tests {
              \r\n\
              See attached.\r\n\
              --b\r\n\
-             Content-Type: application/ms-tnef; name=winmail.dat\r\n\
-             Content-Disposition: attachment; filename=winmail.dat\r\n\
+             {content_type}Content-Disposition: attachment; filename=\"{name}\"\r\n\
              Content-Transfer-Encoding: base64\r\n\
              \r\n\
              {}\r\n\
              --b--\r\n",
-            base64::engine::general_purpose::STANDARD.encode(stream)
+            base64::engine::general_purpose::STANDARD.encode(bytes)
         );
         let original = dir.join("report.eml");
         std::fs::write(&original, raw).unwrap();
         let path = original.to_string_lossy().into_owned();
-        let size = stream.len() as i64;
+        let size = bytes.len() as i64;
         core.db
             .write(move |conn| {
                 db::testutil::seed_account(conn);
@@ -22858,13 +23472,45 @@ mod winmail_tests {
                 )?;
                 conn.execute(
                     "INSERT INTO attachments (message_id, part_id, filename, mime_type, size, is_inline)
-                     VALUES (?1, '0', 'winmail.dat', 'application/ms-tnef', ?2, 0)",
-                    rusqlite::params![id, size],
+                     VALUES (?1, '0', ?2, ?3, ?4, 0)",
+                    rusqlite::params![id, name, media_type, size],
                 )?;
                 Ok((thread_id, id, conn.last_insert_rowid()))
             })
             .await
             .unwrap()
+    }
+
+    /// Waits until attachment `container` of thread `thread_id` was read,
+    /// which a MailUpdated event says.
+    async fn read_once(
+        core: &Core,
+        events: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+        thread_id: i64,
+        container: i64,
+    ) -> Option<bool> {
+        let unpacked = || {
+            core.db.read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT unpacked FROM attachments WHERE id = ?1",
+                    [container],
+                    |row| row.get::<_, Option<bool>>(0),
+                )?)
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Ok(CoreEvent::MailUpdated { thread_ids }) = events.recv().await
+                    && thread_ids.contains(&thread_id)
+                    && unpacked().await.unwrap().is_some()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        unpacked().await.unwrap()
     }
 
     fn names(files: &[AttachmentMeta]) -> Vec<(Option<&str>, Option<&str>, bool)> {
@@ -22894,7 +23540,7 @@ mod winmail_tests {
             ("data", b"\x00\x01"),
         ]);
         let (thread_id, message_id, container) =
-            kept_with_winmail(&core, temp.path(), &stream).await;
+            kept_with_winmail(&core, temp.path(), &stream, Some("application/ms-tnef")).await;
         let mut events = core.bus.subscribe();
 
         let opened = core.get_body(message_id).await.unwrap();
@@ -22952,21 +23598,330 @@ mod winmail_tests {
         assert_eq!(names(&thread.messages[0].attachments), names(&listed));
     }
 
-    /// A winmail.dat that holds no files, or isn't one, is a file itself,
-    /// as other mail apps show it (#257).
+    /// An Outlook message file attached to mail lists as the message it
+    /// holds, a .eml file, and that message's files, each coming out of its
+    /// copy. The message shows below the text, its pictures drawn, and
+    /// search finds it, but only the reader shows it (#257).
     #[tokio::test]
-    async fn a_winmail_dat_without_files_stays_a_file() {
-        for stream in [crate::mime::tnef::winmail(&[]), b"not a stream".to_vec()] {
+    async fn an_outlook_message_file_opens_as_the_message_it_holds() {
+        use crate::mime::msg::fixture::{Object, msg};
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+            )
+            .unwrap();
+        let file = msg(
+            &Object::new()
+                .string(0x001A, "IPM.Note")
+                .string(0x0037, "Quarterly numbers")
+                .string(0x0042, "Bo Chen")
+                .string(0x0064, "SMTP")
+                .string(0x0065, "bo@example.com")
+                .string(0x1000, "Numbers attached, zebra.")
+                .binary(
+                    0x1013,
+                    b"<p>Numbers attached, zebra.</p><img src=\"cid:chart@example.com\">",
+                )
+                .long(0x3FDE, 65001)
+                .attachment(
+                    Object::new()
+                        .long(0x3705, 1)
+                        .string(0x3707, "chart.png")
+                        .string(0x370E, "image/png")
+                        .string(0x3712, "chart@example.com")
+                        .binary(0x3701, &png),
+                )
+                .attachment(
+                    Object::new()
+                        .long(0x3705, 1)
+                        .string(0x3707, "numbers.csv")
+                        .binary(0x3701, b"q,n\n1,2\n"),
+                ),
+            &[],
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        let (thread_id, message_id, container) = kept_with(
+            &core,
+            temp.path(),
+            "Quarterly numbers.msg",
+            Some("application/vnd.ms-outlook"),
+            &file,
+        )
+        .await;
+        let mut events = core.bus.subscribe();
+
+        let opened = core.get_body(message_id).await.unwrap();
+        assert_eq!(
+            names(&opened.attachments),
+            [(
+                Some("Quarterly numbers.msg"),
+                Some("application/vnd.ms-outlook"),
+                true
+            )]
+        );
+        assert_eq!(opened.text_body.as_deref(), Some("See attached."));
+        assert_eq!(
+            read_once(&core, &mut events, thread_id, container).await,
+            Some(true)
+        );
+
+        let read = core.get_body(message_id).await.unwrap();
+        assert_eq!(
+            names(&read.attachments),
+            [
+                (Some("Quarterly numbers.eml"), Some("message/rfc822"), false),
+                (Some("chart.png"), Some("image/png"), false),
+                (Some("numbers.csv"), Some("text/csv"), false),
+            ]
+        );
+        // The picture the message shows is drawn, not listed.
+        assert_eq!(
+            read.attachments
+                .iter()
+                .map(|file| file.in_body)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        // The message's files are listed after it, and a forward carries
+        // them inside it.
+        assert_eq!(
+            read.attachments
+                .iter()
+                .map(|file| file.inside_message)
+                .collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        let text = read.text_body.as_deref().unwrap();
+        assert!(
+            text.starts_with("See attached.\n\n---------- Forwarded message ----------\n"),
+            "{text}"
+        );
+        assert!(text.contains("Subject: Quarterly numbers"), "{text}");
+        assert!(text.ends_with("Numbers attached, zebra."), "{text}");
+        let html = read.html_body.as_deref().unwrap();
+        assert!(html.contains("flectar-embedded-message"), "{html}");
+        assert!(html.contains("<p>Numbers attached, zebra.</p>"), "{html}");
+        assert!(html.contains("data:image/png;base64,"), "{html}");
+
+        let eml =
+            std::fs::read(core.get_attachment(read.attachments[0].id).await.unwrap()).unwrap();
+        let message = mail_parser::MessageParser::default().parse(&eml).unwrap();
+        assert_eq!(message.subject(), Some("Quarterly numbers"));
+        assert_eq!(
+            std::fs::read(core.get_attachment(read.attachments[1].id).await.unwrap()).unwrap(),
+            png
+        );
+        assert_eq!(
+            std::fs::read(core.get_attachment(read.attachments[2].id).await.unwrap()).unwrap(),
+            b"q,n\n1,2\n"
+        );
+        // A forward that listed the file before it was read sends the
+        // message, its files inside it.
+        assert_eq!(
+            names(&core.files_inside(container).await.unwrap()),
+            names(&read.attachments[..1])
+        );
+
+        let thread = core.get_thread(thread_id).await.unwrap();
+        assert_eq!(
+            names(&thread.messages[0].attachments),
+            names(&read.attachments)
+        );
+        assert_eq!(
+            thread.messages[0].text_body.as_deref(),
+            read.text_body.as_deref()
+        );
+        assert!(
+            thread.messages[0]
+                .html_body
+                .as_deref()
+                .unwrap()
+                .contains("<p>Numbers attached, zebra.</p>")
+        );
+        let (found, stored) = core
+            .db
+            .read(move |conn| {
+                let found: Vec<i64> = conn
+                    .prepare("SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'zebra'")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((found, repo::messages::detail(conn, message_id)?.text_body))
+            })
+            .await
+            .unwrap();
+        assert_eq!(found, [message_id]);
+        // Sending, saving or quoting it elsewhere takes the body as it came.
+        assert_eq!(stored.as_deref(), Some("See attached."));
+        // So does a reply, forward or copy edited as new, the message going
+        // along as its file.
+        let compose = core.get_body_for_compose(message_id).await.unwrap();
+        assert_eq!(compose.text_body.as_deref(), Some("See attached."));
+        assert_eq!(compose.html_body, None);
+        assert_eq!(names(&compose.attachments), names(&read.attachments));
+    }
+
+    /// The MIME parser reads a part that gives no type as text. An Outlook
+    /// message file in such a part opens as the message it holds too, and the
+    /// text files of that message have the bytes of their sender.
+    #[tokio::test]
+    async fn an_outlook_message_file_without_a_type_keeps_the_bytes_of_its_files() {
+        use crate::mime::msg::fixture::{Object, msg};
+        let notes = b"caf\xe9\r\n";
+        let file = msg(
+            &Object::new()
+                .string(0x001A, "IPM.Note")
+                .string(0x0037, "Menu")
+                .string(0x1000, "The menu.")
+                .attachment(
+                    Object::new()
+                        .long(0x3705, 1)
+                        .string(0x3707, "notes.txt")
+                        .binary(0x3701, notes),
+                ),
+            &[],
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        let (_, message_id, container) =
+            kept_with(&core, temp.path(), "Menu.msg", None, &file).await;
+        assert_eq!(
+            names(&core.files_inside(container).await.unwrap()),
+            [(Some("Menu.eml"), Some("message/rfc822"), false)]
+        );
+        let read = core.get_body(message_id).await.unwrap();
+        let [_, text] = &read.attachments[..] else {
+            panic!("{:?}", read.attachments);
+        };
+        assert_eq!(text.filename.as_deref(), Some("notes.txt"));
+        for path in [
+            core.get_attachment(text.id).await.unwrap(),
+            core.original_attachment(text.id).await.unwrap(),
+        ] {
+            assert_eq!(std::fs::read(path).unwrap(), notes);
+        }
+        let path = core.original_attachment(container).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), file);
+    }
+
+    /// A file named .msg that isn't an Outlook message is a file (#257).
+    #[tokio::test]
+    async fn a_msg_file_that_is_no_outlook_message_stays_a_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        let (_, message_id, container) =
+            kept_with(&core, temp.path(), "chat.msg", Some("text/plain"), b"hello").await;
+        let files = core.files_inside(container).await.unwrap();
+        assert_eq!(
+            names(&files),
+            [(Some("chat.msg"), Some("text/plain"), false)]
+        );
+        let read = core.get_body(message_id).await.unwrap();
+        assert_eq!(names(&read.attachments), names(&files));
+        assert_eq!(read.text_body.as_deref(), Some("See attached."));
+    }
+
+    /// The MIME parser reads a part that gives no type as text. A winmail.dat
+    /// in such a part opens as the files inside it too, and a saved file has
+    /// the bytes of its sender.
+    #[tokio::test]
+    async fn a_winmail_dat_without_a_type_opens_as_the_files_inside_it() {
+        let notes = b"caf\xe9\r\n";
+        let stream = crate::mime::tnef::winmail(&[("notes.txt", notes)]);
+        // Gmail mail records a type for such a part. An older version can have
+        // cached text, with the bytes of the sender beside it.
+        for (recorded, cached) in [
+            (None, false),
+            (None, true),
+            (Some("application/octet-stream"), false),
+            (Some("application/octet-stream"), true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
                 .await
                 .unwrap();
-            let (_, message_id, container) = kept_with_winmail(&core, temp.path(), &stream).await;
-            let files = core.files_inside(container).await.unwrap();
+            let (_, _, container) = kept_with_winmail(&core, temp.path(), &stream, None).await;
+            let path = temp.path().join("winmail.dat");
+            if cached {
+                std::fs::write(&path, String::from_utf8_lossy(&stream).as_bytes()).unwrap();
+                std::fs::write(temp.path().join(ORIGINAL_ATTACHMENT), &stream).unwrap();
+                std::fs::remove_file(temp.path().join("report.eml")).unwrap();
+            }
+            let path = cached.then(|| path.to_string_lossy().into_owned());
+            core.db
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE attachments SET mime_type = ?2, file_path = ?3 WHERE id = ?1",
+                        rusqlite::params![container, recorded, path],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            let listed = core.files_inside(container).await.unwrap();
+            // After the first read, the message is not necessary.
+            if !cached {
+                std::fs::remove_file(temp.path().join("report.eml")).unwrap();
+            }
             assert_eq!(
-                names(&files),
-                [(Some("winmail.dat"), Some("application/ms-tnef"), false)]
+                names(&listed),
+                [(Some("notes.txt"), Some("text/plain"), false)]
             );
+            let path = core.original_attachment(listed[0].id).await.unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), notes);
+            for path in [
+                core.get_attachment(container).await.unwrap(),
+                core.original_attachment(container).await.unwrap(),
+            ] {
+                assert_eq!(std::fs::read(path).unwrap(), stream);
+            }
+        }
+    }
+
+    /// A winmail.dat that holds no files, or isn't one, is a file itself,
+    /// as other mail apps show it (#257).
+    #[tokio::test]
+    async fn a_winmail_dat_without_files_stays_a_file() {
+        let tnef = Some("application/ms-tnef");
+        // A cached copy stays, also with the bytes of a different file beside it.
+        for (stream, mime_type, cached) in [
+            (crate::mime::tnef::winmail(&[]), tnef, false),
+            (crate::mime::tnef::winmail(&[]), None, false),
+            (b"not a stream".to_vec(), tnef, false),
+            (b"not a stream".to_vec(), tnef, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+                .await
+                .unwrap();
+            let (_, message_id, container) =
+                kept_with_winmail(&core, temp.path(), &stream, mime_type).await;
+            if cached {
+                let path = temp.path().join("winmail.dat");
+                std::fs::write(&path, &stream).unwrap();
+                let other = crate::mime::tnef::winmail(&[("other.txt", b"other")]);
+                std::fs::write(temp.path().join(ORIGINAL_ATTACHMENT), other).unwrap();
+                std::fs::remove_file(temp.path().join("report.eml")).unwrap();
+                core.db
+                    .write(move |conn| {
+                        conn.execute(
+                            "UPDATE attachments SET file_path = ?2 WHERE id = ?1",
+                            rusqlite::params![container, path.to_string_lossy()],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            let files = core.files_inside(container).await.unwrap();
+            assert_eq!(names(&files), [(Some("winmail.dat"), mime_type, false)]);
             assert_eq!(
                 std::fs::read(core.get_attachment(container).await.unwrap()).unwrap(),
                 stream
@@ -23067,6 +24022,32 @@ mod body_read_again_tests {
         };
         assert_eq!(file.filename.as_deref(), Some("Original message.eml"));
         assert!(!marked(&core, id).await);
+    }
+
+    /// A reply, a forward and Edit as New take the body as it was written,
+    /// and the message it carries goes along as its file (#257).
+    #[tokio::test]
+    async fn issue_257_compose_takes_the_body_as_it_was_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        let original = temp.path().join("kept.eml");
+        std::fs::write(&original, FORWARD).unwrap();
+        let id = kept(&core, Some(original.to_string_lossy().into_owned())).await;
+
+        let source = core.get_body_for_compose(id).await.unwrap();
+        assert_eq!(source.text_body.as_deref(), Some("Outer body."));
+        assert!(!source.html_body.unwrap().contains("Forwarded body."));
+        let names: Vec<_> = source
+            .attachments
+            .iter()
+            .map(|file| file.filename.as_deref())
+            .collect();
+        assert_eq!(names, [Some("Original message.eml")]);
+        // The reader shows the message below it.
+        let shown = core.get_body(id).await.unwrap();
+        assert!(shown.text_body.unwrap().ends_with("Forwarded body."));
     }
 
     #[tokio::test]

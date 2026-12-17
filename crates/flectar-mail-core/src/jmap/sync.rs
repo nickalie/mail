@@ -7,6 +7,7 @@ use crate::error::{CoreError, Result};
 use crate::events::CoreEvent;
 use crate::jmap::client::{self, ConnectedClient};
 use crate::jmap::held::Standing;
+use crate::mime::AttachmentBytes;
 use crate::models::{
     AccountConfig, Address, DownloadPolicy, MailProtocol, SenderDeliveryStatus, ServerRulesState,
     ServerSearchCursor, now_ms, roles,
@@ -2701,12 +2702,12 @@ async fn store_bodies(
             part.content_type()
                 .is_some_and(crate::mime::is_disposition_report_part)
         });
-        // A message carrying one its body shows downloads whole too (#455):
-        // body values leave out the messages inside (RFC 8621 section 4.1.4).
+        // A message carrying another, which its body shows sent as an
+        // attachment or not, downloads whole too (#455, #257): body values
+        // leave out the messages inside (RFC 8621 section 4.1.4).
         let shows_message = attachments.iter().any(|part| {
-            part.content_type().is_some_and(|media_type| {
-                crate::mime::shows_in_body(media_type, part.content_disposition())
-            })
+            part.content_type()
+                .is_some_and(crate::mime::is_message_type)
         });
         let text = if shows_message
             || receipt
@@ -4148,6 +4149,7 @@ pub(super) async fn finish_sent_locally(
                 "DELETE FROM drafts_meta WHERE message_id=?1",
                 params![draft_id],
             )?;
+            repo::messages::read_sent_draft_again(&tx, draft_id)?;
             let staged_paths = repo::messages::take_draft_attachment_paths(&tx, draft_id)?;
             let thread_id = repo::messages::get_row(&tx, draft_id)?.and_then(|row| row.thread_id);
             if let Some(thread_id) = thread_id {
@@ -4788,7 +4790,7 @@ async fn fetch_attachment(
     config: &AccountConfig,
     session: &mut Option<ConnectedClient>,
     attachment_id: i64,
-) -> Result<Vec<u8>> {
+) -> Result<AttachmentBytes> {
     let (message_id, part_id, raw_path, blob_id) = ctx
         .db
         .read(move |conn| {
@@ -4810,7 +4812,7 @@ async fn fetch_attachment(
         .await?;
     if let Some(blob) = blob_id {
         let connected = body_session(ctx, config, session).await?;
-        return download_message_bounded(connected, &blob).await;
+        return Ok(download_message_bounded(connected, &blob).await?.into());
     }
     let part_id = part_id.ok_or_else(|| CoreError::NotFound("attachment MIME part".into()))?;
     let cached = match raw_path {
@@ -4834,7 +4836,7 @@ async fn fetch_attachment(
             crate::file_io::read(path, MAX_JMAP_MESSAGE_BYTES, "cached JMAP message").await?
         }
     };
-    crate::mime::extract_attachment(&raw, &part_id).map(|(bytes, _)| bytes)
+    crate::mime::extract_attachment(&raw, &part_id).map(|(file, _)| file)
 }
 
 #[cfg(test)]

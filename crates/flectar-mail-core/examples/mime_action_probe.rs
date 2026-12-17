@@ -129,8 +129,8 @@ fn main() {
         );
         assert_eq!(parsed.headers.to[0].email, "recipient@example.test");
         if action == "inline" {
-            let (bytes, _) = mime::extract_attachment(&output, "0").unwrap();
-            assert_eq!(bytes, vec![7; size]);
+            let (file, _) = mime::extract_attachment(&output, "0").unwrap();
+            assert_eq!(file.bytes, vec![7; size]);
         }
     }
     println!(

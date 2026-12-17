@@ -728,5 +728,5 @@ async fn sent_message_keeps_its_attachments_and_paperclip_flag() {
         .unwrap();
     let (extracted, name) = crate::mime::extract_attachment(&raw, part_id).unwrap();
     assert_eq!(name.as_deref(), Some("report.pdf"));
-    assert_eq!(extracted, attachment_bytes);
+    assert_eq!(extracted.bytes, attachment_bytes);
 }

@@ -61,7 +61,7 @@ pub enum MailProtocol {
     /// address, sign-in, or settings, so it never sends.
     Local,
     /// Exchange Web Services, for the Exchange Servers organizations run
-    /// themselves (#809). Its mail doesn't sync yet.
+    /// themselves (#809).
     Exchange,
 }
 
@@ -604,9 +604,10 @@ pub struct AccountSettings {
     /// How often the account checks for new mail.
     #[serde(default)]
     pub check_interval: CheckInterval,
-    /// IMAP and JMAP accounts: the server tells of new mail as it arrives
-    /// (IMAP IDLE, JMAP's event source). Off, the account checks at its
-    /// interval instead. An account that checks only when asked doesn't
+    /// IMAP, JMAP and Gmail accounts: the server tells of new mail as it
+    /// arrives (IMAP IDLE, JMAP's event source; for Gmail, IMAP IDLE wakes
+    /// the sync through its API). Off, the account checks at its interval
+    /// instead. An account that checks only when asked doesn't
     /// listen either.
     #[serde(default = "push_default")]
     pub push: bool,
@@ -1278,9 +1279,8 @@ impl AccountConfig {
     pub fn sends_mail(&self) -> bool {
         match self.mail_protocol {
             MailProtocol::Imap | MailProtocol::Pop3 => !self.smtp_host.is_empty(),
-            MailProtocol::Gmail | MailProtocol::Jmap => true,
-            // Exchange accounts don't send yet (#809).
-            MailProtocol::Local | MailProtocol::Exchange => false,
+            MailProtocol::Gmail | MailProtocol::Jmap | MailProtocol::Exchange => true,
+            MailProtocol::Local => false,
         }
     }
 
@@ -2003,6 +2003,9 @@ impl LabelListVisibility {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentMeta {
+    /// The `id` of the `attachments` row. A file that the composer or an
+    /// agent attached to a draft has the negative `id` of its
+    /// `draft_attachments` row.
     pub id: i64,
     pub filename: Option<String>,
     pub mime_type: Option<String>,
@@ -2013,9 +2016,14 @@ pub struct AttachmentMeta {
     /// exactly; until the body is here, the part's headers do
     /// ([`crate::mime::is_file_part`]).
     pub in_body: bool,
-    /// A winmail.dat not read yet (#257): once it's downloaded, the files
-    /// inside it show in its place ([`crate::Core::get_attachment`]).
+    /// A winmail.dat or an Outlook message file not read yet (#257): once
+    /// it's downloaded, what it holds shows in its place
+    /// ([`crate::Core::get_attachment`]).
     pub holds_files: bool,
+    /// A file of a message that is one of the files, listed with them: it
+    /// goes where that message goes, so a forward carries it only inside
+    /// that message (#257).
+    pub inside_message: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2678,6 +2686,18 @@ pub struct AddPasswordAccountArgs {
     /// one saved, and the account's password stands in.
     #[serde(default)]
     pub smtp_password: Option<String>,
+    pub connection: MailConnectionSettings,
+}
+
+/// An Exchange account that signs in through its organization's sign-in
+/// page (#809).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddExchangeOAuthArgs {
+    pub email: String,
+    pub display_name: Option<String>,
+    /// The address of its web services.
+    pub ews_url: String,
     pub connection: MailConnectionSettings,
 }
 

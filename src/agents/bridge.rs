@@ -470,18 +470,18 @@ mod tests {
         /// Starts the app with its own data and cache folders.
         async fn start_with(paths: flectar_mail_core::config::Paths) -> Self {
             let data_dir = paths.data_dir.clone();
-            let core = flectar_mail_core::Core::start_mail_ui(paths).await.unwrap();
-            Self::connect(core, &data_dir).await
+            let core = Arc::new(flectar_mail_core::Core::start_mail_ui(paths).await.unwrap());
+            Self::start_on(core, &data_dir).await
         }
 
-        /// Connects a host to the app of `core`, whose data is in `data_dir`.
-        async fn connect(core: flectar_mail_core::Core, data_dir: &std::path::Path) -> Self {
+        /// Connects the host to the app of `core`, whose data folder is
+        /// `data_dir`, and gives the app one account.
+        async fn start_on(core: Arc<flectar_mail_core::Core>, data_dir: &std::path::Path) -> Self {
             use flectar_mail_core::models::{
                 AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings,
                 MailProtocol, PortableAccountConfig, Provider,
             };
 
-            let core = Arc::new(core);
             core.import_account_configs(vec![PortableAccountConfig {
                 email: "alex@example.com".into(),
                 display_name: None,
@@ -726,6 +726,44 @@ mod tests {
             .unwrap();
         let off = host.create(json!([plan])).await.unwrap_err();
         assert!(off.contains("Writing drafts is off"), "{off}");
+    }
+
+    /// Agents do not change a draft the user threw away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_leave_their_drafts_in_trash() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        let created = host.create(json!([])).await.unwrap();
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        let account_id = host.account_id;
+        host.core
+            .db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO folders (account_id, path, role) VALUES (?1, 'Trash', 'trash')",
+                    [account_id],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET folder_id = (SELECT id FROM folders WHERE role = 'trash')
+                     WHERE id = ?1",
+                    [draft_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let refused = host
+            .call(
+                "update_draft",
+                json!({ "draft_id": draft_id, "subject": "Changed" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("Trash"), "{refused}");
+        assert_eq!(
+            host.core.get_draft(draft_id).await.unwrap().subject,
+            "Plans"
+        );
     }
 
     /// An agent reads its draft back and sees the files of the draft, but not
@@ -1462,6 +1500,14 @@ mod tests {
         assert_eq!(left_copies(&host), Vec::<String>::new());
     }
 
+    /// The input schema of a tool, as `tools/list` gives it.
+    fn schema<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+        &tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]
+    }
+
     /// The app of an agent reads the tool list to know how to attach files.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_tool_list_tells_agents_how_to_attach_files() {
@@ -1535,7 +1581,7 @@ mod tests {
             part.filename.as_deref() == Some(name)
                 && part.mime_type.as_deref() == Some(mime_type)
                 && extract_attachment(raw, &part.part_id)
-                    .is_ok_and(|(file, _)| file == contents.as_bytes())
+                    .is_ok_and(|(file, _)| file.bytes == contents.as_bytes())
         })
     }
 
@@ -2101,8 +2147,21 @@ mod tests {
     /// Imports a `multipart/mixed` message with `parts` into the folder
     /// "Invoices", and returns its id.
     async fn receive_parts(host: &mut ConnectedHost, subject: &str, parts: &[u8]) -> i64 {
+        let local = flectar_mail_core::mail_import::Destination::Local;
+        receive_parts_in(host, local, subject, parts).await.0
+    }
+
+    /// Imports a `multipart/mixed` message with `parts` into the folder
+    /// "Invoices" of `destination`, and returns its id and the id of that
+    /// folder.
+    async fn receive_parts_in(
+        host: &mut ConnectedHost,
+        destination: flectar_mail_core::mail_import::Destination,
+        subject: &str,
+        parts: &[u8],
+    ) -> (i64, i64) {
         use flectar_mail_core::mail_import::{
-            ChosenFile, Destination, MailImportProgress, MailImportRequest, scan_files,
+            ChosenFile, MailImportProgress, MailImportRequest, scan_files,
         };
 
         let mail = tempfile::tempdir().unwrap();
@@ -2129,7 +2188,7 @@ mod tests {
                 MailImportRequest {
                     folders: (0..source.folders.len()).collect(),
                     source,
-                    destination: Destination::Local,
+                    destination,
                     parent_folder: None,
                     loose_folder_name: "Invoices".into(),
                     own_addresses: Vec::new(),
@@ -2144,14 +2203,15 @@ mod tests {
             .call("list_messages", json!({ "folder_id": report.folders[0] }))
             .await
             .unwrap();
-        listed["messages"]
+        let id = listed["messages"]
             .as_array()
             .unwrap()
             .iter()
             .find(|message| message["subject"] == subject)
             .unwrap()["id"]
             .as_i64()
-            .unwrap()
+            .unwrap();
+        (id, report.folders[0])
     }
 
     /// The id of the only attachment, as an agent reads it.
@@ -2212,6 +2272,41 @@ mod tests {
         assert!(exists.contains("already a file"), "{exists}");
         assert_eq!(std::fs::read(&path).unwrap(), b"the user's notes");
         assert_eq!(names_in(archive.path()), ["2026-11 invoice.pdf"]);
+    }
+
+    /// The app shows text in UTF-8, but saves what the sender sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_text_attachments_with_the_bytes_of_their_sender() {
+        use crate::document_preview::{Preview, preview};
+
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        // "Счёт" in windows-1251, below a declaration that names it.
+        let xml =
+            b"<?xml version=\"1.0\" encoding=\"windows-1251\"?>\r\n<a>\xd1\xf7\xb8\xf2</a>\r\n";
+        let media_type = "text/xml; charset=windows-1251";
+        let message_id = receive_file(&mut host, "Invoice", "Hello.", media_type, xml).await;
+        let id = attachment_id(&mut host, message_id).await;
+        for name in ["new.xml", "cached.xml"] {
+            let path = archive.path().join(name);
+            let saved = host
+                .call(
+                    "save_attachment",
+                    json!({ "message_id": message_id, "attachment_id": id, "path": path }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved["size"], xml.len());
+            assert_eq!(std::fs::read(&path).unwrap(), xml, "{name}");
+
+            let cached = host.core.get_attachment(id).await.unwrap();
+            let shown = preview(std::fs::read(&cached).unwrap(), "text/xml", "invoice.xml").await;
+            assert!(matches!(shown, Ok(Preview::Text(text)) if text.contains("<a>Счёт</a>")));
+            // An older version cached only the text in UTF-8.
+            std::fs::remove_file(std::path::Path::new(&cached).with_file_name(".original"))
+                .unwrap();
+        }
     }
 
     /// An agent can save an attachment only where `read_message` shows it.
@@ -2499,6 +2594,15 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
+    /// The headers of a file part with `name`.
+    fn file_headers(media_type: &str, name: &str, encoding: &str) -> String {
+        format!(
+            "Content-Type: {media_type}\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\
+             Content-Transfer-Encoding: {encoding}"
+        )
+    }
+
     /// Saves the attachment `name` of `read` in `folder`, and returns the
     /// bytes of the new file.
     async fn save_named(
@@ -2652,6 +2756,72 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// The app shows text files in UTF-8. Agents save the bytes that the
+    /// sender sent, in each charset and transfer encoding.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_text_files_in_other_charsets_as_the_sender_sent_them() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = visible_folder();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        // "Hi" in UTF-16, with its byte order mark.
+        let utf16 = b"\xff\xfeH\x00i\x00\r\x00\n\x00".to_vec();
+        // "Счет" in KOI8-R.
+        let koi8 = b"<p>\xf3\xde\xc5\xd4</p>\n".to_vec();
+        let cases: Vec<(&str, String, Vec<u8>, Vec<u8>)> = vec![
+            (
+                "latin1.txt",
+                file_headers("text/plain; charset=iso-8859-1", "latin1.txt", "8bit"),
+                b"Caf\xe9 cr\xe8me\nZeile 2".to_vec(),
+                b"Caf\xe9 cr\xe8me\nZeile 2".to_vec(),
+            ),
+            (
+                "prices.csv",
+                file_headers(
+                    "text/csv; charset=windows-1252",
+                    "prices.csv",
+                    "quoted-printable",
+                ),
+                b"Pr=E9vu;12=2C50 =80\r\nTotal;=\r\n99".to_vec(),
+                b"Pr\xe9vu;12,50 \x80\r\nTotal;99".to_vec(),
+            ),
+            (
+                "notes.txt",
+                file_headers("text/plain; charset=utf-16", "notes.txt", "base64"),
+                base64(&utf16).into_bytes(),
+                utf16,
+            ),
+            (
+                "page.html",
+                file_headers("text/html; charset=koi8-r", "page.html", "base64"),
+                base64(&koi8).into_bytes(),
+                koi8,
+            ),
+            (
+                "legacy.txt",
+                file_headers("text/plain", "legacy.txt", "8bit"),
+                b"na\xefve\r\nend".to_vec(),
+                b"na\xefve\r\nend".to_vec(),
+            ),
+        ];
+        let parts = std::iter::once(part("Content-Type: text/plain", b"Hello."))
+            .chain(
+                cases
+                    .iter()
+                    .map(|(_, headers, wire, _)| part(headers, wire)),
+            )
+            .collect::<Vec<_>>()
+            .concat();
+        let message_id = receive_parts(&mut host, "Exports", &parts).await;
+        let read = host
+            .call("read_message", json!({ "message_id": message_id }))
+            .await
+            .unwrap();
+        for (name, _, _, sent) in &cases {
+            let saved = save_named(&mut host, &read, name, archive.path()).await;
+            assert_eq!(saved, *sent, "{name}");
+        }
+    }
+
     /// A forwarded message is a file too, and so is each file inside it.
     #[tokio::test(flavor = "multi_thread")]
     async fn agents_save_a_forwarded_message_and_the_files_inside_it() {
@@ -2679,7 +2849,8 @@ mod tests {
             b"\r\n--inner--\r\n".to_vec(),
         ]
         .concat();
-        // A message sent as an attachment stays one file.
+        // A message sent as an attachment stays one file. The reader shows it
+        // below the text with its files, so they are listed after it (#257).
         let parts = [
             part("Content-Type: text/plain", b"See the receipt below."),
             part(
@@ -2700,13 +2871,24 @@ mod tests {
             .iter()
             .map(|file| file["name"].clone())
             .collect::<Vec<_>>();
-        assert_eq!(names, [json!("Receipt.eml")]);
+        assert_eq!(
+            names,
+            [
+                json!("Receipt.eml"),
+                json!("receipt.csv"),
+                json!("receipt.pdf")
+            ]
+        );
         let saved = save_named(&mut host, &read, "Receipt.eml", archive.path()).await;
         assert_eq!(
             String::from_utf8_lossy(&saved),
             String::from_utf8_lossy(&forwarded)
         );
         assert_eq!(saved, forwarded);
+        let saved = save_named(&mut host, &read, "receipt.csv", archive.path()).await;
+        assert_eq!(saved, b"Pr\xe9vu;\x8012");
+        let saved = save_named(&mut host, &read, "receipt.pdf", archive.path()).await;
+        assert_eq!(saved, invoice());
 
         // The text shows a message that is forwarded inline. Its files are
         // files of the outer message too.
@@ -2725,9 +2907,8 @@ mod tests {
             .unwrap();
         let folder = archive.path().join("inline");
         std::fs::create_dir(&folder).unwrap();
-        // The file is the text that the reader shows, as UTF-8.
         let saved = save_named(&mut host, &read, "receipt.csv", &folder).await;
-        assert_eq!(saved, "Prévu;€12".as_bytes());
+        assert_eq!(saved, b"Pr\xe9vu;\x8012");
         let saved = save_named(&mut host, &read, "receipt.pdf", &folder).await;
         assert_eq!(saved, invoice());
         let message = read["attachments"]
@@ -2741,14 +2922,6 @@ mod tests {
             .to_owned();
         let saved = save_named(&mut host, &read, &message, &folder).await;
         assert_eq!(saved, forwarded);
-    }
-
-    /// The input schema of a tool, as `tools/list` gives it.
-    fn schema<'a>(tools: &'a [Value], name: &str) -> &'a Value {
-        &tools
-            .iter()
-            .find(|tool| tool["name"] == name)
-            .unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]
     }
 
     /// The app of an agent reads the tool list to know how to save files.
@@ -4137,7 +4310,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut host = ConnectedHost::connect(core, &data_dir).await;
+        let mut host = ConnectedHost::start_on(Arc::new(core), &data_dir).await;
         allow(&host, |access| access.can_manage_rules = true).await;
         let maildrop = Arc::new(std::sync::Mutex::new(vec![letter(
             "welcome",
@@ -4456,5 +4629,239 @@ mod tests {
         .await;
         assert!(response.is_error);
         assert_eq!(response.text, NOT_REACHABLE);
+    }
+
+    /// A list row as the user sees it: the subject, the paperclip, the name
+    /// and the type of the file on the chip, and the count of files.
+    type SeenRow = (String, bool, Option<String>, i64);
+
+    /// The rows of `scope` that the list of the window shows for `query`.
+    async fn seen_rows(
+        source: &crate::mail::CoreMailSource,
+        scope: crate::mail_scope::Scope,
+        query: &str,
+    ) -> Vec<SeenRow> {
+        let page = source.load_page(scope, query, None, 50, false).await;
+        page.unwrap()
+            .messages
+            .iter()
+            .map(|row| {
+                let chip = row.first_attachment.as_ref().map(|file| {
+                    let name = file.filename.as_deref().unwrap_or("?");
+                    format!("{name} {}", file.mime_type.as_deref().unwrap_or("?"))
+                });
+                let total = row.attachment_total;
+                (row.subject.clone(), row.has_attachments, chip, total)
+            })
+            .collect()
+    }
+
+    /// The messages that the reader shows when the user opens the row with
+    /// `subject` in `scope`: the paperclip of each message, and the name and
+    /// the bytes of each file, as the user opens it.
+    async fn opened(
+        source: &crate::mail::CoreMailSource,
+        scope: crate::mail_scope::Scope,
+        subject: &str,
+    ) -> Vec<(bool, Vec<(String, Vec<u8>)>)> {
+        let page = source.load_page(scope, "", None, 50, false).await.unwrap();
+        let row = page
+            .messages
+            .iter()
+            .find(|row| row.subject == subject)
+            .unwrap_or_else(|| panic!("no row {subject}"));
+        let conversation = source.load_conversation(row, None).await.unwrap();
+        let mut shown = Vec::new();
+        for message in &conversation.messages {
+            let mut files = Vec::new();
+            for file in &message.attachments {
+                let path = source.attachment_path(file.id).await.unwrap();
+                let name = file.filename.clone().unwrap_or_default();
+                files.push((name, std::fs::read(path).unwrap()));
+            }
+            shown.push((message.has_attachments, files));
+        }
+        shown
+    }
+
+    /// The user's words: "flectar doesn't show that draft has attachments
+    /// until you start edit the draft". An agent writes a reply with two
+    /// files through the MCP tools. The window shows the files at once: in
+    /// the list, in the reader and in the search. A received message in the
+    /// same conversation has no files, and it shows none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_sees_the_files_of_an_agent_draft_before_an_edit() {
+        use crate::mail_scope::{Scope, StandardMailbox};
+        use flectar_mail_core::mail_import::Destination;
+        use flectar_mail_core::models::{
+            AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings, MailGrouping,
+            MailProtocol, PortableAccountConfig, Provider,
+        };
+
+        let profile = tempfile::tempdir().unwrap();
+        let home = visible_folder();
+        let source = crate::mail::CoreMailSource::start(
+            flectar_mail_core::config::Paths::for_tests(profile.path()),
+            Arc::new(
+                flectar_mail_core::accounts::credentials::DevelopmentFileCredentialStore::new(
+                    profile.path().join("credentials.json"),
+                ),
+            ),
+            Arc::new(flectar_mail_core::oauth::redirect::LoopbackRedirectBroker::default()),
+        )
+        .await
+        .unwrap();
+        let mut host = ConnectedHost::start_on(source.file_core(), profile.path()).await;
+        // A POP3 account keeps its mail on this device, thus the received
+        // message and the reply of the agent are in one conversation, as on a
+        // mail server.
+        let core = source.file_core();
+        let pop3 = PortableAccountConfig {
+            email: "alex@pop.example".into(),
+            display_name: None,
+            name: None,
+            provider: Provider::Generic,
+            auth_kind: AuthKind::Password,
+            mail_protocol: MailProtocol::Pop3,
+            username: "alex@pop.example".into(),
+            jmap_url: String::new(),
+            ews_url: String::new(),
+            incoming_host: "pop.example.com".into(),
+            incoming_port: 995,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            settings: AccountSettings::new(MailConnectionSettings::new(
+                ConnectionSecurity::Tls,
+                ConnectionSecurity::Tls,
+            )),
+        };
+        core.import_account_configs(vec![pop3]).await.unwrap();
+        let accounts = core.list_accounts().await.unwrap();
+        let pop3 = accounts.iter().find(|a| a.email == "alex@pop.example");
+        let pop3 = Destination::Account(pop3.unwrap().id);
+        let (asked, received_folder) = receive_parts_in(
+            &mut host,
+            pop3,
+            "Quote",
+            &part("Content-Type: text/plain", b"Send the offer and the plan."),
+        )
+        .await;
+        let offer = home.path().join("offer.pdf");
+        std::fs::write(&offer, invoice()).unwrap();
+        let plan = home.path().join("plan.txt");
+        std::fs::write(&plan, "The plan").unwrap();
+        let created = host
+            .call(
+                "create_draft",
+                json!({
+                    "reply_to_message_id": asked, "subject": "Re: Quote",
+                    "text": "The offer and the plan.", "attach": [offer, plan],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["attachments"], json!(["offer.pdf", "plan.txt"]));
+        let draft_id = created["draft_id"].as_i64().unwrap();
+        let received_folder = Scope::Folder(received_folder);
+        let drafts = Scope::Unified(StandardMailbox::Drafts);
+        let the_plan = b"The plan".to_vec();
+
+        // No one opens the draft in the composer. The conversation row of
+        // Drafts shows the paperclip and the chip of the first file.
+        let offer_chip = Some("offer.pdf application/pdf".to_owned());
+        assert_eq!(
+            seen_rows(&source, drafts, "").await,
+            [("Quote".to_owned(), true, offer_chip.clone(), 2)]
+        );
+        // The reader opens the last message, the draft, and shows its files
+        // with their bytes. It loads no files for a message that is not open.
+        let both = vec![
+            ("offer.pdf".to_owned(), invoice()),
+            ("plan.txt".to_owned(), the_plan.clone()),
+        ];
+        assert_eq!(
+            opened(&source, drafts, "Quote").await,
+            [(false, Vec::new()), (true, both.clone())]
+        );
+        // Each message on its own: only the draft has the paperclip.
+        source.set_grouping(MailGrouping::Messages);
+        assert_eq!(
+            seen_rows(&source, drafts, "").await,
+            [("Re: Quote".to_owned(), true, offer_chip.clone(), 2)]
+        );
+        assert_eq!(
+            seen_rows(&source, received_folder, "").await,
+            [("Quote".to_owned(), false, None, 0)]
+        );
+        assert_eq!(opened(&source, drafts, "Re: Quote").await, [(true, both)]);
+        // The user opens the received message: it has no files.
+        assert_eq!(
+            opened(&source, received_folder, "Quote").await,
+            [(false, Vec::new())]
+        );
+        source.set_grouping(MailGrouping::Conversations);
+        // The search of the window finds the draft by its files.
+        for query in ["has:attachment", "filename:plan", "filename:offer"] {
+            let found = seen_rows(&source, drafts, query).await;
+            assert_eq!(found.len(), 1, "{query}: {found:?}");
+        }
+        // The agent finds it too.
+        let found = host
+            .call("search_messages", json!({ "query": "has:attachment" }))
+            .await
+            .unwrap();
+        let ids = found["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [draft_id], "{found}");
+
+        // The agent takes the offer off. The window shows only the plan.
+        host.call(
+            "update_draft",
+            json!({ "draft_id": draft_id, "remove_attachments": ["offer.pdf"] }),
+        )
+        .await
+        .unwrap();
+        let plan_chip = Some("plan.txt text/plain".to_owned());
+        assert_eq!(
+            seen_rows(&source, drafts, "").await,
+            [("Quote".to_owned(), true, plan_chip, 1)]
+        );
+        assert_eq!(
+            opened(&source, drafts, "Quote").await,
+            [
+                (false, Vec::new()),
+                (true, vec![("plan.txt".to_owned(), the_plan)])
+            ]
+        );
+        assert!(
+            seen_rows(&source, drafts, "filename:offer")
+                .await
+                .is_empty()
+        );
+
+        // The user opens the draft in the composer, takes the plan off and
+        // saves. No row and no message shows a paperclip.
+        let row = source.load_page(drafts, "", None, 50, false).await.unwrap();
+        let mut edited = source.load_draft(&row.messages[0]).await.unwrap();
+        assert_eq!(edited.attachments.len(), 1);
+        edited.attachments.clear();
+        source.save_draft(edited).await.unwrap();
+        assert_eq!(
+            seen_rows(&source, drafts, "").await,
+            [("Quote".to_owned(), false, None, 0)]
+        );
+        assert_eq!(
+            opened(&source, drafts, "Quote").await,
+            [(false, Vec::new()), (false, Vec::new())]
+        );
+        assert!(
+            seen_rows(&source, drafts, "has:attachment")
+                .await
+                .is_empty()
+        );
     }
 }

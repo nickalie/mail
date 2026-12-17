@@ -1,5 +1,6 @@
 //! Mail attachment metadata and an independent dialog session. Files and Mail
 //! share bounded decoders/PDF workers; opening Mail never changes Files state.
+use crate::attachment_open::{FileOpener, Opening};
 use crate::document_preview::{Preview, image_thumbnail, preview};
 use crate::reader_host::{ReaderKey, ReaderRef};
 use crate::{
@@ -250,7 +251,15 @@ fn file_kind(name: &str, media: &str) -> &'static str {
     };
     if is(&["application/pdf"], &["pdf"], &[]) {
         "pdf"
-    } else if is(&["message/rfc822", "message/global"], &["eml"], &[]) {
+    } else if is(
+        &[
+            "message/rfc822",
+            "message/global",
+            "application/vnd.ms-outlook",
+        ],
+        &["eml", "msg"],
+        &[],
+    ) {
         "message"
     } else if is(
         &[],
@@ -363,7 +372,8 @@ fn file_kind(name: &str, media: &str) -> &'static str {
     }
 }
 
-/// How often an open session is checked against the message and profile shown.
+/// How often an open session, or a file that opens in another app, is checked
+/// against the message and profile shown.
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct Session {
@@ -403,15 +413,58 @@ fn close(ui: &MailAttachments<'_>, generation: &AtomicU64, session: &RefCell<Ses
     ui.set_is_image(false);
 }
 
+/// Forget the file that opens in another app, with what it asks or says.
+fn end_opening(ui: &MailAttachments<'_>, opener: &FileOpener) {
+    opener.cancel();
+    ui.set_opening("".into());
+    ui.set_open_confirmation(false);
+    ui.set_open_error("".into());
+}
+
+/// Tells if a file is on its way to another app, or if its question or its
+/// error shows.
+fn is_opening(ui: &MailAttachments<'_>) -> bool {
+    !ui.get_opening().is_empty() || !ui.get_open_error().is_empty()
+}
+
+/// Shows what came of opening a file: the question a program asks first, or
+/// why the file did not open.
+fn show_opening(window: crate::reader_host::ReaderHost) -> impl FnOnce(Opening) + 'static {
+    move |opening| {
+        let Some(reader) = window.upgrade() else {
+            return;
+        };
+        let ui = reader.global::<MailAttachments>();
+        if let Opening::Confirm(file_type) = opening {
+            ui.set_open_type(file_type.into());
+            ui.set_open_confirmation(true);
+            return;
+        }
+        ui.set_opening("".into());
+        match opening {
+            Opening::Failed(error) if error.trim().is_empty() => {
+                ui.set_open_error("The file did not open.".into());
+            }
+            Opening::Failed(error) => ui.set_open_error(error.into()),
+            _ => {}
+        }
+    }
+}
+
 /// Attachments for a reader: the files of the message it shows, their
-/// thumbnails, and the dialog that previews one. Each reader's window has its
-/// own, so a preview in one doesn't close another's.
+/// thumbnails, the app the system opens one with, and the dialog that
+/// previews one. Each reader's window has its own, so a preview in one
+/// doesn't close another's.
 pub(crate) fn register(
     reader: &ReaderRef,
     inbox: &Rc<RefCell<InboxState>>,
     runtime: &tokio::runtime::Handle,
     documents: Arc<dyn crate::documents::DocumentProvider>,
+    opener: crate::ExternalUrlOpener,
+    temp_dir: std::path::PathBuf,
 ) {
+    let opens_files = opener.opens_files();
+    let opener = FileOpener::new(opener, runtime.clone(), temp_dir);
     let session = Rc::new(RefCell::new(Session {
         task: None,
         document: None,
@@ -434,13 +487,15 @@ pub(crate) fn register(
     // Profile IDs are not globally unique: compare Core identity as well as
     // message identity before allowing an old session to remain actionable.
     let context = Rc::new(RefCell::new(None::<(Arc<flectar_mail_core::Core>, i32)>));
-    // Ends a session once its message or its profile is no longer the one
-    // shown. A session starts the watch, which stops when none is left, so a
-    // reader with nothing open doesn't wake the window ten times a second.
+    // Ends a session, and the opening of a file in another app, once its
+    // message or its profile is no longer the one shown. Each of them starts
+    // the watch, which stops when none is left, so a reader with nothing open
+    // doesn't wake the window ten times a second.
     let watch = Rc::new(slint::Timer::default());
     let state = inbox.clone();
     let observed = context.clone();
     let window = host.clone();
+    let observed_opener = opener.clone();
     let watched = session.clone();
     let running = Rc::downgrade(&watch);
     let check: Rc<dyn Fn()> = Rc::new(move || {
@@ -458,13 +513,14 @@ pub(crate) fn register(
             (None, None) => false,
             _ => true,
         };
+        let ui = reader.global::<MailAttachments>();
         if changed {
-            reader
-                .global::<MailAttachments>()
-                .invoke_command("close".into(), "".into());
+            end_opening(&ui, &observed_opener);
+            ui.invoke_command("close".into(), "".into());
             *observed.borrow_mut() = current;
         }
         if watched.borrow().is_over()
+            && !is_opening(&ui)
             && let Some(watch) = running.upgrade()
         {
             // Nothing is checked from here on, so the profile isn't held.
@@ -472,6 +528,14 @@ pub(crate) fn register(
             watch.stop();
         }
     });
+    let watched_context = context.clone();
+    let watch_message = move |core: &Arc<flectar_mail_core::Core>, message: i32| {
+        *watched_context.borrow_mut() = Some((core.clone(), message));
+        if !watch.running() {
+            let check = check.clone();
+            watch.start(slint::TimerMode::Repeated, WATCH_EVERY, move || check());
+        }
+    };
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<(
         u64,
         i32,
@@ -633,6 +697,15 @@ pub(crate) fn register(
                 close(&ui, &generation, &session);
                 return;
             }
+            if action == "open-cancelled" {
+                end_opening(&ui, &opener);
+                return;
+            }
+            if action == "open-confirmed" {
+                ui.set_open_confirmation(false);
+                opener.open_confirmed(show_opening(host.clone()));
+                return;
+            }
             let Some(core) = state.borrow().core.as_ref().map(|core| core.file_core()) else {
                 return;
             };
@@ -691,8 +764,36 @@ pub(crate) fn register(
             let action = match action.as_str() {
                 "preview-listed" => "preview".into(),
                 "download-listed" => "download".into(),
+                // Where no other app can open files, the file shows in the
+                // preview, or else downloads, as before. So does a winmail.dat,
+                // which then lists the files inside it in its place (#257).
+                "open" if !opens_files || selected.holds_files => {
+                    if previewable(&file_name(&selected), &media_type(&selected)) {
+                        "preview".into()
+                    } else {
+                        "download".into()
+                    }
+                }
                 _ => action,
             };
+            if action == "open" {
+                if !opener.ready() {
+                    return;
+                }
+                end_opening(&ui, &opener);
+                watch_message(&core, message);
+                let name = file_name(&selected).into_owned();
+                ui.set_opening(selected.id.to_string().into());
+                ui.set_open_name(name.as_str().into());
+                let source = Box::pin(async move {
+                    core.get_attachment(selected.id)
+                        .await
+                        .map(Into::into)
+                        .map_err(|error| error.to_string())
+                });
+                opener.open(name, source, show_opening(host.clone()));
+                return;
+            }
             if action == "thumbnail" {
                 let core_id = Arc::as_ptr(&core) as usize;
                 if !thumbnail_candidate(&selected)
@@ -728,11 +829,7 @@ pub(crate) fn register(
             let revision = generation.fetch_add(1, Ordering::SeqCst) + 1;
             let data = session.borrow().document.clone();
             session.borrow_mut().selected = Some(selected.clone());
-            *context.borrow_mut() = Some((core.clone(), message));
-            if !watch.running() {
-                let check = check.clone();
-                watch.start(slint::TimerMode::Repeated, WATCH_EVERY, move || check());
-            }
+            watch_message(&core, message);
             if action != "page" {
                 ui.set_name(
                     selected
@@ -762,8 +859,10 @@ pub(crate) fn register(
                             .await
                             .map(|page| Some(Preview::Pdf(data, page)));
                     }
-                    // A winmail.dat opens as the files inside it, which then
-                    // list in its place (#257). One holding none is a file.
+                    // A winmail.dat opens as the files inside it, and an
+                    // Outlook message file as the message it holds, which
+                    // then list in its place (#257). One holding none is a
+                    // file.
                     if selected.holds_files
                         && core
                             .files_inside(selected.id)
@@ -781,11 +880,14 @@ pub(crate) fn register(
                                 .into(),
                         );
                     }
-                    let path = core
+                    let mut path = core
                         .get_attachment(selected.id)
                         .await
                         .map_err(|e| e.to_string())?;
                     if download {
+                        // The server can be out of reach for a file cached by
+                        // an older version.
+                        path = core.original_attachment(selected.id).await.unwrap_or(path);
                         let dialog = crate::documents::download_dialog_for(&core).await;
                         documents
                             .export_with(
@@ -862,6 +964,7 @@ mod tests {
                 // The body shows the first.
                 in_body: id == 0,
                 holds_files: false,
+                inside_message: false,
             })
             .collect::<Vec<_>>();
         let mut rows = attachment_rows(&files, true);
@@ -895,6 +998,12 @@ mod tests {
             ("Original message.eml", "message/rfc822", "message"),
             ("thread.EML", "application/octet-stream", "message"),
             ("Forwarded message.eml", "message/global", "message"),
+            (
+                "Quarterly numbers.msg",
+                "application/vnd.ms-outlook",
+                "message",
+            ),
+            ("note.MSG", "application/octet-stream", "message"),
             ("clip.mov", "video/quicktime", "video"),
             ("memo.m4a", "", "audio"),
             ("config.json", "application/json", "code"),
@@ -926,6 +1035,7 @@ mod tests {
             is_inline: false,
             in_body: false,
             holds_files: false,
+            inside_message: false,
         });
         assert_eq!(chip.id, "7");
         assert_eq!(chip.stem, "portfolio");
@@ -946,6 +1056,7 @@ mod tests {
                 is_inline: false,
                 in_body: false,
                 holds_files: false,
+                inside_message: false,
             },
             AttachmentMeta {
                 id: 2,
@@ -955,6 +1066,7 @@ mod tests {
                 is_inline: false,
                 in_body: false,
                 holds_files: false,
+                inside_message: false,
             },
             AttachmentMeta {
                 id: 3,
@@ -964,6 +1076,7 @@ mod tests {
                 is_inline: true,
                 in_body: true,
                 holds_files: false,
+                inside_message: false,
             },
             AttachmentMeta {
                 id: 4,
@@ -973,6 +1086,7 @@ mod tests {
                 is_inline: false,
                 in_body: false,
                 holds_files: false,
+                inside_message: false,
             },
         ];
         let rows = attachment_rows(&files, true);
@@ -1001,6 +1115,7 @@ mod tests {
             is_inline: true,
             in_body: false,
             holds_files: false,
+            inside_message: false,
         };
         set_unnamed_message("Mensaje reenviado");
         let rows = attachment_rows(
@@ -1036,6 +1151,7 @@ mod tests {
                 is_inline,
                 in_body,
                 holds_files: false,
+                inside_message: false,
             };
         let files = [
             file(1, Some("image001.png"), "image/png", true, true),

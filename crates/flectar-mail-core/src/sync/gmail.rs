@@ -1,10 +1,12 @@
 //! Native Gmail REST provider.
 //!
-//! Gmail accounts never open IMAP or SMTP connections. Metadata backfill uses
-//! messages.list plus 50-call multipart batches, live reconciliation uses the
-//! History API, reads hydrate complete Gmail threads, mutations use native
-//! labels, and drafts/sending use the Gmail API. The existing SQLite cache and
-//! pending-action queue remain provider-neutral and fully offline-first.
+//! Gmail accounts read and change mail only through the Gmail API, never IMAP
+//! or SMTP. Metadata backfill uses messages.list plus 50-call multipart
+//! batches, live reconciliation uses the History API, reads hydrate complete
+//! Gmail threads, mutations use native labels, and drafts/sending use the
+//! Gmail API. The existing SQLite cache and pending-action queue remain
+//! provider-neutral and fully offline-first. The one IMAP connection, in
+//! [`idle`], only waits in IDLE to tell the sync of new mail at once.
 
 use super::engine::{
     PauseEnd, PriorityFetchCmd, SERVER_SEARCH_PAGES, ServerHits, SyncCmd, SyncCtx, caught_up,
@@ -15,6 +17,7 @@ use crate::db::repo::{self, messages::NewMessage};
 use crate::error::{CoreError, LimitKind, Result};
 use crate::events::{CoreEvent, SyncProgress};
 use crate::http_body;
+use crate::mime::AttachmentBytes;
 use crate::models::{
     AccountConfig, AccountSettings, Address, AuthKind, AutoReply, LabelListVisibility, MailHistory,
     Provider, ServerSearchCursor, now_ms, roles,
@@ -28,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod idle;
 mod prefetch;
 
 const GMAIL_API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -3143,6 +3147,8 @@ struct HydratedAttachment {
     size: i64,
     content_id: Option<String>,
     is_inline: bool,
+    /// See [`crate::mime::ParsedAttachment::inside_message`].
+    inside_message: bool,
     inline_bytes: Option<Vec<u8>>,
 }
 
@@ -3150,6 +3156,8 @@ struct HydratedAttachment {
 struct HydratedBody {
     text: Option<String>,
     html: Option<String>,
+    /// See [`crate::mime::ParsedBody::written`].
+    written: Option<crate::mime::WrittenBody>,
     calendar_parts: Vec<String>,
     attachments: Vec<HydratedAttachment>,
     /// The message is a read receipt that came back.
@@ -3206,6 +3214,7 @@ async fn hydrate_at(
     Ok(HydratedBody {
         text: parsed.text,
         html: parsed.html,
+        written: parsed.written,
         calendar_parts: parsed.calendar_parts,
         attachments: parsed
             .attachments
@@ -3220,6 +3229,7 @@ async fn hydrate_at(
                 size: attachment.size,
                 content_id: attachment.content_id,
                 is_inline: attachment.is_inline,
+                inside_message: attachment.inside_message,
                 inline_bytes: None,
             })
             .collect(),
@@ -3228,23 +3238,14 @@ async fn hydrate_at(
     })
 }
 
-/// Whether `part`, or a part inside it, is a message the body shows.
+/// Whether `part`, or a part inside it, is a message the body shows: any
+/// message, sent as an attachment or not (#257).
 fn shows_messages(part: &Value) -> bool {
     let media_type = part
         .get("mimeType")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let disposition = part_headers(part)
-        .remove("content-disposition")
-        .map(|value| {
-            value
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned()
-        });
-    crate::mime::shows_in_body(media_type, disposition.as_deref())
+    crate::mime::is_message_type(media_type)
         || part
             .get("parts")
             .and_then(Value::as_array)
@@ -3323,6 +3324,7 @@ async fn hydrate_parts(api: &GmailApi, base: &str, resource: &Value) -> Result<H
             },
             content_id: spec.content_id,
             is_inline: spec.is_inline,
+            inside_message: spec.in_message,
             // Attachment endpoints can always be fetched again. Preserve bytes
             // only when Gmail embedded them directly and supplied no opaque id.
             inline_bytes: (!has_provider_attachment).then_some(bytes),
@@ -3406,6 +3408,7 @@ async fn store_hydrated_body(
     let account_id = config.id;
     let text = body.text.clone();
     let html = body.html.clone();
+    let written = body.written;
     let snippet = crate::mime::make_body_snippet(text.as_deref(), html.as_deref());
     let has_files = body.attachments.iter().any(|attachment| {
         crate::mime::is_file_part(
@@ -3453,6 +3456,9 @@ async fn store_hydrated_body(
                 has_files,
                 Some(&snippet),
             )?;
+            if let Some(written) = &written {
+                repo::messages::store_written_body(&tx, local_message_id, written)?;
+            }
 
             let mut seen_ids = Vec::<i64>::new();
             let mut cached_inline = Vec::<(i64, Vec<u8>)>::new();
@@ -3500,7 +3506,7 @@ async fn store_hydrated_body(
                             "UPDATE attachments SET
                                  part_id = ?2, provider_attachment_id = ?3,
                                  filename = ?4, mime_type = ?5, size = ?6,
-                                 content_id = ?7, is_inline = ?8
+                                 content_id = ?7, is_inline = ?8, inside_message = ?9
                              WHERE id = ?1",
                             params![
                                 id,
@@ -3511,6 +3517,7 @@ async fn store_hydrated_body(
                                 attachment.size,
                                 attachment.content_id,
                                 attachment.is_inline as i64,
+                                attachment.inside_message,
                             ],
                         )?;
                         id
@@ -3519,8 +3526,9 @@ async fn store_hydrated_body(
                         tx.execute(
                             "INSERT INTO attachments (
                                  message_id, part_id, provider_attachment_id,
-                                 filename, mime_type, size, content_id, is_inline
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                 filename, mime_type, size, content_id, is_inline,
+                                 inside_message
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                             params![
                                 local_message_id,
                                 attachment.part_id,
@@ -3530,6 +3538,7 @@ async fn store_hydrated_body(
                                 attachment.size,
                                 attachment.content_id,
                                 attachment.is_inline as i64,
+                                attachment.inside_message,
                             ],
                         )?;
                         tx.last_insert_rowid()
@@ -4017,6 +4026,9 @@ async fn sync_inbox_count(ctx: &SyncCtx, account_id: i64, api: &GmailApi) -> Res
 
 struct PreparedDraft {
     raw: Vec<u8>,
+    /// The MIME before mail security signed or encrypted it into `raw`,
+    /// if it did. The sent copy of the draft keeps it.
+    plaintext: Option<Vec<u8>>,
     message_id: String,
     provider_thread_id: Option<String>,
     provider_draft_id: Option<String>,
@@ -4208,9 +4220,11 @@ async fn prepare_draft(
         .cloned()
         .collect();
     let (message_id, raw) = crate::mime::build_message_owned(outgoing)?;
+    let mime = raw.clone();
     let raw =
         crate::mail_security::protect_draft(&ctx.db, config.id, draft_id, raw, security_recipients)
             .await?;
+    let plaintext = (raw != mime).then_some(mime);
     let bare_message_id = message_id.trim_matches(['<', '>']).to_owned();
     if stored_message_id.as_deref() != Some(bare_message_id.as_str()) {
         let stable_id = bare_message_id.clone();
@@ -4226,6 +4240,7 @@ async fn prepare_draft(
     }
     Ok(PreparedDraft {
         raw,
+        plaintext,
         message_id,
         provider_thread_id,
         provider_draft_id,
@@ -4479,7 +4494,15 @@ async fn send_remote_draft(
 ) -> Result<()> {
     let prepared = prepare_draft(ctx, config, api, draft_id).await?;
     if let Some(sent) = api.find_sent_by_message_id(&prepared.message_id).await? {
-        return finalize_sent_draft(ctx, config, draft_id, sent, &prepared.message_id).await;
+        return finalize_sent_draft(
+            ctx,
+            config,
+            draft_id,
+            sent,
+            &prepared.message_id,
+            prepared.plaintext,
+        )
+        .await;
     }
 
     // Always update/create the Gmail draft immediately before sending so a
@@ -4499,8 +4522,15 @@ async fn send_remote_draft(
             // therefore ambiguous: reconcile by Message-ID and wait for Gmail's
             // search index rather than creating a second outgoing message.
             if let Some(sent) = api.find_sent_by_message_id(&prepared.message_id).await? {
-                return finalize_sent_draft(ctx, config, draft_id, sent, &prepared.message_id)
-                    .await;
+                return finalize_sent_draft(
+                    ctx,
+                    config,
+                    draft_id,
+                    sent,
+                    &prepared.message_id,
+                    prepared.plaintext,
+                )
+                .await;
             }
             return Err(CoreError::Network(
                 "Gmail draft disappeared; waiting to reconcile the send".into(),
@@ -4533,7 +4563,15 @@ async fn send_remote_draft(
         return Err(CoreError::NotFound("local Gmail draft was deleted".into()));
     }
     let sent = send_out(api, &draft, &provider_draft_id, &prepared.message_id).await?;
-    finalize_sent_draft(ctx, config, draft_id, sent, &prepared.message_id).await
+    finalize_sent_draft(
+        ctx,
+        config,
+        draft_id,
+        sent,
+        &prepared.message_id,
+        prepared.plaintext,
+    )
+    .await
 }
 
 /// Send a draft another of the user's devices scheduled, as Gmail keeps it:
@@ -4567,7 +4605,7 @@ async fn send_draft_as_is(
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| CoreError::NotFound("the draft's Message-ID".into()))?;
     if let Some(sent) = api.find_sent_by_message_id(&message_id).await? {
-        return finalize_sent_draft(ctx, config, draft_id, sent, &message_id).await;
+        return finalize_sent_draft(ctx, config, draft_id, sent, &message_id, None).await;
     }
     let provider_draft_id =
         provider_draft_id.ok_or_else(|| CoreError::NotFound("Gmail draft".into()))?;
@@ -4585,7 +4623,9 @@ async fn send_draft_as_is(
         // Gone: sent meanwhile, as its Message-ID shows, or deleted.
         Err(error @ CoreError::NotFound(_)) => {
             return match api.find_sent_by_message_id(&message_id).await? {
-                Some(sent) => finalize_sent_draft(ctx, config, draft_id, sent, &message_id).await,
+                Some(sent) => {
+                    finalize_sent_draft(ctx, config, draft_id, sent, &message_id, None).await
+                }
                 None => Err(error),
             };
         }
@@ -4593,7 +4633,7 @@ async fn send_draft_as_is(
     };
     shared_version(&draft, shared.as_deref())?;
     let sent = send_out(api, &draft, &provider_draft_id, &message_id).await?;
-    finalize_sent_draft(ctx, config, draft_id, sent, &message_id).await
+    finalize_sent_draft(ctx, config, draft_id, sent, &message_id, None).await
 }
 
 /// Whether Gmail's `draft` holds the version its shared schedule names,
@@ -4616,12 +4656,15 @@ fn shared_version(draft: &Value, shared: Option<&str>) -> Result<()> {
     }
 }
 
+/// Record draft `draft_id` as the message `sent` that went out. `plaintext`
+/// is the MIME that the send built and then signed or encrypted, if it did.
 async fn finalize_sent_draft(
     ctx: &SyncCtx,
     config: &AccountConfig,
     draft_id: i64,
     sent: Value,
     message_id: &str,
+    plaintext: Option<Vec<u8>>,
 ) -> Result<()> {
     let provider_message_id = required_string(&sent, "id")?.to_owned();
     let provider_thread_id = sent
@@ -4631,6 +4674,22 @@ async fn finalize_sent_draft(
     let account_id = config.id;
     let message_id = message_id.trim_matches(['<', '>']).to_owned();
     let sent_at = now_ms();
+    // The body of the draft has no parts for its staged files, and the parts
+    // it has are those of the draft on Gmail. Gmail's copy has the files,
+    // thus the body is read again from it, by the body walk or an open.
+    // No read unwraps a signed or encrypted copy: that sent copy keeps the
+    // MIME that the send built, with its files.
+    let read_again = plaintext.is_none();
+    let built = match plaintext.map(|mime| (crate::sync::ingest::parse_or_text(&mime), mime)) {
+        Some((parsed, mime)) if !parsed.attachments.is_empty() => {
+            let dir = ctx.paths.mail_dir(account_id);
+            tokio::fs::create_dir_all(&dir).await?;
+            let path = dir.join(format!("gmail-sent-{draft_id}.eml"));
+            crate::file_io::write_atomic(&path, &mime, "Gmail sent message").await?;
+            Some((path.to_string_lossy().into_owned(), parsed))
+        }
+        _ => None,
+    };
     let (thread_id, staged_paths) = ctx
         .db
         .write(move |conn| {
@@ -4672,7 +4731,20 @@ async fn finalize_sent_draft(
                 "DELETE FROM drafts_meta WHERE message_id = ?1",
                 params![draft_id],
             )?;
+            repo::messages::read_sent_draft_again(&tx, draft_id)?;
             let staged_paths = repo::messages::take_draft_attachment_paths(&tx, draft_id)?;
+            if let Some((path, parsed)) = &built {
+                crate::sync::ingest::store_body(&tx, draft_id, path, parsed)?;
+            } else if read_again
+                && (!staged_paths.is_empty()
+                    || tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id = ?1)",
+                        params![draft_id],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+            {
+                repo::messages::fetch_body_again(&tx, draft_id)?;
+            }
             let thread_id = repo::messages::get_row(&tx, draft_id)?.and_then(|row| row.thread_id);
             if let Some(thread_id) = thread_id {
                 if let Some(provider_thread_id) = provider_thread_id.as_deref() {
@@ -5327,6 +5399,9 @@ pub(super) fn spawn(
     let actor_config = config.clone();
     // One waiting wake-up stands for every newer one.
     let (prefetch_tx, prefetch_rx) = mpsc::channel(1);
+    let (signed_in_tx, signed_in_rx) = watch::channel(false);
+    // One waiting signal stands for every newer one.
+    let (signal_tx, signal_rx) = mpsc::channel(1);
     vec![
         // Bodies downloaded ahead of time, so opening mail doesn't wait.
         crate::net::timeouts::spawn(prefetch::run(
@@ -5335,21 +5410,65 @@ pub(super) fn spawn(
             settings_rx.clone(),
             prefetch_rx,
         )),
+        // New mail in seconds: Gmail's IMAP IDLE wakes the sync (#677).
+        crate::net::timeouts::spawn(idle::run(
+            ctx.clone(),
+            config.clone(),
+            settings_rx.clone(),
+            signed_in_rx,
+            signal_tx,
+        )),
         crate::net::timeouts::spawn(async move {
-            run_actor(actor_ctx, actor_config, rx, settings_rx, prefetch_tx).await
+            let wakes = Wakes {
+                prefetch: prefetch_tx,
+                signed_in: signed_in_tx,
+                signal: signal_rx,
+            };
+            run_actor(actor_ctx, actor_config, rx, settings_rx, wakes).await
         }),
         crate::net::timeouts::spawn(async move { run_reader(ctx, config, body_rx).await }),
     ]
 }
 
-/// `prefetch` wakes the walk of bodies to download ahead of time once a pass
-/// reached Gmail.
+/// How the sync and the account's other tasks wake each other.
+struct Wakes {
+    /// Wakes the walk of bodies to download ahead of time once a pass
+    /// reached Gmail.
+    prefetch: mpsc::Sender<()>,
+    /// Tells the IDLE signal, which needs a token that works, that a pass
+    /// reached Gmail (true) or that the account needs a new sign-in (false).
+    signed_in: watch::Sender<bool>,
+    /// The IDLE signal: Gmail told of a change to the Inbox. Starts the pass
+    /// that the timer starts, which a wait Gmail asked for still holds back.
+    signal: mpsc::Receiver<()>,
+}
+
+/// How a wait between passes ended.
+enum Woke {
+    Command(Option<SyncCmd>),
+    Signal,
+}
+
+/// After a pass that the IDLE signal started and that found nothing new,
+/// the next pass starts this soon: Gmail's History API can tell of a change
+/// a moment after its IMAP server does (#677).
+const SIGNAL_RETRY: Duration = Duration::from_secs(5);
+
+/// The point in the account's Gmail history that the sync reached.
+async fn history_point(ctx: &SyncCtx, account_id: i64) -> Option<String> {
+    ctx.db
+        .read(move |conn| repo::gmail::state(conn, account_id))
+        .await
+        .ok()
+        .and_then(|state| state.history_id)
+}
+
 async fn run_actor(
     ctx: SyncCtx,
     config: AccountConfig,
     mut rx: mpsc::Receiver<SyncCmd>,
     mut settings_rx: watch::Receiver<AccountSettings>,
-    prefetch: mpsc::Sender<()>,
+    mut wakes: Wakes,
 ) {
     let account_id = config.id;
     debug_assert_eq!(config.provider, Provider::Gmail);
@@ -5369,6 +5488,8 @@ async fn run_actor(
     let mut backoff = pacing::Backoff::default();
     // Mail that came in before this worker started is caught up on silently.
     let live_since = crate::sync::ingest::live_since(now_ms());
+    // The IDLE signal woke the coming pass.
+    let mut signal_woke = false;
     // Pages of history read on with at once, since the last wait.
     let mut pages_read_on = 0;
 
@@ -5396,6 +5517,17 @@ async fn run_actor(
                 SyncCmd::RunActions | SyncCmd::FetchBody { .. } => {}
             }
         }
+        // A signal that came before this pass reads Gmail's history is
+        // answered by it.
+        while wakes.signal.try_recv().is_ok() {
+            signal_woke = true;
+        }
+        let signalled = std::mem::take(&mut signal_woke);
+        let history_before = if signalled {
+            history_point(&ctx, account_id).await
+        } else {
+            None
+        };
 
         set_state(&ctx, account_id, "syncing").await;
         let settings = settings_rx.borrow_and_update().clone();
@@ -5465,7 +5597,10 @@ async fn run_actor(
                 pages_read_on = 0;
                 set_state(&ctx, account_id, "idle").await;
                 // New mail's bodies follow it in.
-                let _ = prefetch.try_send(());
+                let _ = wakes.prefetch.try_send(());
+                wakes
+                    .signed_in
+                    .send_if_modified(|signed_in| !std::mem::replace(signed_in, true));
                 ctx.bus.emit(CoreEvent::NetworkState { online: true });
                 for waiter in waiters.drain(..) {
                     let _ = waiter.send(Ok(()));
@@ -5473,15 +5608,22 @@ async fn run_actor(
                 // Older mail keeps downloading at its own pace; then the
                 // account checks as its settings say, varied a little so
                 // accounts don't check together.
-                let delay = if reached == Reached::End {
-                    check_interval(&ctx.db, &settings).await.map(pacing::varied)
-                } else {
+                let delay = if reached != Reached::End {
                     Some(BACKFILL_INTERVAL)
+                } else if signalled && history_point(&ctx, account_id).await == history_before {
+                    tracing::debug!(account_id, "Gmail IDLE: nothing new yet, trying again");
+                    Some(SIGNAL_RETRY)
+                } else {
+                    check_interval(&ctx.db, &settings).await.map(pacing::varied)
                 };
                 (delay, actions_remaining)
             }
             Err(CoreError::NeedsReauth) | Err(CoreError::Auth(_)) => {
                 set_state(&ctx, account_id, "needs_reauth").await;
+                // The IDLE connection closes until the account signs in again.
+                wakes
+                    .signed_in
+                    .send_if_modified(|signed_in| std::mem::replace(signed_in, false));
                 for waiter in waiters.drain(..) {
                     let _ = waiter.send(Err("authentication required".into()));
                 }
@@ -5528,22 +5670,29 @@ async fn run_actor(
             continue;
         }
         let next = async {
+            let woke = async {
+                tokio::select! {
+                    command = rx.recv() => Woke::Command(command),
+                    Some(()) = wakes.signal.recv() => Woke::Signal,
+                }
+            };
             match delay {
-                Some(delay) => tokio::time::timeout(delay, rx.recv()).await,
+                Some(delay) => tokio::time::timeout(delay, woke).await,
                 // Only when asked.
-                None => Ok(rx.recv().await),
+                None => Ok(woke.await),
             }
         };
         match next.await {
-            Ok(None) | Ok(Some(SyncCmd::Shutdown)) => return,
-            Ok(Some(SyncCmd::SyncNow { complete })) => {
+            Ok(Woke::Command(None | Some(SyncCmd::Shutdown))) => return,
+            Ok(Woke::Command(Some(SyncCmd::SyncNow { complete }))) => {
                 refresh_settings = true;
                 if let Some(complete) = complete {
                     waiters.push(complete);
                 }
             }
-            Ok(Some(SyncCmd::RunActions)) | Err(_) => {}
-            Ok(Some(SyncCmd::FetchBody { .. })) => {}
+            Ok(Woke::Signal) => signal_woke = true,
+            Ok(Woke::Command(Some(SyncCmd::RunActions))) | Err(_) => {}
+            Ok(Woke::Command(Some(SyncCmd::FetchBody { .. }))) => {}
         }
     }
 }
@@ -5777,7 +5926,11 @@ async fn search_server(
     })
 }
 
-async fn fetch_attachment(ctx: &SyncCtx, api: &GmailApi, attachment_id: i64) -> Result<Vec<u8>> {
+async fn fetch_attachment(
+    ctx: &SyncCtx,
+    api: &GmailApi,
+    attachment_id: i64,
+) -> Result<AttachmentBytes> {
     let (message_id, provider_attachment_id): (String, Option<String>) = ctx
         .db
         .read(move |conn| {
@@ -5793,7 +5946,8 @@ async fn fetch_attachment(ctx: &SyncCtx, api: &GmailApi, attachment_id: i64) -> 
         .await?;
     let provider_attachment_id = provider_attachment_id
         .ok_or_else(|| CoreError::NotFound("Gmail attachment resource".into()))?;
-    api.attachment(&message_id, &provider_attachment_id).await
+    let bytes = api.attachment(&message_id, &provider_attachment_id).await?;
+    Ok(bytes.into())
 }
 
 #[cfg(test)]
@@ -6233,6 +6387,79 @@ mod tests {
             .await
             .unwrap();
         (dir, ctx, config)
+    }
+
+    /// A sent draft with files is read again from Gmail's copy, but one
+    /// that its send signed or encrypted keeps the plaintext MIME, with its
+    /// files.
+    #[tokio::test]
+    async fn a_protected_sent_draft_keeps_its_files() {
+        let (_dir, ctx, config) = gmail_account().await;
+        ctx.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO messages (id, account_id, folder_id, subject, date,
+                         is_draft, is_outgoing, body_state, message_id)
+                       VALUES (700, 1, 1, 'Secret', 1, 1, 1, 'cached', 'secret@test.dev'),
+                              (701, 1, 1, 'Plain', 1, 1, 1, 'cached', 'plain@test.dev');
+                     INSERT INTO attachments (message_id, filename, size)
+                       VALUES (701, 'plan.pdf', 10);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let plaintext = "From: me@test.dev\r\nTo: you@test.dev\r\nSubject: Secret\r\n\
+            Message-ID: <secret@test.dev>\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nThe plan.\r\n\
+            --b\r\nContent-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=\"plan.pdf\"\r\n\r\n%PDF\r\n--b--\r\n";
+        for (id, name, plaintext) in [
+            (700, "secret", Some(plaintext.as_bytes().to_vec())),
+            (701, "plain", None),
+        ] {
+            let sent = json!({"id": name, "threadId": name});
+            finalize_sent_draft(
+                &ctx,
+                &config,
+                id,
+                sent,
+                &format!("<{name}@test.dev>"),
+                plaintext,
+            )
+            .await
+            .unwrap();
+        }
+        let (states, files) = ctx
+            .db
+            .read(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT body_state, has_attachments, raw_path IS NOT NULL
+                     FROM messages WHERE id IN (700, 701) ORDER BY id",
+                )?;
+                let states = statement.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })?;
+                let states = states.collect::<rusqlite::Result<Vec<_>>>()?;
+                let files: String = conn.query_row(
+                    "SELECT group_concat(filename) FROM attachments WHERE message_id = 700",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((states, files))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            states,
+            [("cached".into(), true, true), ("none".into(), false, false)]
+        );
+        assert_eq!(files, "plan.pdf");
     }
 
     /// A draft whose save waits keeps its newest subject and recipients
@@ -7824,10 +8051,10 @@ mod forwarded_message_tests {
     }
 
     #[test]
-    fn only_a_message_shown_in_the_body_is_read_from_its_original() {
+    fn issue_257_a_message_carrying_any_message_is_read_from_its_original() {
         assert!(shows_messages(&resource("inline")["payload"]));
         assert!(shows_messages(&resource("INLINE; foo=bar")["payload"]));
-        assert!(!shows_messages(&resource("attachment")["payload"]));
+        assert!(shows_messages(&resource("attachment")["payload"]));
         assert!(!shows_messages(
             &json!({"mimeType": "text/plain", "headers": []})
         ));
@@ -7885,7 +8112,7 @@ mod forwarded_message_tests {
             .await
             .unwrap();
 
-        let (text, stored_path, files) = ctx
+        let (text, written, stored_path, files) = ctx
             .db
             .read(|conn| {
                 let (id, raw_path): (i64, Option<String>) = conn.query_row(
@@ -7899,13 +8126,19 @@ mod forwarded_message_tests {
                     .iter()
                     .map(|file| (file.filename.clone(), file.mime_type.clone()))
                     .collect();
-                Ok((detail.text_body, raw_path, files))
+                let written = repo::messages::written_body(conn, id)?;
+                Ok((detail.text_body, written, raw_path, files))
             })
             .await
             .unwrap();
         let text = text.unwrap();
         assert!(text.starts_with("Outer body.\n\n---------- Forwarded message"));
         assert!(text.ends_with("Subject: Original message\n\nForwarded body."));
+        // A reply quotes what was written (#257).
+        assert_eq!(
+            written.and_then(|written| written.text).as_deref(),
+            Some("Outer body.")
+        );
         assert_eq!(stored_path.as_deref(), Some(raw_path.as_str()));
         assert_eq!(
             files,
@@ -8129,5 +8362,337 @@ mod label_list_tests {
         )
         .await
         .unwrap();
+    }
+}
+
+/// The paperclip of a Gmail message, `has:attachment` and the files of the
+/// open message agree.
+#[cfg(test)]
+mod attachment_flag_tests {
+    use super::tests::gmail_account;
+    use super::*;
+
+    fn data(text: &str) -> String {
+        URL_SAFE_NO_PAD.encode(text)
+    }
+
+    /// A file part as Gmail gives it in the full format.
+    fn file(part_id: &str, mime_type: &str, name: &str, headers: Value) -> Value {
+        json!({
+            "partId": part_id, "mimeType": mime_type, "filename": name,
+            "headers": headers,
+            "body": {"size": 30_000, "attachmentId": format!("file-{part_id}")},
+        })
+    }
+
+    /// Gmail's resource of message `id` with the file `parts`, in the full
+    /// format, or in the metadata format (no parts) that sync reads.
+    fn resource(id: &str, labels: &[&str], from: &str, files: Vec<Value>, full: bool) -> Value {
+        let mut payload = json!({
+            "mimeType": "multipart/mixed",
+            "headers": [
+                {"name": "From", "value": from},
+                {"name": "To", "value": "me@test.dev"},
+                {"name": "Subject", "value": format!("Documents {id}")},
+                {"name": "Date", "value": "Thu, 03 Dec 2026 10:00:00 +0300"},
+                {"name": "Message-ID", "value": format!("<{id}@office.example>")},
+                {"name": "Content-Type", "value": "multipart/mixed; boundary=\"b\""},
+            ],
+        });
+        if full {
+            payload["partId"] = json!("");
+            payload["filename"] = json!("");
+            payload["body"] = json!({"size": 0});
+            let mut parts = vec![json!({
+                "partId": "0", "mimeType": "multipart/alternative", "filename": "",
+                "headers": [{"name": "Content-Type",
+                             "value": "multipart/alternative; boundary=\"a\""}],
+                "body": {"size": 0},
+                "parts": [
+                    {"partId": "0.0", "mimeType": "text/plain", "filename": "",
+                     "headers": [{"name": "Content-Type", "value": "text/plain; charset=utf-8"}],
+                     "body": {"size": 15, "data": data("See the files.")}},
+                    {"partId": "0.1", "mimeType": "text/html", "filename": "",
+                     "headers": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
+                     "body": {"size": 21, "data": data("<p>See the files.</p>")}},
+                ],
+            })];
+            parts.extend(files);
+            payload["parts"] = Value::Array(parts);
+        }
+        json!({
+            "id": id, "threadId": format!("thread-{id}"), "labelIds": labels,
+            "internalDate": "1796281200000", "sizeEstimate": 92_000,
+            "snippet": "See the files.", "payload": payload,
+        })
+    }
+
+    /// The files of a message as the user got them: two PDF files and one
+    /// XML file, part ids 1 to 3, no Content-ID, with the `disposition`
+    /// that the mail app of the sender gives.
+    fn office_files(disposition: &str) -> Vec<Value> {
+        let attached = |name: &str| {
+            json!([
+                {"name": "Content-Type", "value": format!("application/octet-stream; name=\"{name}\"")},
+                {"name": "Content-Disposition", "value": format!("{disposition}; filename=\"{name}\"")},
+                {"name": "Content-Transfer-Encoding", "value": "base64"},
+            ])
+        };
+        vec![
+            file(
+                "1",
+                "application/pdf",
+                "invoice-29.pdf",
+                attached("invoice-29.pdf"),
+            ),
+            file("2", "application/pdf", "upd-5.pdf", attached("upd-5.pdf")),
+            file("3", "text/xml", "upd-5.xml", attached("upd-5.xml")),
+        ]
+    }
+
+    /// The file of a message that Flectar Mail sent, as `mail-builder`
+    /// writes it.
+    fn sent_files() -> Vec<Value> {
+        vec![file(
+            "1",
+            "application/pdf",
+            "offer.pdf",
+            json!([
+                {"name": "Content-Type", "value": "application/pdf"},
+                {"name": "Content-Disposition", "value": "attachment; filename=\"offer.pdf\""},
+                {"name": "Content-Transfer-Encoding", "value": "base64"},
+            ]),
+        )]
+    }
+
+    async fn store(ctx: &SyncCtx, config: &AccountConfig, resource: &Value) {
+        store_resources(
+            ctx,
+            config,
+            std::slice::from_ref(resource),
+            None,
+            true,
+            false,
+            None,
+            Arrivals::None,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Reads the body of `resource` as an open or a prefetch does.
+    async fn read_body(ctx: &SyncCtx, config: &AccountConfig, resource: &Value) {
+        let api = GmailApi::new(ctx.clone(), config.clone()).unwrap();
+        let body = hydrate_parts(&api, GMAIL_API, resource).await.unwrap();
+        let id = required_string(resource, "id").unwrap().to_owned();
+        store_hydrated_body(ctx, config, id, body).await.unwrap();
+    }
+
+    /// The flag of message `id`, the paperclip of its conversation, and
+    /// how many of its files the open message shows.
+    async fn shown(ctx: &SyncCtx, id: &str) -> (bool, bool, i64) {
+        let id = id.to_owned();
+        ctx.db
+            .read(move |conn| {
+                let (message, flag, thread_id): (i64, bool, i64) = conn.query_row(
+                    "SELECT id, has_attachments, thread_id FROM messages WHERE gm_msgid = ?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let files: i64 = conn.query_row(
+                    concat!(
+                        "SELECT COUNT(*) FROM attachments f WHERE f.message_id = ?1 AND ",
+                        repo::is_a_file!("f")
+                    ),
+                    [message],
+                    |row| row.get(0),
+                )?;
+                let clip = repo::threads::get_summary(conn, thread_id)?
+                    .unwrap()
+                    .has_attachments;
+                Ok((flag, clip, files))
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn found_by_has_attachment(ctx: &SyncCtx) -> Vec<String> {
+        ctx.db
+            .read(|conn| {
+                let query = crate::search::parse("has:attachment");
+                Ok(repo::search::search(conn, &query, 50)?
+                    .into_iter()
+                    .map(|thread| thread.subject)
+                    .collect())
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_read_message_stay_flagged_after_the_next_sync() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let cases = [
+            (
+                "office",
+                ["INBOX", "UNREAD"],
+                "Office <office@office.example>",
+                office_files("attachment"),
+            ),
+            // Some mail apps mark each file inline.
+            (
+                "inline",
+                ["INBOX", "UNREAD"],
+                "Office <office@yandex.example>",
+                office_files("inline"),
+            ),
+            (
+                "offer",
+                ["SENT", "UNREAD"],
+                "Me <me@test.dev>",
+                sent_files(),
+            ),
+        ];
+        for (id, labels, from, files) in cases {
+            let full = resource(id, &labels, from, files.clone(), true);
+            // Sync first finds the message in the metadata format, then the
+            // body arrives.
+            store(
+                &ctx,
+                &config,
+                &resource(id, &labels, from, files.clone(), false),
+            )
+            .await;
+            read_body(&ctx, &config, &full).await;
+            let files_shown = shown(&ctx, id).await.2;
+            assert_eq!(shown(&ctx, id).await, (true, true, files_shown), "{id}");
+            // The user reads it: the history gives the thread again in the
+            // metadata format, without the files.
+            store(
+                &ctx,
+                &config,
+                &resource(id, &labels[..1], from, files, false),
+            )
+            .await;
+            assert_eq!(shown(&ctx, id).await, (true, true, files_shown), "{id}");
+        }
+        assert_eq!(shown(&ctx, "office").await.2, 3);
+        assert_eq!(shown(&ctx, "inline").await.2, 3);
+        assert_eq!(shown(&ctx, "offer").await.2, 1);
+        let mut found = found_by_has_attachment(&ctx).await;
+        found.sort();
+        assert_eq!(
+            found,
+            ["Documents inline", "Documents offer", "Documents office"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_from_flectar_keeps_its_paperclip() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let draft = resource("draft", &["DRAFT"], "Me <me@test.dev>", sent_files(), true);
+        store(&ctx, &config, &draft).await;
+        read_body(&ctx, &config, &draft).await;
+        // The composer saves the draft: its files go to `draft_attachments`,
+        // and the file rows that sync stored go away.
+        let draft_id = ctx
+            .db
+            .write(|conn| {
+                let id: i64 = conn.query_row(
+                    "SELECT id FROM messages WHERE gm_msgid = 'draft'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "DELETE FROM attachments WHERE message_id = ?1 AND is_inline = 0",
+                    [id],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET has_attachments = 1 WHERE id = ?1",
+                    [id],
+                )?;
+                Ok(id)
+            })
+            .await
+            .unwrap();
+        finalize_sent_draft(
+            &ctx,
+            &config,
+            draft_id,
+            json!({"id": "sent", "threadId": "thread-draft"}),
+            "<sent@test.dev>",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown(&ctx, "sent").await, (true, true, 0));
+        // The next sync finds the sent message in the metadata format.
+        let mut metadata = resource("sent", &["SENT"], "Me <me@test.dev>", sent_files(), false);
+        metadata["threadId"] = json!("thread-draft");
+        store(&ctx, &config, &metadata).await;
+        assert_eq!(shown(&ctx, "sent").await, (true, true, 0));
+        assert_eq!(found_by_has_attachment(&ctx).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_and_the_body_count_the_same_parts_as_files() {
+        let (_dir, ctx, config) = gmail_account().await;
+        let cases = [
+            // An image that the HTML shows, without a disposition, as Gmail
+            // and Exchange often send it.
+            (
+                "logo",
+                file(
+                    "1",
+                    "image/png",
+                    "logo.png",
+                    json!([{"name": "Content-ID", "value": "<logo@office.example>"}]),
+                ),
+                false,
+            ),
+            // The same image, marked inline.
+            (
+                "banner",
+                file(
+                    "1",
+                    "image/png",
+                    "banner.png",
+                    json!([
+                        {"name": "Content-ID", "value": "<banner@office.example>"},
+                        {"name": "Content-Disposition", "value": "inline; filename=\"banner.png\""},
+                    ]),
+                ),
+                false,
+            ),
+            // A file that its mail app marks inline, without a Content-ID:
+            // the text cannot show it.
+            ("inline", office_files("inline").remove(0), true),
+            // A file without a name or a disposition.
+            (
+                "unnamed",
+                file(
+                    "1",
+                    "application/octet-stream",
+                    "",
+                    json!([{"name": "Content-Type", "value": "application/octet-stream"}]),
+                ),
+                true,
+            ),
+        ];
+        for (id, part, is_file) in cases {
+            let full = resource(id, &["INBOX"], "office@office.example", vec![part], true);
+            assert_eq!(
+                parse_resource(&full).unwrap().has_attachments,
+                is_file,
+                "{id} at sync"
+            );
+            store(&ctx, &config, &full).await;
+            read_body(&ctx, &config, &full).await;
+            assert_eq!(
+                shown(&ctx, id).await,
+                (is_file, is_file, i64::from(is_file)),
+                "{id} when read"
+            );
+        }
     }
 }

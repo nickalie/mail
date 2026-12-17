@@ -16,6 +16,7 @@ use flectar_mail_core::accounts::credentials::{
 use flectar_mail_core::config::Paths;
 use flectar_mail_core::models::{View, now_ms};
 use flectar_mail_core::net::proxy;
+use mail_parser::MimeHeaders;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,11 +52,11 @@ impl Draft {
     }
 }
 
-/// The drafts on Gmail, and the messages sent from them, by id, which is also
-/// the id of their thread; the drafts that changed, in order; the changes the
-/// account asked for; a draft that another app discards right after the
-/// account next reads it; and how many changes a page of the history holds,
-/// when not all of them.
+/// The drafts on Gmail, the messages sent from them and the mail delivered to
+/// the Inbox, by id, which is also the id of their thread; the messages that
+/// changed, in order; the changes the account asked for; a draft that another
+/// app discards right after the account next reads it; and how many changes a
+/// page of the history holds, when not all of them.
 #[derive(Default)]
 pub struct Gmail {
     pub drafts: BTreeMap<String, Draft>,
@@ -63,6 +64,16 @@ pub struct Gmail {
     pub calls: Vec<String>,
     pub discarding: Option<String>,
     pub history_page: Option<usize>,
+    /// The method and path of every request to the Gmail API, in order.
+    pub requests: Vec<String>,
+    /// The method and target, with the query, of every request, in order.
+    pub targets: Vec<String>,
+    /// Gmail says that the account sent too many requests, and names no
+    /// time to wait: the account chooses its wait.
+    pub limited: bool,
+    /// Gmail refuses the access token, as it does after the user took back
+    /// the grant.
+    pub unauthorized: bool,
 }
 
 impl Gmail {
@@ -84,6 +95,14 @@ impl Gmail {
         self.drafts.insert(id.to_owned(), draft);
     }
 
+    /// Deliver a message to the inbox, unread. Only some tests deliver mail.
+    #[allow(dead_code)]
+    pub fn deliver(&mut self, id: &str, mime: &str) {
+        self.write(id, mime);
+        self.drafts.get_mut(id).unwrap().labels =
+            BTreeSet::from(["INBOX", "UNREAD"].map(Into::into));
+    }
+
     /// The id for a new draft: its subject, numbered when a draft has that.
     fn new_id(&self, mime: &str) -> String {
         let mail = mail_parser::MessageParser::default().parse(mime).unwrap();
@@ -100,25 +119,34 @@ impl Gmail {
         found.map(|(id, _)| id.clone())
     }
 
-    fn message(&self, id: &str) -> Value {
+    /// The resource of message `id`, in the full format, or in the metadata
+    /// format, which has the headers but not the parts.
+    fn message(&self, id: &str, full: bool) -> Value {
         let draft = &self.drafts[id];
         let mail = mail_parser::MessageParser::default()
             .parse(&draft.mime)
             .unwrap();
-        let headers = mail
-            .headers_raw()
-            .map(|(name, value)| json!({"name": name, "value": value.trim()}))
-            .collect::<Vec<_>>();
-        let text = mail.body_text(0).unwrap();
+        let mut payload = part(&mail, 0, String::new(), &draft.message);
+        if !full {
+            let payload = payload.as_object_mut().unwrap();
+            payload.retain(|key, _| ["mimeType", "headers"].contains(&key.as_str()));
+        }
         json!({
             "id": draft.message, "threadId": id, "labelIds": draft.labels,
             "internalDate": now_ms().to_string(),
-            "payload": {
-                "mimeType": "text/plain",
-                "headers": headers,
-                "body": {"size": text.len(), "data": URL_SAFE_NO_PAD.encode(text.as_bytes())},
-            },
+            "payload": payload,
         })
+    }
+
+    /// The contents of the file `attachment` of message `id`.
+    fn attachment(&self, id: &str, attachment: &str) -> Value {
+        let draft = &self.drafts[id];
+        let mail = mail_parser::MessageParser::default()
+            .parse(&draft.mime)
+            .unwrap();
+        let index = attachment.rsplit_once('-').unwrap().1.parse::<usize>();
+        let contents = mail.parts[index.unwrap()].contents();
+        json!({"size": contents.len(), "data": URL_SAFE_NO_PAD.encode(contents)})
     }
 
     /// The messages a list with `query` shows, with their ids, or only the
@@ -138,14 +166,29 @@ impl Gmail {
 
     /// The status and JSON of the answer to one request.
     fn answer(&mut self, method: &str, target: &str, body: &str) -> (u16, Value) {
+        self.targets.push(format!("{method} {target}"));
         if target == "/token" {
             return (200, json!({"access_token": "access", "expires_in": 3600}));
         }
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let path = path.strip_prefix("/gmail/v1/users/me/").unwrap_or(path);
+        self.requests.push(format!("{method} {path}"));
+        if self.unauthorized {
+            let message = "Request had invalid authentication credentials.";
+            return (401, json!({"error": {"code": 401, "message": message}}));
+        }
+        if self.limited {
+            let message = "User-rate limit exceeded.";
+            let reason = json!([{"reason": "userRateLimitExceeded"}]);
+            return (
+                429,
+                json!({"error": {"message": message, "errors": reason}}),
+            );
+        }
         let parts = path.split('/').collect::<Vec<_>>();
         let missing = (404, json!({"error": {"code": 404, "message": target}}));
         // A request names a message by its id, which a new version changes.
+        let full = !query.contains("format=metadata");
         let draft = match parts.as_slice() {
             ["messages", message, ..] => match self.draft_of(message) {
                 Some(id) => id,
@@ -154,8 +197,8 @@ impl Gmail {
             ["drafts", "send"] => String::new(),
             // A draft that went out is a draft no more.
             ["drafts", id] if !self.drafts.get(*id).is_some_and(Draft::unsent) => return missing,
-            ["threads", id] if !self.drafts.contains_key(*id) => return missing,
-            ["threads" | "drafts", id] => (*id).to_owned(),
+            ["threads", id, ..] if !self.drafts.contains_key(*id) => return missing,
+            ["threads", id, ..] | ["drafts", id] => (*id).to_owned(),
             _ => String::new(),
         };
         let answer = match (method, parts.as_slice()) {
@@ -174,13 +217,32 @@ impl Gmail {
                 "sendAsEmail": "me@gmail.example", "isPrimary": true
             }),
             ("GET", ["settings", "vacation"]) => json!({}),
-            ("GET", ["messages"]) => json!({
-                "messages": self.listed(query, false)
-                    .map(|(id, draft)| json!({"id": draft.message, "threadId": id}))
-                    .collect::<Vec<_>>()
-            }),
-            ("GET", ["messages", _]) => self.message(&draft),
-            ("GET", ["threads", id]) => json!({"id": id, "messages": [self.message(id)]}),
+            // As on Gmail, a query for a Message-ID gives only its messages.
+            ("GET", ["messages"]) => {
+                let message_id = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("q="))
+                    .map(decode)
+                    .and_then(|q| q.strip_prefix("rfc822msgid:").map(str::to_owned));
+                let message_id = message_id.map(|id| id.trim_matches(['<', '>']).to_owned());
+                let found = self.listed(query, false).filter(|(_, draft)| {
+                    message_id.as_ref().is_none_or(|wanted| {
+                        let mail = mail_parser::MessageParser::default().parse(&draft.mime);
+                        mail.and_then(|mail| mail.message_id().map(str::to_owned))
+                            .is_some_and(|id| id == *wanted)
+                    })
+                });
+                json!({
+                    "messages": found
+                        .map(|(id, draft)| json!({"id": draft.message, "threadId": id}))
+                        .collect::<Vec<_>>()
+                })
+            }
+            ("GET", ["messages", _]) => self.message(&draft, full),
+            ("GET", ["messages", _, "attachments", attachment]) => {
+                self.attachment(&draft, attachment)
+            }
+            ("GET", ["threads", id]) => json!({"id": id, "messages": [self.message(id, full)]}),
             ("GET", ["drafts"]) => json!({
                 "drafts": self.listed(query, true)
                     .map(|(id, draft)| json!({"id": id, "message": {"id": draft.message}}))
@@ -254,22 +316,34 @@ impl Gmail {
             ("POST", ["messages", _, "trash"]) => {
                 self.calls.push(format!("trash {draft}"));
                 self.change(&draft, &["TRASH"], &[]);
-                self.message(&draft)
+                self.message(&draft, true)
             }
             ("POST", ["messages", _, "untrash"]) => {
                 self.calls.push(format!("untrash {draft}"));
                 self.change(&draft, &[], &["TRASH"]);
-                self.message(&draft)
+                self.message(&draft, true)
             }
             // "You can't apply labels to draft messages", Google's labels
             // guide says, and nothing says a client may take one off.
-            ("POST", ["messages", _, "modify"]) => {
+            ("POST", ["messages", _, "modify"]) if self.drafts[&draft].unsent() => {
                 self.calls.push(format!("modify {draft}"));
                 let error = json!({
                     "code": 400, "message": "Invalid label", "status": "INVALID_ARGUMENT",
                     "errors": [{"domain": "global", "reason": "invalidArgument"}],
                 });
                 return (400, json!({ "error": error }));
+            }
+            // The labels of other mail change as the account asks.
+            ("POST", ["messages" | "threads", _, "modify"]) => {
+                self.calls.push(format!("modify {draft}"));
+                let body: Value = serde_json::from_str(body).unwrap();
+                let labels = |key: &str| {
+                    let labels = body[key].as_array().into_iter().flatten();
+                    labels.map(|id| id.as_str().unwrap()).collect::<Vec<_>>()
+                };
+                let (add, remove) = (labels("addLabelIds"), labels("removeLabelIds"));
+                self.change(&draft, &add, &remove);
+                json!({})
             }
             _ => {
                 if method != "GET" {
@@ -287,6 +361,67 @@ impl Gmail {
         labels.retain(|label| !remove.contains(&label.as_str()));
         self.history.push(id.to_owned());
     }
+}
+
+/// A value of a URL query, decoded.
+fn decode(value: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = value.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        match byte {
+            b'+' => bytes.push(b' '),
+            b'%' if rest.len() >= 2 => {
+                let hex = std::str::from_utf8(&rest[..2]).unwrap();
+                bytes.push(u8::from_str_radix(hex, 16).unwrap());
+                rest = &rest[2..];
+            }
+            _ => bytes.push(byte),
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+/// Part `index` of `mail` as Gmail gives it in the full format, with the id
+/// `part_id`. A part with a file name gives its contents through the
+/// attachments of message `message`, as Gmail does for files.
+fn part(mail: &mail_parser::Message, index: usize, part_id: String, message: &str) -> Value {
+    let part = &mail.parts[index];
+    let raw = mail.raw_message.as_ref();
+    // As on Gmail, the value of a header comes unfolded.
+    let headers = part.headers().iter().map(|header| {
+        let value = &raw[header.offset_start as usize..header.offset_end as usize];
+        let value = String::from_utf8_lossy(value);
+        let lines = value.lines().map(str::trim).filter(|line| !line.is_empty());
+        json!({"name": header.name.as_str(), "value": lines.collect::<Vec<_>>().join(" ")})
+    });
+    let mime_type = part.content_type().map_or("text/plain".to_owned(), |kind| {
+        let subtype = kind.subtype().unwrap_or("plain");
+        format!("{}/{subtype}", kind.ctype()).to_ascii_lowercase()
+    });
+    let filename = part.attachment_name().unwrap_or_default();
+    let mut resource = json!({
+        "partId": part_id, "mimeType": mime_type, "filename": filename,
+        "headers": headers.collect::<Vec<_>>(),
+    });
+    let contents = part.contents();
+    resource["body"] = if let Some(children) = part.sub_parts() {
+        let prefix = if part_id.is_empty() {
+            String::new()
+        } else {
+            format!("{part_id}.")
+        };
+        let children = children.iter().enumerate().map(|(number, child)| {
+            self::part(mail, *child as usize, format!("{prefix}{number}"), message)
+        });
+        resource["parts"] = Value::Array(children.collect());
+        json!({"size": 0})
+    } else if filename.is_empty() {
+        json!({"size": contents.len(), "data": URL_SAFE_NO_PAD.encode(contents)})
+    } else {
+        json!({"size": contents.len(), "attachmentId": format!("{message}-{index}")})
+    };
+    resource
 }
 
 /// The lines of an HTTP head, without the blank one, and its body.

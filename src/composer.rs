@@ -4,6 +4,7 @@
 //! main window free to read mail or start another message.
 
 use super::*;
+use crate::attachment_open::{FileOpener, Opening};
 use crate::rich_compose::{EditMark, EditState, PastedLayout};
 use flectar_mail_core::models::{
     Address, AttachmentMeta, AutomaticCopies, CancelledSend, Importance, SaveDraftArgs,
@@ -44,6 +45,8 @@ pub(super) struct Composers {
     state: Rc<RefCell<InboxState>>,
     runtime: tokio::runtime::Handle,
     documents: Arc<dyn documents::DocumentProvider>,
+    /// Opens attached files in the app the system opens their type with.
+    opener: ExternalUrlOpener,
     /// Where shrunk copies of attached photos are kept while their messages are open.
     temp_dir: PathBuf,
     templates: RefCell<Vec<Snippet>>,
@@ -75,6 +78,7 @@ pub(super) struct ComposeSession {
     /// left on the one it moved from no longer reach it.
     host_id: Cell<u64>,
     files: RefCell<Vec<ComposeFile>>,
+    opener: Rc<FileOpener>,
     /// Downloads of a forward's files still on their way, and uploads of files sent by link,
     /// which sending waits for.
     attaching: Cell<u32>,
@@ -274,6 +278,7 @@ pub(super) fn install(
     state: &Rc<RefCell<InboxState>>,
     runtime: &tokio::runtime::Handle,
     documents: Arc<dyn documents::DocumentProvider>,
+    opener: ExternalUrlOpener,
     temp_dir: PathBuf,
     pop_out: bool,
 ) -> Rc<Composers> {
@@ -284,6 +289,7 @@ pub(super) fn install(
         state: Rc::clone(state),
         runtime: runtime.clone(),
         documents,
+        opener,
         temp_dir,
         templates: RefCell::default(),
         send_updates: UiSender::new(
@@ -860,6 +866,11 @@ impl Composers {
             host: RefCell::new(host),
             host_id: Cell::new(0),
             files: RefCell::default(),
+            opener: FileOpener::new(
+                self.opener.clone(),
+                self.runtime.clone(),
+                self.temp_dir.clone(),
+            ),
             attaching: Cell::new(0),
             links: RefCell::default(),
             next_link: Cell::new(0),
@@ -1120,11 +1131,14 @@ impl Composers {
             });
         // What the reader shows of the message, which a reply quotes. Plain
         // text shows its quotes as bars without their quote marks, so a reply
-        // quotes the text as it was written instead, marks and all (#544).
+        // quotes the text as it was written instead, marks and all (#544),
+        // as it does when the reader shows messages it carries below that
+        // (#257).
         let shown_text = reader
             .host(&self.app)
             .and_then(|host| host.upgrade())
             .filter(|host| !(host.email().get_plain_text() && !source.text_body.trim().is_empty()))
+            .filter(|_| !source.shows_messages)
             .map(|host| host.ui().get_selected_plain_text())
             .unwrap_or_default();
         let prepared =
@@ -1787,6 +1801,7 @@ impl ComposeSession {
         self.reset_send_checks();
         self.opened_subject.borrow_mut().clear();
         ui.set_send_check_open(false);
+        ui.set_open_confirmation(false);
         ui.set_editor_tiles(ModelRc::default());
         apply_compose_files(&ui, &[]);
         ui.set_links(ModelRc::default());
@@ -2082,6 +2097,7 @@ impl ComposeSession {
             crate::agents::review_ended(draft_id);
         }
         self.files.borrow_mut().clear();
+        self.opener.cancel();
         self.attaching.set(0);
         // Files already shared stay so: a sent message links to them.
         self.links.borrow_mut().clear();
@@ -2332,6 +2348,21 @@ impl ComposeSession {
         ui.on_remove_attachment(move |index| {
             if let Some(session) = weak.upgrade() {
                 session.remove_attachment(index);
+            }
+        });
+        let weak = self.reference();
+        ui.on_open_attachment(move |index| {
+            if let Some(session) = weak.upgrade() {
+                session.open_attachment(index);
+            }
+        });
+        let weak = self.reference();
+        ui.on_open_attachment_confirmed(move || {
+            if let Some(session) = weak.upgrade()
+                && let Some(host) = session.host()
+            {
+                let name = host.ui().get_open_name().into();
+                session.opener.open_confirmed(session.show_opening(name));
             }
         });
         let weak = self.reference();
@@ -3897,6 +3928,49 @@ impl ComposeSession {
         true
     }
 
+    /// Opens an attached file in the app the system opens its type with. A
+    /// file that can run code asks first.
+    fn open_attachment(self: &Rc<Self>, index: i32) {
+        let file = usize::try_from(index).ok().and_then(|index| {
+            self.files
+                .borrow()
+                .get(index)
+                .map(|file| (file.filename.clone(), file.path.clone()))
+        });
+        if let Some((name, path)) = file
+            && let Some(host) = self.host()
+            && self.opener.ready()
+        {
+            host.ui().set_open_confirmation(false);
+            host.ui().set_open_name(name.as_str().into());
+            let source = Box::pin(std::future::ready(Ok(path)));
+            self.opener
+                .open(name.clone(), source, self.show_opening(name));
+        }
+    }
+
+    /// Shows what came of opening the file `name`.
+    fn show_opening(&self, name: String) -> impl FnOnce(Opening) + 'static {
+        let weak = self.this.clone();
+        move |opening| {
+            let Some(host) = weak.upgrade().and_then(|session| session.host()) else {
+                return;
+            };
+            let ui = host.ui();
+            match opening {
+                Opening::Opened => {}
+                Opening::Confirm(file_type) => {
+                    ui.set_open_type(file_type.into());
+                    ui.set_open_confirmation(true);
+                }
+                Opening::Failed(error) => ui.set_notice(
+                    UiMessage::arguments("Could not open {}: {}", name, error),
+                    true,
+                ),
+            }
+        }
+    }
+
     fn remove_attachment(&self, index: i32) {
         let Some(host) = self.host() else {
             return;
@@ -3936,7 +4010,8 @@ impl ComposeSession {
         let request: documents::DocumentFuture<FetchedFiles> = Box::pin(async move {
             let mut fetched = Vec::with_capacity(attachments.len());
             for attachment in attachments {
-                // A winmail.dat goes as the files inside it (#257).
+                // A winmail.dat goes as the files inside it, and an Outlook
+                // message file as the message it holds (#257).
                 let files = if attachment.holds_files {
                     match core.files_inside(attachment.id).await {
                         Ok(files) => files,
@@ -4781,7 +4856,8 @@ impl ComposeSession {
         names.extend(signatures.iter().map(|s| SharedString::from(&s.name)));
         preferences.set_composer_signature_names(ModelRc::new(VecModel::from(names)));
         *self.signatures.borrow_mut() = signatures.clone();
-        self.signature_separator.set(config.settings.signature_separator);
+        self.signature_separator
+            .set(config.settings.signature_separator);
         preferences.set_composer_security(
             account_mail_preferences::security_state(&config.settings.security).into(),
         );
@@ -5181,6 +5257,15 @@ mod tests {
 
     pub(super) fn setup() -> Setup {
         slint::platform::set_platform(Box::new(Windows)).unwrap();
+        // Tests never start a real app.
+        setup_with(ExternalUrlOpener::new(|_| {
+            Err("test host unavailable".into())
+        }))
+    }
+
+    /// The composers, on the platform the test set, with `opener` for the
+    /// files of a message.
+    fn setup_with(opener: ExternalUrlOpener) -> Setup {
         let app = AppWindow::new().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -5221,7 +5306,8 @@ mod tests {
             &state,
             runtime.handle(),
             documents::default_provider(),
-            std::env::temp_dir(),
+            opener,
+            dir.path().to_owned(),
             true,
         );
 
@@ -5231,6 +5317,117 @@ mod tests {
             _runtime: runtime,
             _dir: dir,
         }
+    }
+
+    /// A click on a draft's file opens it in the app the system opens its
+    /// type with. A file that can run code asks first and names its type, and
+    /// a file that did not open says why.
+    #[test]
+    fn a_drafts_files_open_in_the_system_app_and_programs_ask_first() {
+        let events = crate::test_loop::TestLoop::install();
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let seen = opened.clone();
+        let opener = ExternalUrlOpener::new(|_| panic!("a file reached the URL callback"))
+            .with_files(move |path| {
+                seen.lock().unwrap().push(path.to_owned());
+                if path.ends_with("broken.odt") {
+                    Err("no app for this type".into())
+                } else {
+                    Ok(())
+                }
+            });
+        let Setup {
+            app,
+            composers,
+            _runtime,
+            _dir,
+        } = setup_with(opener);
+        let files = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = files.path().join(name);
+            std::fs::write(&path, b"data").unwrap();
+            path
+        };
+        let paths = [
+            file("Budget 2027.xlsx"),
+            file("install.sh"),
+            file("broken.odt"),
+        ];
+        composers.show_draft(
+            &app,
+            SaveDraftArgs {
+                draft_id: Some(9),
+                account_id: 1,
+                from: None,
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Plans".into(),
+                body_text: String::new(),
+                body_html: None,
+                mode: "new".into(),
+                in_reply_to_message_id: None,
+                in_reply_to_header: None,
+                attachments: paths
+                    .iter()
+                    .map(|path| flectar_mail_core::models::DraftAttachmentIn {
+                        file_path: path.to_string_lossy().into_owned(),
+                        filename: path.file_name().unwrap().to_string_lossy().into_owned(),
+                        mime_type: None,
+                    })
+                    .collect(),
+                request_read_receipt: false,
+                importance: Default::default(),
+            },
+        );
+        let ui = app.global::<ComposerUi>();
+        assert!(ui.get_open());
+        let turn_until = |done: &dyn Fn() -> bool| events.turn_until(&_runtime, done);
+        let names = || {
+            let opened = opened.lock().unwrap();
+            opened
+                .iter()
+                .map(|path| path.file_name().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let session = composers.sessions.borrow()[0].clone();
+
+        // A document opens at once, and once for a double click.
+        ui.invoke_open_attachment(0);
+        turn_until(&|| names().len() == 1);
+        let first = std::time::Instant::now();
+        turn_until(&|| first.elapsed() > std::time::Duration::from_millis(100));
+        ui.invoke_open_attachment(0);
+        turn_until(&|| session.opener.ready());
+        assert_eq!(names(), ["Budget 2027.xlsx"]);
+        assert_ne!(opened.lock().unwrap()[0], paths[0], "the draft's own file");
+
+        // A script asks first and names its type. It opens once confirmed.
+        ui.invoke_open_attachment(1);
+        turn_until(&|| ui.get_open_confirmation());
+        assert_eq!(ui.get_open_name(), "install.sh");
+        assert_eq!(ui.get_open_type(), ".sh");
+        assert_eq!(names().len(), 1, "nothing opened yet");
+        ui.set_open_confirmation(false);
+        ui.invoke_open_attachment_confirmed();
+        turn_until(&|| session.opener.ready());
+        assert_eq!(names()[1..], ["install.sh"]);
+
+        // A file that did not open says which and why.
+        ui.invoke_open_attachment(2);
+        turn_until(&|| ui.get_notice_is_error());
+        assert_eq!(ui.get_message().key, "Could not open {}: {}");
+        assert_eq!(ui.get_message().argument, "broken.odt");
+        assert_eq!(ui.get_message().second_argument, "no app for this type");
+        assert_eq!(names().len(), 3);
+
+        // The question goes with its message.
+        ui.invoke_open_attachment(1);
+        turn_until(&|| ui.get_open_confirmation());
+        session.dispose();
+        assert!(!ui.get_open_confirmation());
+        ui.invoke_open_attachment_confirmed();
+        assert!(session.opener.ready(), "nothing opens");
     }
 
     /// With "Write in a new window" on, each new message and each draft
