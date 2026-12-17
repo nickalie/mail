@@ -181,7 +181,7 @@ enum Condition {
 
 /// Whether `value` is a whole email address, which the app compares with an
 /// address as Microsoft does.
-fn whole_address(value: &str) -> bool {
+pub(crate) fn whole_address(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };

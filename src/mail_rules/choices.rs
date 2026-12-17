@@ -294,6 +294,16 @@ pub(super) fn place(
             RuleHereWhy::Combined => "combined",
             RuleHereWhy::Size => "size",
             RuleHereWhy::Order => "order",
+            // The reasons of the sync with Gmail and Outlook, which nothing
+            // gives yet.
+            RuleHereWhy::Field
+            | RuleHereWhy::Compare
+            | RuleHereWhy::Quote
+            | RuleHereWhy::Action
+            | RuleHereWhy::Labels
+            | RuleHereWhy::AllAccounts
+            | RuleHereWhy::Twin
+            | RuleHereWhy::Limit => "unsupported",
         });
     ("app", why)
 }

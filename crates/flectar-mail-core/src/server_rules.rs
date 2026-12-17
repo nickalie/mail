@@ -18,7 +18,7 @@
 //! the user's own, as mail reached the app after those before.
 
 mod gmail;
-mod outlook;
+pub(crate) mod outlook;
 
 use crate::Core;
 use crate::accounts::credentials::{self, Slot};
@@ -407,7 +407,7 @@ struct Wanted {
 
 /// `value`, its objects' keys in order, so that one value always reads the
 /// same.
-fn canonical(value: &Value) -> Value {
+pub(crate) fn canonical(value: &Value) -> Value {
     match value {
         Value::Object(object) => {
             let mut keys = object.keys().collect::<Vec<_>>();

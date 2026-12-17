@@ -605,6 +605,16 @@ fn place(rule: &MailRule, checked: Option<&ServerRules>) -> (&'static str, Optio
                     "the server would run it even after a rule above it files mail away or \
                      stops the rules"
                 }
+                RuleHereWhy::Field => "the server cannot test one of the parts it tests",
+                RuleHereWhy::Compare => {
+                    "the server cannot compare the whole text, or its start or end"
+                }
+                RuleHereWhy::Quote => "the server cannot look for a quotation mark",
+                RuleHereWhy::Action => "the server cannot do one of its actions",
+                RuleHereWhy::Labels => "a Gmail filter adds only one label",
+                RuleHereWhy::AllAccounts => "it sorts the mail of all accounts",
+                RuleHereWhy::Twin => "another synced rule does the same thing",
+                RuleHereWhy::Limit => "the server keeps no more filters",
             },
         );
     ("app", Some(why))

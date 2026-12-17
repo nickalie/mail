@@ -2482,6 +2482,82 @@ pub enum RuleHereWhy {
     /// A rule before it files mail away or stops the rules, which the
     /// server can't do in order.
     Order,
+    /// It tests a part of the message that the server can't test, such as
+    /// To alone or a header.
+    Field,
+    /// It compares the whole text, or its start or end, where the server
+    /// looks for the text in it.
+    Compare,
+    /// A value has a quotation mark, which a Gmail search can't hold.
+    Quote,
+    /// One of its actions is one that the server can't do.
+    Action,
+    /// It adds more than one label, and a Gmail filter adds one.
+    Labels,
+    /// It sorts the mail of all accounts, and a sync is for one account.
+    AllAccounts,
+    /// Another synced rule of the account does the same thing.
+    Twin,
+    /// The server keeps no more filters.
+    Limit,
+}
+
+/// Why a Gmail filter or an Outlook rule can't become a rule, so that it
+/// stays as it is on the server, which runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReadOnlyWhy {
+    /// It forwards or redirects mail.
+    Forward,
+    /// It deletes mail for good.
+    DeleteForGood,
+    /// It gives mail a category.
+    Categories,
+    /// It marks how important mail is.
+    Importance,
+    /// It does something else that rules don't do.
+    Action,
+    /// It tests something that rules don't test.
+    Condition,
+    /// It has no conditions.
+    NoConditions,
+    /// It combines its conditions in a way that rules can't.
+    Combined,
+    /// It uses a label or a folder that this device doesn't have.
+    Missing,
+    /// It is a Gmail search that the app can't read.
+    Search,
+    /// Outlook marks it as read-only.
+    Locked,
+    /// Outlook tells of an error in it.
+    Error,
+}
+
+/// What the rule editor tells about a rule that syncs with Gmail or
+/// Outlook, where the server does a little differently from the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncNote {
+    /// Gmail matches whole words of the name, address or text.
+    Words,
+    /// Gmail also looks at Bcc, and matches whole words.
+    Bcc,
+    /// Gmail looks for the words in the whole message.
+    WholeMessage,
+    /// The server counts attached files its own way.
+    Attachments,
+    /// Outlook measures size its own way.
+    Size,
+    /// Outlook can match a little differently.
+    Differently,
+    /// Gmail filters have no names, so the name stays on this device.
+    Name,
+    /// Gmail runs every filter that matches, so Stop here works only in the
+    /// app.
+    Stop,
+    /// The rule files mail away without Stop here, and Outlook can then run
+    /// a later rule on that mail.
+    AfterMove,
 }
 
 /// The user's go-ahead for a [`ServerRulesState`] that waits for one.
@@ -4000,6 +4076,13 @@ pub struct Settings {
     /// The same for Junk.
     #[serde(default)]
     pub empty_junk_after_days: u32,
+    /// Whether the rules of Gmail accounts sync with their Gmail filters,
+    /// both ways. Each device keeps its own.
+    #[serde(default)]
+    pub rules_sync_gmail: bool,
+    /// The same for Outlook accounts and their Outlook rules.
+    #[serde(default)]
+    pub rules_sync_outlook: bool,
     /// Named application palette: "default" | "teal" | "green" | "purple" | "custom".
     #[serde(default = "default_theme_preset")]
     pub theme_preset: String,
@@ -4572,6 +4655,8 @@ impl Default for Settings {
             read_receipts: ReadReceiptPolicy::default(),
             empty_trash_after_days: 0,
             empty_junk_after_days: 0,
+            rules_sync_gmail: false,
+            rules_sync_outlook: false,
             theme_preset: default_theme_preset(),
             custom_theme: CustomTheme::default(),
             show_avatars: true,

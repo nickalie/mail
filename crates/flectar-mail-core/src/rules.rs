@@ -46,7 +46,7 @@ pub fn is_valid_pattern(value: &str) -> bool {
 }
 
 /// A size in KB as a condition writes it.
-fn kilobytes(value: &str) -> Option<i64> {
+pub(crate) fn kilobytes(value: &str) -> Option<i64> {
     value
         .trim()
         .parse::<i64>()
