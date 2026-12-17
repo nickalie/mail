@@ -16,6 +16,11 @@
 //! own filters and rules, which it never touches. Gmail runs every filter
 //! that matches, in no order, and Microsoft runs the app's inbox rules after
 //! the user's own, as mail reached the app after those before.
+//!
+//! For a Gmail account with the sync of rules on, `crate::rule_sync` does
+//! this work instead: it shares the rules between devices through the
+//! filters, and it changes and deletes the user's own filters that became
+//! rules.
 
 pub(crate) mod gmail;
 pub(crate) mod outlook;

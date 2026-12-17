@@ -635,14 +635,15 @@ async fn a_delete_here_deletes_the_filter_also_after_a_failure() {
 
 #[tokio::test]
 async fn an_edit_here_after_the_last_list_wins_a_conflict() {
-    // G7.
+    // G7. A guess of the pairing doesn't replace a filter (M3): Gmail's
+    // edit keeps the id here.
     let directory = tempfile::tempdir().unwrap();
     let gmail = Gmail::start().await;
     let (core, a, _) = merged(&directory, &gmail).await;
     // Gmail's edit: from news.example to digest.example.
     gmail.remove("F0");
     let theirs = filter(
-        "theirsA",
+        "F0",
         json!({ "from": "digest.example" }),
         json!({ "removeLabelIds": ["INBOX"] }),
     );
@@ -1312,12 +1313,13 @@ async fn a_delete_here_wins_over_a_gmail_edit_until_undo() {
 
 #[tokio::test]
 async fn a_rule_whose_filter_goes_doesnt_pair_with_an_unrelated_filter() {
-    for case in ["deleted", "off", "can't run"] {
+    for case in ["deleted", "off", "can't run", "edited"] {
         let directory = tempfile::tempdir().unwrap();
         let gmail = Gmail::start().await;
         let (core, a, _) = merged(&directory, &gmail).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         // A change here that doesn't reach Gmail, and Gmail loses A's filter
-        // and gets another.
+        // and gets another, with the same action.
         if case == "deleted" {
             core.db
                 .write(move |conn| repo::rules::delete(conn, a.id))
@@ -1327,10 +1329,10 @@ async fn a_rule_whose_filter_goes_doesnt_pair_with_an_unrelated_filter() {
             let off = case == "off";
             let changed = MailRule {
                 enabled: !off,
-                conditions: if off {
-                    a.conditions.clone()
-                } else {
-                    vec![condition(RuleField::Header, RuleOp::Contains, "x")]
+                conditions: match case {
+                    "off" => a.conditions.clone(),
+                    "edited" => vec![from("letters.example")],
+                    _ => vec![condition(RuleField::Header, RuleOp::Contains, "x")],
                 },
                 ..a.clone()
             };
@@ -1340,7 +1342,7 @@ async fn a_rule_whose_filter_goes_doesnt_pair_with_an_unrelated_filter() {
         gmail.add(filter(
             "other",
             json!({ "subject": "Receipt" }),
-            json!({ "addLabelIds": ["STARRED"] }),
+            json!({ "removeLabelIds": ["INBOX"] }),
         ));
         sync(&core).await;
         assert!(gmail.ids().contains(&"other".to_owned()), "{case}");
@@ -1351,6 +1353,203 @@ async fn a_rule_whose_filter_goes_doesnt_pair_with_an_unrelated_filter() {
             }),
             "{case}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_rule_that_gmail_cant_run_without_an_edit_keeps_its_filter() {
+    // B's label went, and Gmail kept the filter as it was, or gave it a new
+    // id without the label.
+    for edited in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let gmail = Gmail::start().await;
+        let (core, _, b) = merged(&directory, &gmail).await;
+        core.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "DELETE FROM gmail_labels WHERE provider_id = 'Label_1';
+                     DELETE FROM folders WHERE id = 5;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let theirs = filter(
+            "noLabel",
+            json!({ "from": "billing@shop.example" }),
+            json!({ "removeLabelIds": ["INBOX"] }),
+        );
+        if edited {
+            gmail.remove("theirsB");
+            gmail.add(theirs.clone());
+        }
+        sync(&core).await;
+        sync(&core).await;
+        let kept = if edited { "noLabel" } else { "theirsB" };
+        assert!(gmail.ids().contains(&kept.to_owned()), "{edited}");
+        assert_eq!(link_of(&core, b.id).await.unwrap().server_id, kept);
+        let rule = get(&core, b.id).await.unwrap();
+        if edited {
+            assert_eq!(rule.actions[0], RuleAction::Archive);
+            assert_eq!(
+                log(&core).await[0].event,
+                Some(SyncEvent::Changed {
+                    name: "Bills".into()
+                })
+            );
+        } else {
+            assert_eq!(rule, b);
+            assert_eq!(log(&core).await.len(), 1, "no news");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rules_changed_here_can_swap_or_hand_over_their_filters() {
+    for swap in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let gmail = Gmail::start().await;
+        let (core, a, b) = merged(&directory, &gmail).await;
+        // A makes B's filter now, and B makes A's or a new one.
+        let b_now = MailRule {
+            conditions: if swap {
+                a.conditions.clone()
+            } else {
+                vec![from("invoices.example")]
+            },
+            actions: if swap {
+                a.actions.clone()
+            } else {
+                b.actions.clone()
+            },
+            ..b.clone()
+        };
+        put(&core, b_now).await;
+        put(
+            &core,
+            MailRule {
+                conditions: b.conditions.clone(),
+                actions: b.actions.clone(),
+                ..a.clone()
+            },
+        )
+        .await;
+        let before = gmail.count();
+        let checked = sync(&core).await;
+        assert!(checked.here.is_empty(), "{swap}: {:?}", checked.here);
+        assert_eq!(link_of(&core, a.id).await.unwrap().server_id, "theirsB");
+        let b_link = link_of(&core, b.id).await.unwrap();
+        let writes = gmail
+            .requests_since(before)
+            .into_iter()
+            .filter(|(method, _)| method != "GET")
+            .collect::<Vec<_>>();
+        if swap {
+            assert_eq!(b_link.server_id, "F0");
+            assert!(writes.is_empty(), "{writes:?}");
+        } else {
+            assert_eq!(
+                gmail.like(&b_link.server).unwrap()["criteria"]["from"],
+                "invoices.example"
+            );
+            assert!(!gmail.ids().contains(&"F0".to_owned()));
+            assert_eq!(writes.len(), 2, "{writes:?}");
+        }
+        assert_eq!(gmail.filters().len(), 4, "{swap}");
+        // The next pass has nothing to do.
+        let before = gmail.count();
+        sync(&core).await;
+        assert!(
+            gmail
+                .requests_since(before)
+                .iter()
+                .all(|(method, _)| method == "GET")
+        );
+        assert_eq!(rules(&core).await.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_linked_rule_that_becomes_a_twin_lets_its_filter_go() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, b) = merged(&directory, &gmail).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // A changes here, and B's filter in Gmail, to the same filter.
+    put(
+        &core,
+        MailRule {
+            conditions: vec![from("letters.example")],
+            ..a.clone()
+        },
+    )
+    .await;
+    gmail.remove("theirsB");
+    gmail.add(filter(
+        "letters",
+        json!({ "from": "letters.example" }),
+        json!({ "removeLabelIds": ["INBOX"] }),
+    ));
+    let checked = sync(&core).await;
+    assert!(checked.here.contains(&RuleHere {
+        rule_id: a.id,
+        why: RuleHereWhy::Twin,
+    }));
+    assert_eq!(link_of(&core, b.id).await.unwrap().server_id, "letters");
+    assert!(link_of(&core, a.id).await.is_none());
+    assert!(!gmail.ids().contains(&"F0".to_owned()));
+    let checked = sync(&core).await;
+    assert!(checked.here.contains(&RuleHere {
+        rule_id: a.id,
+        why: RuleHereWhy::Twin,
+    }));
+    assert_eq!(rules(&core).await.len(), 3);
+    assert_eq!(gmail.filters().len(), 3);
+}
+
+#[tokio::test]
+async fn undo_of_a_delete_doesnt_bring_back_a_twin() {
+    // A, and the rule of theirsC, which has the highest id: a new rule can
+    // get it.
+    for victim in ["F0", "theirsC"] {
+        let directory = tempfile::tempdir().unwrap();
+        let gmail = Gmail::start().await;
+        let (core, ..) = merged(&directory, &gmail).await;
+        let id = state(&core)
+            .await
+            .unwrap()
+            .links
+            .into_iter()
+            .find(|link| link.server_id == victim)
+            .unwrap()
+            .rule_id;
+        let gone = get(&core, id).await.unwrap();
+        gmail.remove(victim);
+        sync(&core).await;
+        let entry = log(&core).await.remove(0);
+        assert!(matches!(entry.event, Some(SyncEvent::Deleted { .. })));
+        let again = put(
+            &core,
+            MailRule {
+                id: 0,
+                name: "Again".into(),
+                ..gone.clone()
+            },
+        )
+        .await;
+        sync(&core).await;
+        assert!(link_of(&core, again.id).await.is_some(), "{victim}");
+        let refused = core
+            .undo_agent_activity(entry.activity.id)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("Gmail already has a filter that does this: rule “Again”"),
+            "{victim}: {refused}"
+        );
+        assert_eq!(rules(&core).await.len(), 3, "{victim}");
     }
 }
 
@@ -1542,18 +1741,23 @@ fn a_gone_filter_pairs_with_a_new_one_when_only_one_fits() {
     let item = |from: &str, label: &str| json!({ "criteria": { "from": from }, "action": { "addLabelIds": [label] } });
     // One gone and one new.
     assert_eq!(
-        merge::pairs(&[&item("a", "X")], &[item("b", "Y")], true),
+        merge::pairs(&[&item("a", "X")], &[item("b", "Y")], &[true]),
         vec![(0, 0)]
     );
     // Else by the same criteria, then the same action.
     let gone = [item("a", "X"), item("b", "Y")];
     let gone = gone.iter().collect::<Vec<_>>();
     assert_eq!(
-        merge::pairs(&gone, &[item("c", "Y"), item("a", "Z")], true),
+        merge::pairs(&gone, &[item("c", "Y"), item("a", "Z")], &[true, true]),
         vec![(0, 1), (1, 0)]
     );
     // Two that fit as well: no pair.
-    assert!(merge::pairs(&gone, &[item("c", "Y"), item("d", "Y")], true).is_empty());
-    // Not by count: only by the same parts.
-    assert!(merge::pairs(&[&item("a", "X")], &[item("b", "Y")], false).is_empty());
+    assert!(merge::pairs(&gone, &[item("c", "Y"), item("d", "Y")], &[true, true]).is_empty());
+    // Without a guess: only by the same criteria.
+    assert!(merge::pairs(&[&item("a", "X")], &[item("b", "Y")], &[false]).is_empty());
+    assert!(merge::pairs(&[&item("a", "X")], &[item("b", "X")], &[false]).is_empty());
+    assert_eq!(
+        merge::pairs(&gone, &[item("c", "Y"), item("a", "Z")], &[false, false]),
+        vec![(0, 1)]
+    );
 }

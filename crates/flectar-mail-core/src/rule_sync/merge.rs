@@ -131,12 +131,27 @@ fn link(rule: &MailRule, server_id: &str, server: Value, origin: Origin, now: i6
     }
 }
 
+/// What a pass does with a link, from what happened to its rule on this
+/// device since the link was made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fate {
+    /// The rule was deleted or turned off, or an edit made it one that Gmail
+    /// can't run: the act here wins, and the filter goes.
+    Goes,
+    /// The rule changed here after the last list: the edit wins over a Gmail
+    /// edit, and the filter is made again.
+    Newer,
+    /// Gmail's change wins, if Gmail changed the filter.
+    Gmail,
+}
+
 /// The Gmail pairing (M3): which new filters are linked filters that Gmail
 /// gave a new id, by the indexes of `gone` and `new`. A pair is the only
-/// gone filter and the only new one, when `by_count`, else the only pair
-/// with the same criteria, else the only pair with the same action.
-pub(super) fn pairs(gone: &[&Value], new: &[Value], by_count: bool) -> Vec<(usize, usize)> {
-    if by_count && gone.len() == 1 && new.len() == 1 {
+/// gone filter and the only new one, else the only pair with the same
+/// criteria, else the only pair with the same action. The first and the last
+/// are guesses, for a gone filter that `guess` lets guess.
+pub(super) fn pairs(gone: &[&Value], new: &[Value], guess: &[bool]) -> Vec<(usize, usize)> {
+    if gone.len() == 1 && new.len() == 1 && guess[0] {
         return vec![(0, 0)];
     }
     let mut pairs = Vec::new();
@@ -144,7 +159,7 @@ pub(super) fn pairs(gone: &[&Value], new: &[Value], by_count: bool) -> Vec<(usiz
     let mut taken_new = HashSet::new();
     for part in ["criteria", "action"] {
         for (g, base) in gone.iter().enumerate() {
-            if taken_gone.contains(&g) {
+            if taken_gone.contains(&g) || (part == "action" && !guess[g]) {
                 continue;
             }
             let same = |a: &Value, b: &Value| a.get(part) == b.get(part);
@@ -188,7 +203,8 @@ pub(super) fn plan(
     let read = state::read(conn, account_id, SyncProvider::Gmail, email)?;
     let first = read.is_none();
     let mut state = read.unwrap_or_else(|| State::new(SyncProvider::Gmail, email));
-    // The newest time that the device saw the server without a change.
+    // When the last list before this one succeeded: an edit here after it
+    // is newer than a change on Gmail.
     let last_ok_at = state.last_ok_at;
     let canonical = listed.iter().map(gmail::canonical).collect::<Vec<_>>();
     let index = listed
@@ -210,9 +226,20 @@ pub(super) fn plan(
             .copied()
             .filter(|rule| rule.account_id == Some(account_id))
     };
-    // Whether `rule` keeps its link and filter: Gmail filters can't be off,
-    // and Gmail must run the rule. Else its filter goes from Gmail.
-    let syncs = |rule: &MailRule| rule.enabled && gmail::render(rule, &context).is_ok();
+    let updated = updated(conn, account_id)?;
+    let local_changed =
+        |link: &Link| rule_of(link).is_some_and(|rule| gmail::digest(rule) != link.rule);
+    // Gmail filters can't be off. A rule that Gmail can't run with no edit
+    // here, as when its label went, keeps its filter: only an act on this
+    // device takes a filter away.
+    let fate = |link: &Link| match rule_of(link) {
+        None => Fate::Goes,
+        Some(rule) if !rule.enabled => Fate::Goes,
+        Some(_) if !local_changed(link) => Fate::Gmail,
+        Some(rule) if gmail::render(rule, &context).is_err() => Fate::Goes,
+        Some(rule) if updated.get(&rule.id).copied().unwrap_or(0) > last_ok_at => Fate::Newer,
+        Some(_) => Fate::Gmail,
+    };
 
     // A write cut short may have made the filter it was making.
     if let Some(pending) = state.pending.take() {
@@ -251,18 +278,18 @@ pub(super) fn plan(
             .iter()
             .map(|at| canonical[*at].clone())
             .collect::<Vec<_>>();
-        // A pairing by count is a guess, which must not make the pass
-        // delete an unrelated filter: a link whose filter goes pairs only by
-        // the same criteria or action.
-        let by_count = gone
+        // A pairing by count or by the action alone is a guess, which must
+        // not make the pass delete or replace an unrelated filter: only a
+        // link that takes Gmail's change guesses.
+        let guess = gone
             .iter()
-            .all(|at| rule_of(&state.links[*at]).is_some_and(syncs));
-        for (g, n) in pairs(&bases, &new, by_count) {
+            .map(|at| fate(&state.links[*at]) == Fate::Gmail)
+            .collect::<Vec<_>>();
+        for (g, n) in pairs(&bases, &new, &guess) {
             paired.insert(gone[g], unknown[n]);
         }
     }
 
-    let updated = updated(conn, account_id)?;
     let mut here = Vec::new();
     let mut changed = false;
     let mut kept = Vec::new();
@@ -276,9 +303,8 @@ pub(super) fn plan(
             .or_else(|| paired.get(&at).copied());
         let server_changed = server.is_some_and(|server| canonical[server] != link.server);
         let rule = rule_of(&link);
-        let local_changed = rule.is_some_and(|rule| gmail::digest(rule) != link.rule);
-        let newer_here =
-            rule.is_some_and(|rule| updated.get(&rule.id).copied().unwrap_or(0) > last_ok_at);
+        let local_changed = local_changed(&link);
+        let fate = fate(&link);
         // Gmail's version of the rule, when Gmail changed the filter.
         let theirs = match server.filter(|_| server_changed) {
             None => None,
@@ -291,14 +317,15 @@ pub(super) fn plan(
                         // express. The app never deletes or replaces such a
                         // filter (2.3): it stays on Gmail as it is, read-only,
                         // and the link goes.
-                        if let Some(rule) = rule.filter(|rule| syncs(rule)) {
-                            if local_changed && newer_here {
-                                // The edit here gets a filter of its own.
+                        match (fate, rule) {
+                            // The edit here gets a filter of its own.
+                            (Fate::Newer, Some(rule)) => {
                                 let event = SyncEvent::LocalNewer {
                                     name: rule.name.clone(),
                                 };
                                 log(conn, account_id, now, &event, None)?;
-                            } else {
+                            }
+                            (Fate::Gmail, Some(rule)) => {
                                 let change = RuleChange::Deleted {
                                     rule: rule.clone(),
                                     order: order(conn)?,
@@ -311,6 +338,7 @@ pub(super) fn plan(
                                 };
                                 log(conn, account_id, now, &event, Some(change))?;
                             }
+                            _ => {}
                         }
                         continue;
                     }
@@ -324,7 +352,7 @@ pub(super) fn plan(
                 after: rule.clone(),
             })
         };
-        let Some(rule) = rule.filter(|rule| syncs(rule)) else {
+        let Some(rule) = rule.filter(|_| fate != Fate::Goes) else {
             // The act here wins, as the user's newest: the filter goes, and
             // Gmail's edit goes to the log, with undo.
             let Some(server) = server else {
@@ -370,7 +398,7 @@ pub(super) fn plan(
             continue;
         };
         let Some(server) = server else {
-            if local_changed && newer_here {
+            if fate == Fate::Newer {
                 // The edit here keeps the rule, which goes to Gmail again.
                 let event = SyncEvent::KeptHere {
                     name: rule.name.clone(),
@@ -401,7 +429,7 @@ pub(super) fn plan(
             kept.push(link);
             continue;
         };
-        if local_changed && newer_here {
+        if fate == Fate::Newer {
             // The edit here wins, and Gmail's version goes to the log.
             let event = SyncEvent::LocalNewer {
                 name: rule.name.clone(),
@@ -440,6 +468,7 @@ pub(super) fn plan(
         ));
     }
     state.links = kept;
+    hand_over(&mut state, &mut pushes, &by_id, &context, now);
     let claimed = state
         .links
         .iter()
@@ -649,11 +678,77 @@ fn by_rule(conn: &Connection, id: i64) -> Result<MailRule> {
 
 /// Notes that `filter` must go from Gmail.
 fn doom(state: &mut State, filter: &Value) {
-    if let Some(id) = id_of(filter)
-        && !state.doomed.iter().any(|doomed| doomed == id)
-    {
+    if let Some(id) = id_of(filter) {
+        doom_id(state, id);
+    }
+}
+
+/// Notes that filter `id` must go from Gmail.
+fn doom_id(state: &mut State, id: &str) {
+    if !state.doomed.iter().any(|doomed| doomed == id) {
         state.doomed.push(id.to_owned());
     }
+}
+
+/// Gives the filter of each rule in `pushes` to the rule in `pushes` that
+/// makes it now, as when two rules changed here swap their filters, or one
+/// takes over the filter of another. Gmail has that filter already, and
+/// keeps one filter of a kind, so a new one can't come before the old one
+/// goes. The rule keeps its own filter first. A rule that takes a filter
+/// needs no write, and its old filter goes. A rule whose filter goes to
+/// another one gets a new filter, as a rule without a link.
+fn hand_over(
+    state: &mut State,
+    pushes: &mut Vec<i64>,
+    by_id: &HashMap<i64, &MailRule>,
+    context: &Context,
+    now: i64,
+) {
+    let forms = pushes
+        .iter()
+        .filter_map(|id| {
+            let item = gmail::render(by_id.get(id)?, context).ok()?;
+            Some((*id, gmail::canonical(&item)))
+        })
+        .collect::<HashMap<_, _>>();
+    // Which link's filter each rule takes, by the index of the link.
+    let mut takes = HashMap::new();
+    for (at, link) in state.links.iter().enumerate() {
+        if !pushes.contains(&link.rule_id) {
+            continue;
+        }
+        let wants = |id: &i64| forms.get(id) == Some(&link.server);
+        if let Some(taker) = Some(link.rule_id)
+            .filter(wants)
+            .or_else(|| pushes.iter().copied().find(wants))
+        {
+            takes.insert(taker, at);
+        }
+    }
+    if takes.is_empty() {
+        return;
+    }
+    let given = takes.values().copied().collect::<HashSet<_>>();
+    let old = std::mem::take(&mut state.links);
+    for (at, link) in old.iter().enumerate() {
+        if let Some(&from) = takes.get(&link.rule_id) {
+            let taken = &old[from];
+            state.links.push(self::link(
+                by_id[&link.rule_id],
+                &taken.server_id,
+                taken.server.clone(),
+                link.origin,
+                now,
+            ));
+            if !given.contains(&at) {
+                doom_id(state, &link.server_id);
+            }
+        } else if !given.contains(&at) {
+            state.links.push(link.clone());
+        }
+    }
+    pushes
+        .retain(|id| !takes.contains_key(id) && state.links.iter().any(|link| link.rule_id == *id));
 }
 
 /// What a write keeps while it makes a filter for a rule, should the answer
@@ -694,15 +789,19 @@ fn adopt(state: &mut State, pending: &Value, listed: &[Value], canonical: &[Valu
     else {
         return;
     };
-    let listed_ids = listed.iter().filter_map(id_of).collect::<Vec<_>>();
     match state.links.iter_mut().find(|link| link.rule_id == rule_id) {
         Some(link) => {
-            // The filter it replaced goes.
+            // The filter it replaced goes, unless Gmail changed it since:
+            // then it is a filter that no link knows.
             let old = std::mem::replace(&mut link.server_id, found);
-            link.server = item.clone();
+            let was = std::mem::replace(&mut link.server, item.clone());
             link.rule = digest.to_owned();
             link.synced_at = now;
-            if listed_ids.contains(&old.as_str()) {
+            if listed
+                .iter()
+                .zip(canonical)
+                .any(|(filter, form)| id_of(filter) == Some(old.as_str()) && *form == was)
+            {
                 state.doomed.push(old);
             }
         }

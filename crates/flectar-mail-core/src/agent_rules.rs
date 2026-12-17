@@ -316,7 +316,14 @@ pub(crate) fn take_back(
             if !has_account(rule)? {
                 return Ok(None);
             }
-            crate::rules::check_twin(conn, rule)?;
+            // It comes back as a new rule: a rule made since can have its id.
+            crate::rules::check_twin(
+                conn,
+                &MailRule {
+                    id: 0,
+                    ..rule.clone()
+                },
+            )?;
             let mut now_in_order = order(conn)?;
             let id = repo::rules::restore(conn, rule, now)?;
             now_in_order.insert(place_of(rule.id, was, &now_in_order), id);
