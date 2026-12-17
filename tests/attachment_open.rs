@@ -15,6 +15,7 @@ use std::{cell::Cell, cell::RefCell, ops::ControlFlow, rc::Rc, time::Duration};
 
 slint::slint! {
     #[edition = "1.19"]
+    #[library_path(look) = "ui/looks/flectar"]
     import { EmailComposer } from "../ui/components/email-composer.slint";
     import { BoundReadingPane } from "../ui/reader-ui.slint";
     import { AttachmentOpenDialog } from "../ui/dialogs/attachment-open-dialog.slint";
