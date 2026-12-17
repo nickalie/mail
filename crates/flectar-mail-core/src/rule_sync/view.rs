@@ -312,9 +312,14 @@ fn line(part: ItemPart, value: impl Into<String>) -> ItemLine {
     }
 }
 
-/// A size in bytes as whole KB, rounded up.
+/// A size in bytes as KB: whole KB when it is exact, else with two
+/// decimals.
 fn kb(bytes: i64) -> String {
-    ((bytes.max(0) + 1023) / 1024).to_string()
+    if bytes % 1024 == 0 {
+        (bytes / 1024).to_string()
+    } else {
+        format!("{:.2}", bytes as f64 / 1024.0)
+    }
 }
 
 /// The parts of Gmail filter `filter`. `names` gives the names of the
@@ -343,11 +348,13 @@ fn gmail_lines(filter: &Value, names: &[(String, String)]) -> Vec<ItemLine> {
         lines.push(line(ItemPart::Attachments, ""));
     }
     if let Some(size) = criteria["size"].as_i64() {
-        let part = match criteria["sizeComparison"].as_str() {
-            Some("smaller") => ItemPart::Smaller,
-            _ => ItemPart::Larger,
-        };
-        lines.push(line(part, kb(size)));
+        lines.push(match criteria["sizeComparison"].as_str() {
+            Some("larger") => line(ItemPart::Larger, kb(size)),
+            Some("smaller") => line(ItemPart::Smaller, kb(size)),
+            // Show the server's own words for a comparison that is not known.
+            Some(other) => line(ItemPart::Condition, format!("size {other} {size}")),
+            None => line(ItemPart::Condition, format!("size {size}")),
+        });
     }
     let action = &filter["action"];
     let ids = |key: &str| {

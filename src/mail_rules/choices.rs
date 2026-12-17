@@ -1130,6 +1130,16 @@ mod tests {
         );
         assert_eq!(at(&outlook, RuleField::Size, (RuleOp::Over, false)), "size");
         assert_eq!(at(&outlook, RuleField::From, (RuleOp::Is, false)), "");
+        // The server can't run these comparisons, thus no note shows.
+        for notes in [&gmail, &outlook] {
+            assert_eq!(at(notes, RuleField::Subject, (RuleOp::Matches, false)), "");
+            assert_eq!(
+                at(notes, RuleField::Subject, (RuleOp::StartsWith, false)),
+                ""
+            );
+            assert_eq!(at(notes, RuleField::From, (RuleOp::EndsWith, false)), "");
+            assert_eq!(at(notes, RuleField::Subject, (RuleOp::Is, false)), "");
+        }
     }
 
     #[test]

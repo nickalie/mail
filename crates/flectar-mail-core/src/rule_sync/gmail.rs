@@ -766,12 +766,15 @@ pub fn name(rule: &MailRule) -> String {
 }
 
 /// What the editor tells under `condition` of a rule that syncs with
-/// Gmail, where Gmail matches a little differently.
+/// Gmail, where Gmail matches a little differently. A comparison that
+/// Gmail can't do gets no note, as the rule then runs only on this device.
 pub fn note(condition: &RuleCondition) -> Option<SyncNote> {
     match (condition.field, condition.op) {
+        (_, RuleOp::Matches | RuleOp::StartsWith | RuleOp::EndsWith) => None,
         (RuleField::From | RuleField::Cc, RuleOp::Is) => None,
-        (RuleField::From | RuleField::Cc | RuleField::Subject, _) => Some(SyncNote::Words),
         (RuleField::ToOrCc, _) => Some(SyncNote::Bcc),
+        (_, RuleOp::Is) => None,
+        (RuleField::From | RuleField::Cc | RuleField::Subject, _) => Some(SyncNote::Words),
         (RuleField::Body, _) => Some(SyncNote::WholeMessage),
         (RuleField::Attachments, _) => Some(SyncNote::Attachments),
         _ => None,

@@ -401,8 +401,8 @@ impl Controller {
         );
     }
 
-    /// Shows the rule in the editor as it is now, after an AI agent changed
-    /// it, or closes the editor when the rule is gone. A rule that the user
+    /// Shows the rule in the editor as it is now, after an AI agent or the
+    /// sync changed it, or closes the editor when the rule is gone. A rule that the user
     /// already edits stays as the user wrote it.
     fn follow(&self, app: &AppWindow, choices: Choices) {
         let ui = app.global::<MailRules>();
@@ -426,6 +426,10 @@ impl Controller {
             .iter()
             .find(|rule| rule.id == opened.id)
             .cloned();
+        // A pass can change only the link of the rule, thus where it runs.
+        if let Some(rule) = &saved {
+            self.show_place(&ui, rule);
+        }
         if saved.as_ref().is_some_and(as_opened)
             || !self.written(app).is_ok_and(|rule| as_opened(&rule))
         {
@@ -588,6 +592,24 @@ impl Controller {
         );
     }
 
+    /// Shows in the editor where saved rule `rule` runs. A new rule shows
+    /// nothing.
+    fn show_place(&self, ui: &MailRules<'_>, rule: &MailRule) {
+        let (place, why, sync) = if rule.id == 0 {
+            ("", "", "")
+        } else {
+            where_runs(
+                rule,
+                &self.accounts.borrow(),
+                &self.servers.borrow(),
+                &self.syncs.borrow(),
+            )
+        };
+        ui.set_place(place.into());
+        ui.set_place_why(why.into());
+        ui.set_place_sync(sync.into());
+    }
+
     fn show(&self, app: &AppWindow, choices: Choices, rule: Option<MailRule>) {
         let ui = app.global::<MailRules>();
         let mut names = vec![translated(app, &UiMessage::plain("All accounts"))];
@@ -636,19 +658,7 @@ impl Controller {
             stop: false,
         });
         ui.set_editing_id(i32::try_from(rule.id).unwrap_or_default());
-        let (place, why, sync) = if rule.id == 0 {
-            ("", "", "")
-        } else {
-            where_runs(
-                &rule,
-                &self.accounts.borrow(),
-                &self.servers.borrow(),
-                &self.syncs.borrow(),
-            )
-        };
-        ui.set_place(place.into());
-        ui.set_place_why(why.into());
-        ui.set_place_sync(sync.into());
+        self.show_place(&ui, &rule);
         ui.set_name(rule.name.as_str().into());
         ui.set_match(if rule.match_all { 0 } else { 1 });
         ui.set_stop(rule.stop);

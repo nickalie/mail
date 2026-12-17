@@ -565,6 +565,15 @@ async fn an_edit_in_gmail_changes_the_rule_and_keeps_what_gmail_cant() {
         })
     );
     assert!(entry.activity.undoable);
+    // After the user changes the rule, the log gives no Undo, as undo would
+    // find nothing to take back.
+    core.save_mail_rule(MailRule {
+        name: "Shop bills".into(),
+        ..changed
+    })
+    .await
+    .unwrap();
+    assert!(!log(&core).await[0].activity.undoable);
 }
 
 #[tokio::test]

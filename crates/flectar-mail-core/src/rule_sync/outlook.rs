@@ -524,7 +524,9 @@ pub fn parse(item: &Value, context: &Context) -> std::result::Result<MailRule, R
 /// Outlook, where Outlook matches a little differently.
 pub fn note(condition: &RuleCondition) -> Option<SyncNote> {
     match (condition.field, condition.op) {
-        (RuleField::From | RuleField::ToOrCc, RuleOp::Is) => None,
+        // Outlook compares whole addresses as the rule does, and it can't do
+        // the other comparisons: such a rule runs only on this device.
+        (_, RuleOp::Matches | RuleOp::StartsWith | RuleOp::EndsWith | RuleOp::Is) => None,
         (RuleField::From | RuleField::ToOrCc | RuleField::Subject | RuleField::Body, _) => {
             Some(SyncNote::Differently)
         }

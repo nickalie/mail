@@ -280,15 +280,19 @@ pub(crate) fn order(conn: &Connection) -> Result<Vec<i64>> {
         .collect())
 }
 
-/// Takes `change` back at `now`, and gives whose mail the rules sort. None,
-/// and nothing changed, when the rules are not as the agent left them: what
-/// the user did since stays. An error when the rule that comes back would
-/// make the same Gmail filter as another synced rule.
-pub(crate) fn take_back(
-    conn: &Connection,
-    change: &RuleChange,
-    now: i64,
-) -> Result<Option<Sorted>> {
+/// The rule ids of `ids` that are in both `current` and `before`, in the
+/// order of `ids`.
+fn known(ids: &[i64], current: &[i64], before: &[i64]) -> Vec<i64> {
+    ids.iter()
+        .copied()
+        .filter(|id| current.contains(id) && before.contains(id))
+        .collect()
+}
+
+/// If `change` can be taken back now: the rules are as the agent left them,
+/// and a rule that comes back has its account. What the user did since
+/// stays.
+pub(crate) fn can_take_back(conn: &Connection, change: &RuleChange) -> Result<bool> {
     let unchanged = |rule: &MailRule| {
         Ok::<_, crate::error::CoreError>(repo::rules::get(conn, rule.id)?.as_ref() == Some(rule))
     };
@@ -297,25 +301,43 @@ pub(crate) fn take_back(
         Some(account_id) => Ok(repo::accounts::get(conn, account_id)?.is_some()),
         None => Ok::<_, crate::error::CoreError>(true),
     };
+    Ok(match change {
+        RuleChange::Created { rule } => unchanged(rule)?,
+        RuleChange::Changed { before, after } => unchanged(after)? && has_account(before)?,
+        RuleChange::Deleted { rule, .. } => has_account(rule)?,
+        RuleChange::Reordered { before, after } => {
+            let current = order(conn)?;
+            let (old, left) = (
+                known(before, &current, before),
+                known(after, &current, before),
+            );
+            known(&current, &current, before) == left && old != left
+        }
+    })
+}
+
+/// Takes `change` back at `now`, and gives whose mail the rules sort. None,
+/// and nothing changed, when [`can_take_back`] is false. An error when the
+/// rule that comes back would make the same Gmail filter as another synced
+/// rule.
+pub(crate) fn take_back(
+    conn: &Connection,
+    change: &RuleChange,
+    now: i64,
+) -> Result<Option<Sorted>> {
+    if !can_take_back(conn, change)? {
+        return Ok(None);
+    }
     match change {
         RuleChange::Created { rule } => {
-            if !unchanged(rule)? {
-                return Ok(None);
-            }
             repo::rules::delete(conn, rule.id)?;
         }
-        RuleChange::Changed { before, after } => {
-            if !unchanged(after)? || !has_account(before)? {
-                return Ok(None);
-            }
+        RuleChange::Changed { before, .. } => {
             // Undo can turn a rule on: Gmail keeps one filter of a kind.
             crate::rules::check_twin(conn, before)?;
             repo::rules::save(conn, before, now)?;
         }
         RuleChange::Deleted { rule, order: was } => {
-            if !has_account(rule)? {
-                return Ok(None);
-            }
             // It comes back as a new rule: a rule made since can have its id.
             crate::rules::check_twin(
                 conn,
@@ -329,20 +351,10 @@ pub(crate) fn take_back(
             now_in_order.insert(place_of(rule.id, was, &now_in_order), id);
             repo::rules::reorder(conn, &now_in_order)?;
         }
-        RuleChange::Reordered { before, after } => {
+        RuleChange::Reordered { before, .. } => {
             let current = order(conn)?;
-            let known = |ids: &[i64]| {
-                ids.iter()
-                    .copied()
-                    .filter(|id| current.contains(id) && before.contains(id))
-                    .collect::<Vec<_>>()
-            };
-            let (old, left) = (known(before), known(after));
-            if known(&current) != left || old == left {
-                return Ok(None);
-            }
             // Rules made since keep their places.
-            let mut old = old.into_iter();
+            let mut old = known(before, &current, before).into_iter();
             let restored = current
                 .iter()
                 .map(|id| {

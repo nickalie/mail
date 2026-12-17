@@ -299,3 +299,29 @@ fn outlook_rules_read_in_plain_parts() {
         ]
     );
 }
+
+#[test]
+fn gmail_sizes_read_as_the_filter_has_them() {
+    let size = |criteria: serde_json::Value| {
+        gmail_lines(&json!({ "criteria": criteria }), &[])
+            .into_iter()
+            .map(|line| (line.part.as_str(), line.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        size(json!({ "size": 2048, "sizeComparison": "larger" })),
+        [("larger", "2".to_owned())]
+    );
+    assert_eq!(
+        size(json!({ "size": 1500, "sizeComparison": "smaller" })),
+        [("smaller", "1.46".to_owned())]
+    );
+    assert_eq!(
+        size(json!({ "size": 1024, "sizeComparison": "unspecified" })),
+        [("condition", "size unspecified 1024".to_owned())]
+    );
+    assert_eq!(
+        size(json!({ "size": 1024 })),
+        [("condition", "size 1024".to_owned())]
+    );
+}
