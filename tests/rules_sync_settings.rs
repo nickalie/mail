@@ -117,6 +117,9 @@ fn rules_that_sync_show_where_they_are_and_what_changed() {
     let cancelled = Rc::new(RefCell::new(0));
     let cancel = cancelled.clone();
     rules.on_cancel_turn_off(move || *cancel.borrow_mut() += 1);
+    let closes = Rc::new(RefCell::new(0));
+    let closed = closes.clone();
+    rules.on_close(move || *closed.borrow_mut() += 1);
 
     let mut locked = row(0, "From: sam@example.org", "", "gmail");
     locked.locked = true;
@@ -354,6 +357,35 @@ fn rules_that_sync_show_where_they_are_and_what_changed() {
             .dispatch_event(WindowEvent::KeyReleased { text });
         draw();
     };
+    // Cancel on a question over the editor gives the focus back to the
+    // editor, so Escape closes the editor and not Settings.
+    for (delete, question) in [
+        (true, "Delete this rule?"),
+        (false, "Run this rule on the Inbox?"),
+    ] {
+        let before = *closes.borrow();
+        rules.set_editing(true);
+        draw();
+        if delete {
+            rules.set_delete_open(true);
+        } else {
+            rules.set_run_open(true);
+        }
+        draw();
+        assert!(shows(&app, question), "no question {question:?}");
+        let cancel = all_labelled(&app, "Cancel", Some(AccessibleRole::Button));
+        cancel
+            .last()
+            .expect("the question has Cancel")
+            .accessible_action(&AccessibilityAction::Default);
+        draw();
+        assert!(!shows(&app, question), "Cancel closes {question:?}");
+        escape();
+        assert_eq!(*closes.borrow(), before + 1, "Escape after {question:?}");
+        assert_eq!(app.get_active_view(), "settings");
+        rules.set_editing(false);
+        draw();
+    }
     rules.set_details_open(true);
     draw();
     escape();
