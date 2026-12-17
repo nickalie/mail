@@ -591,14 +591,9 @@ fn plan(
         let (sent_at, attempts) = match known.get(&message.uidl) {
             None => (None, 0),
             Some(entry) => {
-                let due = match entry.state {
-                    UidlState::Stored | UidlState::Matched => false,
-                    // Reconsidered once the mail history reaches back to it.
-                    UidlState::Skipped => {
-                        cutoff.is_none_or(|cutoff| entry.sent_at.is_none_or(|at| at >= cutoff))
-                    }
-                    UidlState::Failed => entry.retry_at.is_some_and(|at| at <= now),
-                };
+                let due = entry.wanted(cutoff)
+                    && (entry.state != UidlState::Failed
+                        || entry.retry_at.is_some_and(|at| at <= now));
                 if !due {
                     continue;
                 }

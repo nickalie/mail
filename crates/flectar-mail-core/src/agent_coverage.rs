@@ -113,6 +113,7 @@ fn coverage(
     let config = repo::accounts::get_config(conn, account_id)?
         .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?;
     let settings = config.settings;
+    let history_from = settings.mail_history.cutoff_ms_at(now);
 
     // An IMAP account does not sync All Mail. It usually repeats the mail of
     // the other folders, but on Gmail archived mail with no label is only
@@ -163,17 +164,13 @@ fn coverage(
                 .iter()
                 .filter(|state| synced.iter().any(|folder| folder.id == state.id))
                 .any(|state| state.item_state.is_none() || state.listing),
-            // A message that did not download is still on the server.
+            // A message that did not download, or that the mail history
+            // now goes back to, is still on the server.
             MailProtocol::Pop3 => {
                 repo::pop3::sync_state(conn, account_id)?
                     .first_synced_at
                     .is_none()
-                    || conn
-                        .prepare(
-                            "SELECT 1 FROM pop3_uidls WHERE account_id = ?1
-                             AND state = 'failed' AND missing_since IS NULL",
-                        )?
-                        .exists(params![account_id])?
+                    || repo::pop3::wants_mail(conn, account_id, history_from)?
             }
             MailProtocol::Local => false,
         })
@@ -215,7 +212,7 @@ fn coverage(
         account_id,
         state,
         caught_up_at: account.caught_up_at,
-        history_from: settings.mail_history.cutoff_ms_at(now),
+        history_from,
         inbox_server_only_unread,
     })
 }
@@ -308,6 +305,29 @@ mod tests {
             assert_eq!(after.state, CoverageState::UpToDate, "{protocol}");
             assert_eq!(after.inbox_server_only_unread, Some(Some(3)), "{protocol}");
         }
+    }
+
+    /// A POP3 message older than the mail history is on the server only.
+    /// When the user makes the history longer, the account syncs until the
+    /// next session gets that message.
+    #[test]
+    fn a_longer_mail_history_waits_for_the_pop3_mail_it_now_includes() {
+        let conn = account("pop3");
+        let year_before = CAUGHT_UP - 365 * 24 * 3600 * 1000;
+        conn.execute_batch(&format!(
+            "INSERT INTO pop3_sync_state (account_id, first_synced_at) VALUES (1, 1);
+             INSERT INTO pop3_uidls (account_id, uidl, state, size, sent_at, attempts)
+             VALUES (1, 'old', 'skipped', 1, {year_before}, 0)"
+        ))
+        .unwrap();
+        assert_eq!(inbox_coverage(&conn).state, CoverageState::UpToDate);
+        let mut settings = repo::accounts::get_config(&conn, 1)
+            .unwrap()
+            .unwrap()
+            .settings;
+        settings.mail_history = crate::models::MailHistory::All;
+        repo::accounts::set_settings(&conn, 1, &settings).unwrap();
+        assert_eq!(inbox_coverage(&conn).state, CoverageState::Syncing);
     }
 
     /// An IMAP account does not sync All Mail. Only on Gmail does All Mail

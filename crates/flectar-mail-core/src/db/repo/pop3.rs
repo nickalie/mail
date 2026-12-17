@@ -204,6 +204,30 @@ pub struct KnownUidl {
     pub retry_at: Option<i64>,
 }
 
+impl KnownUidl {
+    /// Whether the message is not on this device, though the mail history
+    /// that starts at `cutoff` wants it. A failed message is wanted at any
+    /// date: its date is checked when it is tried again.
+    pub fn wanted(&self, cutoff: Option<i64>) -> bool {
+        match self.state {
+            UidlState::Stored | UidlState::Matched => false,
+            // Wanted again once the mail history goes back to it.
+            UidlState::Skipped => {
+                cutoff.is_none_or(|cutoff| self.sent_at.is_none_or(|at| at >= cutoff))
+            }
+            UidlState::Failed => true,
+        }
+    }
+}
+
+/// Whether the server has a message that the mail history that starts at
+/// `cutoff` wants and that is not on this device.
+pub fn wants_mail(conn: &Connection, account_id: i64, cutoff: Option<i64>) -> Result<bool> {
+    Ok(known_uidls(conn, account_id)?
+        .values()
+        .any(|entry| entry.missing_since.is_none() && entry.wanted(cutoff)))
+}
+
 pub fn known_uidls(conn: &Connection, account_id: i64) -> Result<HashMap<String, KnownUidl>> {
     let mut statement = conn.prepare(
         "SELECT uidl, state, sent_at, missing_since, attempts, retry_at

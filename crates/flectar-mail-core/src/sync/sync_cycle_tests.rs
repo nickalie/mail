@@ -1488,6 +1488,7 @@ async fn a_refused_search_for_new_mail_skips_none() {
             removals: false,
             reported: None,
             known: None,
+            read_through: 0,
         },
         &hist_tx,
         &mut None,
@@ -1592,6 +1593,7 @@ const NO_CHECK: FolderCheck = FolderCheck {
     removals: false,
     reported: None,
     known: None,
+    read_through: 0,
 };
 
 /// A header FETCH the server turns down after sending some of the messages
@@ -2144,12 +2146,20 @@ fn reported_changes_are_rechecked_only_where_new_mail_does_not_explain_them() {
     let check = |reported| FolderCheck {
         reported: Some(reported),
         known: Some(known),
+        read_through: 50,
         ..Default::default()
     };
 
     assert!(check(now(50, 51, 5)).unchanged());
     assert!(!check(now(50, 51, 4)).unchanged());
     assert!(!check(now(50, 52, 5)).unchanged());
+    // New mail that one pass did not read: the counts are still the ones of
+    // the last sync that read it all.
+    let behind = FolderCheck {
+        read_through: 49,
+        ..check(now(50, 51, 5))
+    };
+    assert!(!behind.unchanged());
     // Two new messages, one of them unread, explain the whole change.
     assert_eq!(check(now(52, 53, 6)).reconcile(2, 1, true), (false, false));
     // A message was read elsewhere while an unread one arrived.
@@ -2310,7 +2320,9 @@ async fn list_status_opens_only_the_folders_that_changed() {
 
 /// A folder other than the Inbox with more new mail than one pass fetches
 /// has the cycle read on at once, as the Inbox does. The account then does
-/// not show as idle while mail is still to come.
+/// not show as idle while mail is still to come. The next pass opens the
+/// folder also when its counts are as at the last sync: here as many
+/// messages expired as arrived.
 #[tokio::test]
 async fn a_folder_with_more_new_mail_than_a_pass_fetches_reads_on_at_once() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2326,7 +2338,7 @@ async fn a_folder_with_more_new_mail_than_a_pass_fetches_reads_on_at_once() {
                 "* LIST () \"/\" INBOX\r\n\
                  * STATUS INBOX (MESSAGES 3 UIDNEXT 10 UNSEEN 0 UIDVALIDITY 7)\r\n\
                  * LIST () \"/\" Lists\r\n\
-                 * STATUS Lists (MESSAGES 251 UIDNEXT 252 UNSEEN 0 UIDVALIDITY 7)\r\n\
+                 * STATUS Lists (MESSAGES 50 UIDNEXT 252 UNSEEN 0 UIDVALIDITY 7)\r\n\
                  {tag} OK list completed\r\n"
             ),
             ("SELECT", _) => {

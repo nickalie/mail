@@ -2220,6 +2220,7 @@ async fn run_cycle(
         removals: full,
         reported: reported.get(&folder.path).copied(),
         known: known.get(&folder.id).copied(),
+        read_through: folder.last_seen_uid,
     };
 
     let mut inbox_forward_remaining = false;
@@ -2505,18 +2506,25 @@ struct FolderCheck {
     reported: Option<imap::MailboxStatus>,
     /// What it reported when the folder was last synced.
     known: Option<repo::folders::ServerStatus>,
+    /// The highest UID whose new mail the sync has read.
+    read_through: i64,
 }
 
 impl FolderCheck {
     /// Whether the server reports exactly what it did at the last sync:
-    /// nothing arrived, left, or was read or marked unread elsewhere.
+    /// nothing arrived, left, or was read or marked unread elsewhere. A
+    /// folder is changed until the sync has read all of its new mail: the
+    /// counts are from the last sync that did, and UIDNEXT from the last
+    /// SELECT.
     fn unchanged(&self) -> bool {
         let (Some(now), Some(known)) = (self.reported, self.known) else {
             return false;
         };
         known.uidvalidity.is_some()
             && known.uidvalidity == now.uid_validity.map(i64::from)
-            && known.uidnext.is_some()
+            && known
+                .uidnext
+                .is_some_and(|next| self.read_through.saturating_add(1) >= next)
             && known.uidnext == now.uid_next.map(i64::from)
             && known.messages == Some(i64::from(now.messages))
             && known.unseen.is_some()
