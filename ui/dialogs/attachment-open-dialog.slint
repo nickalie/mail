@@ -2,6 +2,7 @@ import { MailAttachments } from "../models.slint";
 import { AttachmentOpenConfirmation } from "../components/attachment-open-confirmation.slint";
 import { ConfirmationDialog } from "../components/confirmation-dialog.slint";
 import { AppTheme } from "../design-system.slint";
+import { Icons } from "../look.slint";
 
 // What opening a message's file in another app asks or says: a file that can
 // run code asks first, and a file that did not open says why.
@@ -29,7 +30,7 @@ export component AttachmentOpenDialog inherits Rectangle {
         confirm-label: "";
         cancel-label: @tr("Close");
         destructive: false;
-        icon: @image-url("../icons/lucide/outline/alert-circle.svg");
+        icon: Icons.alert-circle;
         surface: AppTheme.surface;
         dialog-border-color: AppTheme.border;
         title-color: AppTheme.title;

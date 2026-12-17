@@ -1,5 +1,6 @@
 import { ConfirmationDialog } from "confirmation-dialog.slint";
 import { AppTheme } from "../design-system.slint";
+import { Icons } from "../look.slint";
 
 // Asks before a file that can run code opens in another app, and names the
 // file's type. Other files open at once.
@@ -14,7 +15,7 @@ export component AttachmentOpenConfirmation inherits ConfirmationDialog {
     detail: @tr("Open it only if you trust where it came from.");
     confirm-label: @tr("Open");
     destructive: false;
-    icon: @image-url("../icons/lucide/outline/alert.svg");
+    icon: Icons.alert;
     surface: AppTheme.surface;
     dialog-border-color: AppTheme.border;
     title-color: AppTheme.title;
