@@ -1,18 +1,20 @@
-//! What one pass of the sync with Gmail decides, from the filters that
-//! Gmail lists and the rules of the account, before it writes to Gmail.
+//! What one pass of the sync decides, from the items that the server
+//! lists and the rules of the account, before it writes to the server.
 //! The changes to the rules, and the entries of the log, go in the same
 //! transaction as the state.
 //!
 //! For each link, the pass compares both sides with the form they had when
 //! they last agreed (a three-way compare). A side that changed gives its
 //! change to the other. When both changed, the newer change wins (C1):
-//! Gmail keeps no change time, so a local edit is newer when it came after
-//! the last list that succeeded. The other change goes to the log, with
-//! undo.
+//! Gmail and Outlook keep no change time, so a local edit is newer when it
+//! came after the last list that succeeded. The other change goes to the
+//! log, with undo.
+//!
+//! Outlook runs its rules in order, so the pass compares the order of an
+//! Outlook account's rules three ways too ([`arrange`]).
 
-use super::gmail::{self, Context};
-use super::state::{self, Link, Local, Origin, ReadOnly, State, SyncProvider};
-use super::{SyncEvent, log};
+use super::state::{self, Link, Local, Origin, ReadOnly, State};
+use super::{Side, SyncEvent, log};
 use crate::agent_rules::{RuleChange, order};
 use crate::db::repo;
 use crate::error::Result;
@@ -23,12 +25,33 @@ use std::collections::{HashMap, HashSet};
 
 /// Gmail keeps at most this many filters.
 pub(super) const MOST_FILTERS: usize = 1000;
+/// Outlook keeps the place of an inbox rule as a 32-bit number, from 1.
+const MOST_SEQUENCE: i64 = i32::MAX as i64;
 
-/// A write to Gmail that a pass decided on.
+/// What an item on the server holds of a rule after a write.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Synced {
+    /// The canonical item.
+    pub form: Value,
+    /// The digest of the rule's synced fields.
+    pub digest: String,
+    pub local: Local,
+}
+
+/// A write to the server that a pass decided on.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Write {
-    /// Delete this filter, which is in [`State::doomed`].
+    /// Delete this item, which is in [`State::doomed`].
     Delete(String),
+    /// Change the fields of the Outlook rule `server_id` of rule `rule_id`
+    /// that `fields` holds. `synced` is what it then holds of the rule, None
+    /// for a move alone.
+    Update {
+        rule_id: i64,
+        server_id: String,
+        fields: Value,
+        synced: Option<Synced>,
+    },
     /// Make `item` for rule `rule_id`. When the rule has a link, the new
     /// filter replaces the linked one, which goes once the new one is there.
     Create {
@@ -70,7 +93,7 @@ fn updated(conn: &Connection, account_id: i64) -> Result<HashMap<i64, i64>> {
     Ok(rows)
 }
 
-/// The parts of a rule that Gmail can't keep.
+/// The parts of a rule that the server can't keep.
 struct Kept {
     id: i64,
     name: String,
@@ -99,35 +122,43 @@ impl Kept {
     }
 }
 
-/// `filter` as the rule `kept` was, with the parts that Gmail can't keep, or
-/// why it can't be a rule. It is on, as Gmail filters are.
-fn version(
-    filter: &Value,
-    context: &Context,
-    kept: Kept,
-) -> std::result::Result<MailRule, ReadOnlyWhy> {
-    let mut rule = gmail::parse(filter, context)?;
+/// `item` as the rule `kept` was, with the parts that the server can't
+/// keep, or why it can't be a rule. A Gmail filter is on, as Gmail filters
+/// are.
+fn version(side: &Side, item: &Value, kept: Kept) -> std::result::Result<MailRule, ReadOnlyWhy> {
+    let mut rule = side.parse(item)?;
     rule.id = kept.id;
-    if !kept.name.trim().is_empty() {
-        rule.name = kept.name;
+    if !side.edits_in_place() {
+        if !kept.name.trim().is_empty() {
+            rule.name = kept.name;
+        }
+        rule.stop = kept.stop;
+        rule.enabled = true;
     }
-    rule.stop = kept.stop;
-    rule.enabled = true;
     rule.actions
         .extend(kept.tabs.into_iter().map(|tab| RuleAction::ShowIn { tab }));
     Ok(rule)
 }
 
-/// A link of `rule` with `filter`, as they agree now.
-fn link(rule: &MailRule, server_id: &str, server: Value, origin: Origin, now: i64) -> Link {
+/// A link of `rule` with item `server_id`, whose canonical form is
+/// `server`, as they agree now.
+fn link(
+    side: &Side,
+    rule: &MailRule,
+    server_id: &str,
+    server: Value,
+    origin: Origin,
+    now: i64,
+) -> Link {
     Link {
         rule_id: rule.id,
         server_id: server_id.to_owned(),
         server,
-        rule: gmail::digest(rule),
-        local: gmail::local(rule),
+        rule: side.digest(rule),
+        local: side.local(rule),
         origin,
         synced_at: now,
+        sequence: None,
     }
 }
 
@@ -135,14 +166,14 @@ fn link(rule: &MailRule, server_id: &str, server: Value, origin: Origin, now: i6
 /// device since the link was made.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Fate {
-    /// The rule was deleted or turned off, or an edit made it one that Gmail
-    /// can't run: the act here wins, and the filter goes.
+    /// The rule was deleted, or turned off on Gmail, or an edit made it one
+    /// that the server can't run: the act here wins, and the item goes.
     Goes,
-    /// The rule changed here after the last list: the edit wins over a Gmail
-    /// edit, and the filter is made again.
+    /// The rule changed here after the last list: the edit wins over a
+    /// server edit, and goes to the server.
     Newer,
-    /// Gmail's change wins, if Gmail changed the filter.
-    Gmail,
+    /// The server's change wins, if the server changed the item.
+    Server,
 }
 
 /// The Gmail pairing (M3): which new filters are linked filters that Gmail
@@ -189,24 +220,29 @@ pub(super) fn pairs(gone: &[&Value], new: &[Value], guess: &[bool]) -> Vec<(usiz
     pairs
 }
 
-/// Decides one pass for Gmail account `account_id`, whose address is
-/// `email`, from the filters that Gmail `listed` at `now`. Keeps the changes
-/// to the rules and the log, but not the state, which the caller keeps.
+/// Decides one pass for account `account_id`, whose address is `email`,
+/// from the items that its server, `side`, `listed` at `now`. Keeps the
+/// changes to the rules and the log, but not the state, which the caller
+/// keeps.
 pub(super) fn plan(
     conn: &Connection,
+    side: &Side,
     account_id: i64,
     email: &str,
     listed: &[Value],
     now: i64,
 ) -> Result<Plan> {
-    let context = Context::load(conn, account_id)?;
-    let read = state::read(conn, account_id, SyncProvider::Gmail, email)?;
+    let agent = side.agent();
+    let read = state::read(conn, account_id, side.provider(), email)?;
     let first = read.is_none();
-    let mut state = read.unwrap_or_else(|| State::new(SyncProvider::Gmail, email));
+    let mut state = read.unwrap_or_else(|| State::new(side.provider(), email));
     // When the last list before this one succeeded: an edit here after it
-    // is newer than a change on Gmail.
+    // is newer than a change on the server.
     let last_ok_at = state.last_ok_at;
-    let canonical = listed.iter().map(gmail::canonical).collect::<Vec<_>>();
+    let canonical = listed
+        .iter()
+        .map(|item| side.canonical(item))
+        .collect::<Vec<_>>();
     let index = listed
         .iter()
         .enumerate()
@@ -228,20 +264,20 @@ pub(super) fn plan(
     };
     let updated = updated(conn, account_id)?;
     let local_changed =
-        |link: &Link| rule_of(link).is_some_and(|rule| gmail::digest(rule) != link.rule);
-    // Gmail filters can't be off. A rule that Gmail can't run with no edit
-    // here, as when its label went, keeps its filter: only an act on this
-    // device takes a filter away.
+        |link: &Link| rule_of(link).is_some_and(|rule| side.digest(rule) != link.rule);
+    // Gmail filters can't be off; Outlook rules can. A rule that the server
+    // can't run with no edit here, as when its label went, keeps its item:
+    // only an act on this device takes an item away.
     let fate = |link: &Link| match rule_of(link) {
         None => Fate::Goes,
-        Some(rule) if !rule.enabled => Fate::Goes,
-        Some(_) if !local_changed(link) => Fate::Gmail,
-        Some(rule) if gmail::render(rule, &context).is_err() => Fate::Goes,
+        Some(rule) if !rule.enabled && !side.edits_in_place() => Fate::Goes,
+        Some(_) if !local_changed(link) => Fate::Server,
+        Some(rule) if side.render(rule).is_err() => Fate::Goes,
         Some(rule) if updated.get(&rule.id).copied().unwrap_or(0) > last_ok_at => Fate::Newer,
-        Some(_) => Fate::Gmail,
+        Some(_) => Fate::Server,
     };
 
-    // A write cut short may have made the filter it was making.
+    // A write cut short may have made the item it was making.
     if let Some(pending) = state.pending.take() {
         adopt(&mut state, &pending, listed, &canonical, now);
     }
@@ -269,7 +305,8 @@ pub(super) fn plan(
         .map(|(at, _)| at)
         .collect::<Vec<_>>();
     let mut paired = HashMap::new();
-    if !first {
+    // Outlook keeps the id of an edited rule.
+    if !first && !side.edits_in_place() {
         let bases = gone
             .iter()
             .map(|at| &state.links[*at].server)
@@ -283,7 +320,7 @@ pub(super) fn plan(
         // link that takes Gmail's change guesses.
         let guess = gone
             .iter()
-            .map(|at| fate(&state.links[*at]) == Fate::Gmail)
+            .map(|at| fate(&state.links[*at]) == Fate::Server)
             .collect::<Vec<_>>();
         for (g, n) in pairs(&bases, &new, &guess) {
             paired.insert(gone[g], unknown[n]);
@@ -305,27 +342,28 @@ pub(super) fn plan(
         let rule = rule_of(&link);
         let local_changed = local_changed(&link);
         let fate = fate(&link);
-        // Gmail's version of the rule, when Gmail changed the filter.
+        // The server's version of the rule, when the server changed the
+        // item.
         let theirs = match server.filter(|_| server_changed) {
             None => None,
             Some(server) => {
                 let kept = rule.map_or_else(|| Kept::of_link(&link), Kept::of);
-                match version(&listed[server], &context, kept) {
+                match version(side, &listed[server], kept) {
                     Ok(theirs) => Some(theirs),
                     Err(why) => {
-                        // Gmail's edit made the filter one that rules can't
-                        // express. The app never deletes or replaces such a
-                        // filter (2.3): it stays on Gmail as it is, read-only,
-                        // and the link goes.
+                        // The server's edit made the item one that rules
+                        // can't express. The app never deletes or replaces
+                        // such an item (2.3): it stays on the server as it
+                        // is, read-only, and the link goes.
                         match (fate, rule) {
                             // The edit here gets a filter of its own.
                             (Fate::Newer, Some(rule)) => {
                                 let event = SyncEvent::LocalNewer {
                                     name: rule.name.clone(),
                                 };
-                                log(conn, account_id, now, &event, None)?;
+                                log(conn, agent, account_id, now, &event, None)?;
                             }
-                            (Fate::Gmail, Some(rule)) => {
+                            (Fate::Server, Some(rule)) => {
                                 let change = RuleChange::Deleted {
                                     rule: rule.clone(),
                                     order: order(conn)?,
@@ -336,7 +374,7 @@ pub(super) fn plan(
                                     name: rule.name.clone(),
                                     why,
                                 };
-                                log(conn, account_id, now, &event, Some(change))?;
+                                log(conn, agent, account_id, now, &event, Some(change))?;
                             }
                             _ => {}
                         }
@@ -345,7 +383,7 @@ pub(super) fn plan(
                 }
             }
         };
-        // What undo of a change here gives back: Gmail's version.
+        // What undo of a change here gives back: the server's version.
         let undo = |rule: &MailRule| {
             theirs.clone().map(|before| RuleChange::Changed {
                 before,
@@ -353,8 +391,8 @@ pub(super) fn plan(
             })
         };
         let Some(rule) = rule.filter(|_| fate != Fate::Goes) else {
-            // The act here wins, as the user's newest: the filter goes, and
-            // Gmail's edit goes to the log, with undo.
+            // The act here wins, as the user's newest: the item goes, and
+            // the server's edit goes to the log, with undo.
             let Some(server) = server else {
                 continue;
             };
@@ -372,7 +410,7 @@ pub(super) fn plan(
                             rule: theirs,
                             order: order(conn)?,
                         };
-                        log(conn, account_id, now, &event, Some(change))?;
+                        log(conn, agent, account_id, now, &event, Some(change))?;
                     }
                 }
                 Some(rule) if !rule.enabled => {
@@ -380,17 +418,17 @@ pub(super) fn plan(
                         let event = SyncEvent::LocalNewer {
                             name: rule.name.clone(),
                         };
-                        log(conn, account_id, now, &event, Some(change))?;
+                        log(conn, agent, account_id, now, &event, Some(change))?;
                     }
                 }
-                // An edit made the rule one that Gmail can't run.
+                // An edit made the rule one that the server can't run.
                 Some(rule) => {
-                    if let Err(why) = gmail::render(rule, &context) {
+                    if let Err(why) = side.render(rule) {
                         let event = SyncEvent::Removed {
                             name: rule.name.clone(),
                             why,
                         };
-                        log(conn, account_id, now, &event, undo(rule))?;
+                        log(conn, agent, account_id, now, &event, undo(rule))?;
                     }
                 }
             }
@@ -399,12 +437,13 @@ pub(super) fn plan(
         };
         let Some(server) = server else {
             if fate == Fate::Newer {
-                // The edit here keeps the rule, which goes to Gmail again.
+                // The edit here keeps the rule, which goes to the server
+                // again.
                 let event = SyncEvent::KeptHere {
                     name: rule.name.clone(),
                 };
                 let change = RuleChange::Created { rule: rule.clone() };
-                log(conn, account_id, now, &event, Some(change))?;
+                log(conn, agent, account_id, now, &event, Some(change))?;
             } else {
                 let change = RuleChange::Deleted {
                     rule: rule.clone(),
@@ -415,14 +454,14 @@ pub(super) fn plan(
                 let event = SyncEvent::Deleted {
                     name: rule.name.clone(),
                 };
-                log(conn, account_id, now, &event, Some(change))?;
+                log(conn, agent, account_id, now, &event, Some(change))?;
             }
             continue;
         };
         let server_id = id_of(&listed[server]).unwrap_or_default().to_owned();
         let Some(theirs) = theirs.clone() else {
             link.server_id = server_id;
-            link.local = gmail::local(rule);
+            link.local = side.local(rule);
             if local_changed {
                 pushes.push(rule.id);
             }
@@ -430,19 +469,19 @@ pub(super) fn plan(
             continue;
         };
         if fate == Fate::Newer {
-            // The edit here wins, and Gmail's version goes to the log.
+            // The edit here wins, and the server's version goes to the log.
             let event = SyncEvent::LocalNewer {
                 name: rule.name.clone(),
             };
-            log(conn, account_id, now, &event, undo(rule))?;
+            log(conn, agent, account_id, now, &event, undo(rule))?;
             link.server_id = server_id;
             link.server = canonical[server].clone();
-            link.local = gmail::local(rule);
+            link.local = side.local(rule);
             pushes.push(rule.id);
             kept.push(link);
             continue;
         }
-        // Gmail's change wins.
+        // The server's change wins.
         let saved = repo::rules::save(conn, &theirs, now)?;
         changed = true;
         let event = if local_changed {
@@ -458,17 +497,25 @@ pub(super) fn plan(
             before: rule.clone(),
             after: saved.clone(),
         };
-        log(conn, account_id, now, &event, Some(change))?;
-        kept.push(self::link(
-            &saved,
-            &server_id,
-            canonical[server].clone(),
-            link.origin,
-            now,
-        ));
+        log(conn, agent, account_id, now, &event, Some(change))?;
+        kept.push(Link {
+            sequence: link.sequence,
+            ..self::link(
+                side,
+                &saved,
+                &server_id,
+                canonical[server].clone(),
+                link.origin,
+                now,
+            )
+        });
     }
     state.links = kept;
-    hand_over(&mut state, &mut pushes, &by_id, &context, now);
+    // Gmail has a filter already when a rule takes it over. Outlook changes
+    // each rule's own in place.
+    if !side.edits_in_place() {
+        hand_over(&mut state, &mut pushes, &by_id, side, now);
+    }
     let claimed = state
         .links
         .iter()
@@ -482,7 +529,7 @@ pub(super) fn plan(
         .map(|(at, _)| at)
         .collect::<Vec<_>>();
 
-    // The filters that no link knows: the app's from before the sync, the
+    // The items that no link knows: the app's from before the sync, the
     // user's, and those that rules can't express.
     let made = if first {
         repo::server_rules::mirror(conn, account_id)?
@@ -497,27 +544,31 @@ pub(super) fn plan(
         .filter(|rule| rule.account_id == Some(account_id))
         .collect::<Vec<_>>();
     let linked = |state: &State, id: i64| state.links.iter().any(|link| link.rule_id == id);
-    // The filter of each rule that can have one and has no link.
+    // The item of each rule that can have one and has no link. An Outlook
+    // rule that is off is an item that is off.
     let mut free = Vec::new();
     for rule in &account_rules {
-        if rule.enabled
+        if (rule.enabled || side.edits_in_place())
             && !linked(&state, rule.id)
-            && let Ok(item) = gmail::render(rule, &context)
+            && let Ok(item) = side.render(rule)
         {
-            free.push((rule.id, gmail::canonical(&item), item));
+            free.push((rule.id, side.canonical(&item), item));
         }
     }
     let (mut from_server, mut same, mut from_device) = (0, 0, 0);
+    // The new names of the Outlook rules of the one-way push.
+    let mut renames = Vec::new();
     state.read_only.clear();
     for at in unknown {
         let Some(server_id) = id_of(&listed[at]) else {
             continue;
         };
-        // A filter just like one that a rule here makes: they become one.
+        // An item just like one that a rule here makes: they become one.
         if let Some(found) = free.iter().position(|(_, form, _)| *form == canonical[at]) {
             let (rule_id, ..) = free.remove(found);
             let rule = by_rule(conn, rule_id)?;
             state.links.push(link(
+                side,
                 &rule,
                 server_id,
                 canonical[at].clone(),
@@ -529,15 +580,11 @@ pub(super) fn plan(
         }
         if made.contains(server_id) {
             // The one-way push made it for a rule here that can sync now:
-            // the rule's own filter takes its place.
-            let work = crate::server_rules::gmail::work(&listed[at]);
+            // the rule's own item takes its place.
             let mut from_rule = false;
             for (rule_id, ..) in &free {
                 let rule = by_rule(conn, *rule_id)?;
-                if crate::server_rules::gmail::one_way(conn, account_id, &rule)?
-                    .iter()
-                    .any(|item| crate::server_rules::gmail::work(item) == work)
-                {
+                if one_way_of(conn, side, account_id, &rule, &listed[at])? {
                     from_rule = true;
                     break;
                 }
@@ -547,24 +594,40 @@ pub(super) fn plan(
                 continue;
             }
         }
-        match gmail::parse(&listed[at], &context) {
-            Ok(rule) => {
+        match side.parse(&listed[at]) {
+            Ok(mut rule) => {
+                // The one-way push named its Outlook rules with a prefix,
+                // which a synced rule doesn't need.
+                let renamed = made.contains(server_id) && unprefix(side, &mut rule);
                 let saved = repo::rules::save(conn, &rule, now)?;
                 changed = true;
                 state.links.push(link(
+                    side,
                     &saved,
                     server_id,
                     canonical[at].clone(),
                     Origin::Server,
                     now,
                 ));
+                if renamed && let Ok(fields) = side.render(&saved) {
+                    renames.push(Write::Update {
+                        rule_id: saved.id,
+                        server_id: server_id.to_owned(),
+                        synced: Some(Synced {
+                            form: side.canonical(&fields),
+                            digest: side.digest(&saved),
+                            local: side.local(&saved),
+                        }),
+                        fields,
+                    });
+                }
                 from_server += 1;
                 if !first {
                     let event = SyncEvent::Added {
                         name: saved.name.clone(),
                     };
                     let change = RuleChange::Created { rule: saved };
-                    log(conn, account_id, now, &event, Some(change))?;
+                    log(conn, agent, account_id, now, &event, Some(change))?;
                 }
             }
             Err(why) => state.read_only.push(ReadOnly {
@@ -576,8 +639,8 @@ pub(super) fn plan(
         }
     }
 
-    // The rules here whose filter Gmail must get, in order: new ones, and
-    // those that changed here.
+    // The rules here whose item the server must get, in order: new ones,
+    // and those that changed here.
     let mut taken = state
         .links
         .iter()
@@ -585,17 +648,57 @@ pub(super) fn plan(
         .map(|link| link.server.clone())
         .collect::<Vec<_>>();
     let mut count = listed.len() - state.doomed.len();
-    let mut creates = Vec::new();
+    let mut creates = renames;
     for rule in &account_rules {
         let pushed = pushes.contains(&rule.id);
         let new = free.iter().any(|(id, ..)| *id == rule.id);
         if !pushed && !new {
             continue;
         }
-        let Ok(item) = gmail::render(rule, &context) else {
+        let Ok(item) = side.render(rule) else {
             continue;
         };
-        let form = gmail::canonical(&item);
+        let form = side.canonical(&item);
+        if side.edits_in_place() {
+            // Outlook changes the rule's own item in place.
+            let server_id = state
+                .links
+                .iter()
+                .find(|link| pushed && link.rule_id == rule.id)
+                .map(|link| link.server_id.clone());
+            match server_id {
+                Some(server_id) => {
+                    let mut fields = item;
+                    // Each field replaces the one there as a whole, and
+                    // exceptions that went must go there too.
+                    if fields.get("exceptions").is_none() {
+                        fields["exceptions"] = json!({});
+                    }
+                    creates.push(Write::Update {
+                        rule_id: rule.id,
+                        server_id,
+                        fields,
+                        synced: Some(Synced {
+                            form,
+                            digest: side.digest(rule),
+                            local: side.local(rule),
+                        }),
+                    });
+                }
+                None if new => {
+                    from_device += 1;
+                    creates.push(Write::Create {
+                        rule_id: rule.id,
+                        item,
+                        digest: side.digest(rule),
+                        local: side.local(rule),
+                        origin: Origin::App,
+                    });
+                }
+                None => {}
+            }
+            continue;
+        }
         // Gmail keeps one filter of a kind.
         if taken.contains(&form) {
             here.push(RuleHere {
@@ -625,10 +728,23 @@ pub(super) fn plan(
         creates.push(Write::Create {
             rule_id: rule.id,
             item,
-            digest: gmail::digest(rule),
-            local: gmail::local(rule),
+            digest: side.digest(rule),
+            local: side.local(rule),
             origin: Origin::App,
         });
+    }
+
+    if side.edits_in_place() {
+        changed |= arrange(
+            conn,
+            agent,
+            account_id,
+            email,
+            now,
+            &mut state,
+            listed,
+            &mut creates,
+        )?;
     }
 
     if first {
@@ -649,7 +765,7 @@ pub(super) fn plan(
                 from_device,
                 same,
             };
-            log(conn, account_id, now, &event, None)?;
+            log(conn, agent, account_id, now, &event, None)?;
         }
     }
 
@@ -701,14 +817,14 @@ fn hand_over(
     state: &mut State,
     pushes: &mut Vec<i64>,
     by_id: &HashMap<i64, &MailRule>,
-    context: &Context,
+    side: &Side,
     now: i64,
 ) {
     let forms = pushes
         .iter()
         .filter_map(|id| {
-            let item = gmail::render(by_id.get(id)?, context).ok()?;
-            Some((*id, gmail::canonical(&item)))
+            let item = side.render(by_id.get(id)?).ok()?;
+            Some((*id, side.canonical(&item)))
         })
         .collect::<HashMap<_, _>>();
     // Which link's filter each rule takes, by the index of the link.
@@ -734,6 +850,7 @@ fn hand_over(
         if let Some(&from) = takes.get(&link.rule_id) {
             let taken = &old[from];
             state.links.push(self::link(
+                side,
                 by_id[&link.rule_id],
                 &taken.server_id,
                 taken.server.clone(),
@@ -751,12 +868,18 @@ fn hand_over(
         .retain(|id| !takes.contains_key(id) && state.links.iter().any(|link| link.rule_id == *id));
 }
 
-/// What a write keeps while it makes a filter for a rule, should the answer
+/// What a write keeps while it makes an item for a rule, should the answer
 /// get lost.
-pub(super) fn pending(rule_id: i64, item: &Value, digest: &str, origin: Origin) -> Value {
+pub(super) fn pending(
+    side: &Side,
+    rule_id: i64,
+    item: &Value,
+    digest: &str,
+    origin: Origin,
+) -> Value {
     json!({
         "ruleId": rule_id,
-        "item": gmail::canonical(item),
+        "item": side.canonical(item),
         "rule": digest,
         "origin": origin,
     })
@@ -813,6 +936,364 @@ fn adopt(state: &mut State, pending: &Value, listed: &[Value], canonical: &[Valu
             local: Default::default(),
             origin,
             synced_at: now,
+            sequence: None,
         }),
     }
+}
+
+/// Whether `item`, which the one-way push made, comes from `rule`, a rule of
+/// account `account_id` that can sync now.
+fn one_way_of(
+    conn: &Connection,
+    side: &Side,
+    account_id: i64,
+    rule: &MailRule,
+    item: &Value,
+) -> Result<bool> {
+    if !side.edits_in_place() {
+        let work = crate::server_rules::gmail::work(item);
+        return Ok(crate::server_rules::gmail::one_way(conn, account_id, rule)?
+            .iter()
+            .any(|made| crate::server_rules::gmail::work(made) == work));
+    }
+    // The push made one inbox rule for each whole address of the rule, with
+    // the rule's name, and a number after a name that another one had.
+    let Some(name) = item["displayName"].as_str() else {
+        return Ok(false);
+    };
+    let base = crate::server_rules::outlook::name(&rule.name);
+    let numbered = |rest: &str| {
+        rest.strip_prefix(" (")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|count| count.parse::<u32>().is_ok())
+    };
+    if name != base && !name.strip_prefix(&base).is_some_and(numbered) {
+        return Ok(false);
+    }
+    let Some(conditions) = item["conditions"].as_object() else {
+        return Ok(false);
+    };
+    let tested = conditions.iter().find_map(|(predicate, values)| {
+        let field = match predicate.as_str() {
+            "fromAddresses" => crate::models::RuleField::From,
+            "sentToAddresses" => crate::models::RuleField::ToOrCc,
+            _ => return None,
+        };
+        let address = values.pointer("/0/emailAddress/address")?.as_str()?;
+        Some((field, address))
+    });
+    let Some((field, address)) = tested.filter(|_| conditions.len() == 1) else {
+        return Ok(false);
+    };
+    Ok(rule.conditions.iter().any(|condition| {
+        condition.field == field
+            && condition.op == crate::models::RuleOp::Is
+            && !condition.negate
+            && condition.value.trim().eq_ignore_ascii_case(address)
+    }))
+}
+
+/// Takes the prefix of the one-way push off the name of `rule`, which came
+/// from an Outlook rule of the push. False when there is none, as on Gmail.
+fn unprefix(side: &Side, rule: &mut MailRule) -> bool {
+    if !side.edits_in_place() {
+        return false;
+    }
+    let prefix = crate::server_rules::outlook::PREFIX.trim_end();
+    match rule.name.strip_prefix(prefix).map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            rule.name = name.to_owned();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A place in the order in which Outlook runs its rules.
+enum Slot {
+    /// An item that the app doesn't move, with its `sequence`, at its index
+    /// in the list.
+    Fixed(i64, usize),
+    /// The place of a synced rule, which takes the `sequence` of the item
+    /// that was there, if any.
+    Rule(i64, Option<i64>),
+}
+
+/// The `sequence` of each rule of `slots`, that of its place where the
+/// order of `slots` lets, or the index of the item that the app can't move
+/// and is in the way. Outlook numbers its rules from 1.
+fn sequences(slots: &[Slot]) -> std::result::Result<HashMap<i64, i64>, usize> {
+    let mut sequences = HashMap::new();
+    let mut prev = 0;
+    for (at, slot) in slots.iter().enumerate() {
+        let (id, there) = match slot {
+            Slot::Fixed(sequence, _) => {
+                prev = prev.max(*sequence);
+                continue;
+            }
+            Slot::Rule(id, there) => (*id, *there),
+        };
+        // The rules that must come after this one and before the next item
+        // that stays where it is.
+        let mut after = 0;
+        let mut next = None;
+        for slot in &slots[at + 1..] {
+            match slot {
+                Slot::Fixed(sequence, index) => {
+                    next = Some((*sequence, *index));
+                    break;
+                }
+                Slot::Rule(..) => after += 1,
+            }
+        }
+        let fits = |sequence: i64| {
+            sequence > prev
+                && sequence + after <= MOST_SEQUENCE
+                && next.is_none_or(|(limit, _)| sequence + after < limit)
+        };
+        let sequence = match there {
+            Some(there) if fits(there) => there,
+            _ if fits(prev + 1) => prev + 1,
+            _ => return Err(next.map_or(at, |(_, index)| index)),
+        };
+        sequences.insert(id, sequence);
+        prev = sequence;
+    }
+    Ok(sequences)
+}
+
+/// `global`, the order of all rules, with the rules of `group` in the
+/// order of `wanted` in the places that they have now.
+fn rearranged(global: &[i64], group: &HashSet<i64>, wanted: &[i64]) -> Vec<i64> {
+    let mut wanted = wanted.iter().copied();
+    global
+        .iter()
+        .map(|id| {
+            if group.contains(id) {
+                wanted.next().unwrap_or(*id)
+            } else {
+                *id
+            }
+        })
+        .collect()
+}
+
+/// The order of Outlook account `account_id`'s rules (3.6). Outlook runs
+/// its rules by their `sequence`. The account's synced rules run in their
+/// order here, in the places that they have among the items that the app
+/// doesn't move, such as read-only rules, which keep their `sequence`.
+///
+/// The order is compared three ways, with the `sequence` of each link when
+/// the two sides last agreed. A move here goes to Outlook as new `sequence`
+/// values of the synced rules alone, added to `writes`, and new rules get
+/// theirs. A move on Outlook moves the rules here, inside the places that
+/// they have now. When both moved, the move here wins, and the log keeps
+/// Outlook's order, with undo. A move here that needs a read-only rule to
+/// move goes back to Outlook's order, with a log entry: the next pass then
+/// has nothing to move. Gives whether the rules here changed.
+#[allow(clippy::too_many_arguments)]
+fn arrange(
+    conn: &Connection,
+    agent: &str,
+    account_id: i64,
+    email: &str,
+    now: i64,
+    state: &mut State,
+    listed: &[Value],
+    writes: &mut Vec<Write>,
+) -> Result<bool> {
+    let sequence_of = |at: usize| listed[at].get("sequence").and_then(Value::as_i64);
+    // The items that stay, in the order that Outlook runs them.
+    let mut running = listed
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| id_of(item).is_some_and(|id| !state.doomed.iter().any(|d| d == id)))
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    running.sort_by_key(|at| (sequence_of(*at).unwrap_or(0), *at));
+    let index = listed
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| Some((id_of(item)?, at)))
+        .collect::<HashMap<_, _>>();
+    // The synced rule of each item, and where each is now.
+    let rule_at = state
+        .links
+        .iter()
+        .filter_map(|link| Some((*index.get(link.server_id.as_str())?, link.rule_id)))
+        .collect::<HashMap<_, _>>();
+    let current = rule_at
+        .iter()
+        .map(|(at, id)| (*id, sequence_of(*at).unwrap_or(0)))
+        .collect::<HashMap<_, _>>();
+    let server_order = running
+        .iter()
+        .filter_map(|at| rule_at.get(at).copied())
+        .collect::<Vec<_>>();
+    let base_of = |id: i64| {
+        state
+            .links
+            .iter()
+            .find(|link| link.rule_id == id)
+            .and_then(|link| link.sequence)
+            .unwrap_or(current[&id])
+    };
+    let mut base_order = server_order.clone();
+    // Stable, so that a tie keeps Outlook's order.
+    base_order.sort_by_key(|id| base_of(*id));
+    let new = writes
+        .iter()
+        .filter_map(|write| match write {
+            Write::Create { rule_id, .. } => Some(*rule_id),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let global = order(conn)?;
+    let local_order = global
+        .iter()
+        .copied()
+        .filter(|id| current.contains_key(id))
+        .collect::<Vec<_>>();
+    let new_order = global
+        .iter()
+        .copied()
+        .filter(|id| new.contains(id))
+        .collect::<Vec<_>>();
+    let group = current
+        .keys()
+        .copied()
+        .chain(new.iter().copied())
+        .collect::<HashSet<_>>();
+    // Outlook's order, with the new rules at the end.
+    let outlook_order = server_order
+        .iter()
+        .chain(&new_order)
+        .copied()
+        .collect::<Vec<_>>();
+    let wanted = global
+        .iter()
+        .copied()
+        .filter(|id| group.contains(id))
+        .collect::<Vec<_>>();
+    let server_moved = server_order != base_order;
+    let local_moved = local_order != base_order && local_order != server_order;
+    let mut changed = false;
+
+    let mut refused = None;
+    if local_moved || (!server_moved && wanted != outlook_order) {
+        let mut fill = wanted.iter().copied();
+        let mut slots = running
+            .iter()
+            .map(|at| {
+                let sequence = sequence_of(*at).unwrap_or(0);
+                match rule_at.get(at) {
+                    Some(_) => Slot::Rule(fill.next().unwrap_or_default(), Some(sequence)),
+                    None => Slot::Fixed(sequence, *at),
+                }
+            })
+            .collect::<Vec<_>>();
+        slots.extend(fill.map(|id| Slot::Rule(id, None)));
+        match sequences(&slots) {
+            Ok(sequences) => {
+                if local_moved && server_moved {
+                    let before = rearranged(&global, &group, &outlook_order);
+                    let change = RuleChange::Reordered {
+                        before,
+                        after: global.clone(),
+                    };
+                    let event = SyncEvent::OrderLocalNewer {
+                        email: email.to_owned(),
+                    };
+                    log(conn, agent, account_id, now, &event, Some(change))?;
+                }
+                place(state, writes, &current, &sequences);
+                return Ok(false);
+            }
+            Err(at) => refused = Some(at),
+        }
+    }
+
+    // Outlook's order holds: new rules go after all the others there.
+    let last = running
+        .iter()
+        .filter_map(|at| sequence_of(*at))
+        .max()
+        .unwrap_or(0);
+    let mut sequences = current.clone();
+    for (count, id) in new_order.iter().enumerate() {
+        sequences.insert(*id, last + 1 + count as i64);
+    }
+    place(state, writes, &current, &sequences);
+    let after = rearranged(&global, &group, &outlook_order);
+    if after != global {
+        repo::rules::reorder(conn, &after)?;
+        changed = true;
+        let (event, change) = match refused {
+            Some(at) => {
+                let name = listed[at]["displayName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                // Undo would only bring back the move that Outlook can't run.
+                (SyncEvent::MoveRefused { name }, None)
+            }
+            None => (
+                SyncEvent::Reordered {
+                    email: email.to_owned(),
+                },
+                Some(RuleChange::Reordered {
+                    before: global,
+                    after,
+                }),
+            ),
+        };
+        log(conn, agent, account_id, now, &event, change)?;
+    }
+    Ok(changed)
+}
+
+/// Gives each rule the `sequence` of `sequences`: a new rule in its item,
+/// a synced rule whose `sequence` is `current` in its link, and the others
+/// as a change in `writes`, which keeps it in the link once it is done.
+fn place(
+    state: &mut State,
+    writes: &mut Vec<Write>,
+    current: &HashMap<i64, i64>,
+    sequences: &HashMap<i64, i64>,
+) {
+    let mut moves = Vec::new();
+    for write in writes.iter_mut() {
+        if let Write::Create { rule_id, item, .. } = write
+            && let Some(sequence) = sequences.get(rule_id)
+        {
+            item["sequence"] = json!(sequence);
+        }
+    }
+    for link in &mut state.links {
+        let (Some(&now), Some(&wanted)) =
+            (current.get(&link.rule_id), sequences.get(&link.rule_id))
+        else {
+            continue;
+        };
+        if now == wanted {
+            link.sequence = Some(now);
+            continue;
+        }
+        let update = writes.iter_mut().find_map(|write| match write {
+            Write::Update {
+                rule_id, fields, ..
+            } if *rule_id == link.rule_id => Some(fields),
+            _ => None,
+        });
+        match update {
+            Some(fields) => fields["sequence"] = json!(wanted),
+            None => moves.push(Write::Update {
+                rule_id: link.rule_id,
+                server_id: link.server_id.clone(),
+                fields: json!({ "sequence": wanted }),
+                synced: None,
+            }),
+        }
+    }
+    writes.extend(moves);
 }

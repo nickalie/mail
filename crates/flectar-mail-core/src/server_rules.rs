@@ -17,10 +17,10 @@
 //! that matches, in no order, and Microsoft runs the app's inbox rules after
 //! the user's own, as mail reached the app after those before.
 //!
-//! For a Gmail account with the sync of rules on, `crate::rule_sync` does
-//! this work instead: it shares the rules between devices through the
-//! filters, and it changes and deletes the user's own filters that became
-//! rules.
+//! For a Gmail or Outlook account with the sync of rules on for its
+//! provider, `crate::rule_sync` does this work instead: it shares the rules
+//! between devices through the filters or inbox rules, and it changes and
+//! deletes the user's own items that became rules.
 
 pub(crate) mod gmail;
 pub(crate) mod outlook;
@@ -327,9 +327,9 @@ pub(crate) async fn store_state(
 
 /// Puts account `config`'s rules on its server now, as [`mirror`] does,
 /// signing in for it. None when the account's server can't run rules. For a
-/// Gmail account with the sync of rules on, it runs the two-way pass of
-/// [`crate::rule_sync`] in place of the push: the rules on this device can
-/// change, and `answer` is not used.
+/// Gmail or Outlook account with the sync of rules on for its provider, it
+/// runs the two-way pass of [`crate::rule_sync`] in place of the push: the
+/// rules on this device can change, and `answer` is not used.
 pub(crate) async fn mirror_now(
     ctx: &SyncCtx,
     config: &AccountConfig,
@@ -340,10 +340,10 @@ pub(crate) async fn mirror_now(
     };
     let writer = writer(config.id);
     let _writing = writer.lock().await;
-    // With the sync on, the rules and the filters follow each other both
-    // ways, in place of the push.
-    if backend == Backend::Gmail && crate::rule_sync::syncs_gmail(ctx).await? {
-        return match crate::rule_sync::sync_gmail(ctx, config).await {
+    // With the sync on, the rules and the filters or inbox rules follow
+    // each other both ways, in place of the push.
+    if crate::rule_sync::syncs(ctx, backend).await? {
+        return match crate::rule_sync::sync(ctx, config, backend).await {
             Ok(checked) => Ok(Some(checked)),
             Err(error) => {
                 store_state(ctx, config.id, ServerRulesState::Failed(error.to_string())).await?;
@@ -836,8 +836,8 @@ impl Core {
 
     /// Puts account `account_id`'s rules on its server now, with the user's
     /// `answer` to what the last try asked, if any, and gives where they
-    /// run. None when its server can't run rules. For a Gmail account with
-    /// the sync of rules on, it syncs the rules both ways, as
+    /// run. None when its server can't run rules. For a Gmail or Outlook
+    /// account with the sync of rules on, it syncs the rules both ways, as
     /// [`Core::refresh_synced_rules`] does, and doesn't use `answer`.
     pub async fn put_rules_on_server(
         &self,

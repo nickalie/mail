@@ -31,7 +31,7 @@ use std::time::Duration;
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 /// Begins the names of the app's inbox rules, which tells them from the
 /// user's own.
-const PREFIX: &str = "Flectar Mail: ";
+pub(crate) const PREFIX: &str = "Flectar Mail: ";
 /// What an id must not hold as it is in a URL's path.
 const SEGMENT: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -98,21 +98,26 @@ pub(super) struct Rule {
     stop: bool,
 }
 
+/// Folder `folder` by its path, as IMAP names it.
+fn target(folder: &repo::folders::Folder) -> Target {
+    let name = crate::imap::decode_mailbox_name(&folder.path);
+    let delimiter = folder.delimiter.as_deref().unwrap_or_default();
+    Target {
+        path: if delimiter.is_empty() {
+            vec![name]
+        } else {
+            name.split(delimiter).map(str::to_owned).collect()
+        },
+        well_known: well_known(folder.role.as_deref()),
+    }
+}
+
 /// Account `account_id`'s enabled rules, with the folders they file mail
 /// into by path.
 pub(super) fn resolve(conn: &Connection, account_id: i64) -> Result<Vec<Rule>> {
     let path = |folder: Option<repo::folders::Folder>| {
         let folder = folder.filter(|folder| folder.account_id == account_id)?;
-        let name = crate::imap::decode_mailbox_name(&folder.path);
-        let delimiter = folder.delimiter.unwrap_or_default();
-        Some(Target {
-            path: if delimiter.is_empty() {
-                vec![name]
-            } else {
-                name.split(delimiter.as_str()).map(str::to_owned).collect()
-            },
-            well_known: well_known(folder.role.as_deref()),
-        })
+        Some(target(&folder))
     };
     let role = |role: &str| repo::folders::by_role(conn, account_id, role);
     repo::rules::enabled_for(conn, account_id)?
@@ -280,7 +285,7 @@ fn compile(rules: &[Rule]) -> (Vec<Planned>, Vec<RuleHere>) {
 }
 
 /// An inbox rule's name: the prefix that marks the app's, then the rule's.
-fn name(rule: &str) -> String {
+pub(crate) fn name(rule: &str) -> String {
     let rule = rule
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -433,7 +438,7 @@ pub(super) async fn mirror(
 }
 
 /// Microsoft Graph, for a mailbox's inbox rules and its folders.
-pub(super) struct Graph {
+pub(crate) struct Graph {
     http: Client,
     base: String,
     token: String,
@@ -442,7 +447,7 @@ pub(super) struct Graph {
 impl Graph {
     /// Graph for account `account_id`, with a token for its settings and
     /// folders, which the user let the app have.
-    pub(super) async fn connect(ctx: &SyncCtx, account_id: i64) -> Result<Self> {
+    pub(crate) async fn connect(ctx: &SyncCtx, account_id: i64) -> Result<Self> {
         let token = ctx
             .tokens
             .access_token_for_scope(
@@ -455,7 +460,7 @@ impl Graph {
     }
 
     /// Graph at `base`, through the proxy of `owner`.
-    pub(super) fn new(owner: Owner, base: &str, token: String) -> Result<Self> {
+    pub(crate) fn new(owner: Owner, base: &str, token: String) -> Result<Self> {
         let http = crate::net::proxy::http_builder(owner)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
@@ -533,18 +538,30 @@ impl Graph {
     }
 
     /// The mailbox's inbox rules.
-    async fn rules(&self) -> Result<Vec<Value>> {
+    pub(crate) async fn rules(&self) -> Result<Vec<Value>> {
         self.list(self.rules_url()).await
     }
 
     /// Makes inbox rule `rule`, and gives it as Graph keeps it.
-    async fn create_rule(&self, rule: &Value) -> Result<Value> {
+    pub(crate) async fn create_rule(&self, rule: &Value) -> Result<Value> {
         self.send(self.http.post(self.rules_url()).json(rule)).await
     }
 
+    fn rule_url(&self, id: &str) -> String {
+        format!("{}/{}", self.rules_url(), utf8_percent_encode(id, SEGMENT))
+    }
+
+    /// Changes the fields of inbox rule `id` that `fields` holds, and keeps
+    /// its id. Each field that `fields` holds replaces the one there as a
+    /// whole.
+    pub(crate) async fn update_rule(&self, id: &str, fields: &Value) -> Result<Value> {
+        self.send(self.http.patch(self.rule_url(id)).json(fields))
+            .await
+    }
+
     /// Deletes inbox rule `id`, which may be gone already.
-    async fn delete_rule(&self, id: &str) -> Result<()> {
-        let url = format!("{}/{}", self.rules_url(), utf8_percent_encode(id, SEGMENT));
+    pub(crate) async fn delete_rule(&self, id: &str) -> Result<()> {
+        let url = self.rule_url(id);
         match self.send(self.http.delete(url)).await {
             Ok(_) | Err(CoreError::NotFound(_)) => Ok(()),
             Err(error) => Err(error),
@@ -646,6 +663,25 @@ impl Folders<'_> {
         }
         Ok(parent)
     }
+}
+
+/// The ids that Graph gives `folders`, by their paths, else by the names
+/// Graph knows them by. A folder that Graph doesn't know is left out.
+pub(crate) async fn folder_ids(
+    graph: &Graph,
+    folders: &[repo::folders::Folder],
+) -> Result<Vec<(i64, String)>> {
+    let mut lookup = Folders {
+        graph,
+        children: HashMap::new(),
+    };
+    let mut ids = Vec::new();
+    for folder in folders {
+        if let Some(id) = lookup.id(&target(folder)).await? {
+            ids.push((folder.id, id));
+        }
+    }
+    Ok(ids)
 }
 
 /// A mailbox's inbox rules, among which the app's are named with

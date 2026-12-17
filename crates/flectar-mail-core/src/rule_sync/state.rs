@@ -71,6 +71,11 @@ pub struct Link {
     pub origin: Origin,
     /// Milliseconds since the epoch.
     pub synced_at: i64,
+    /// The place of the Outlook rule (its `sequence`) when the two sides
+    /// last agreed on the order. None for Gmail, which has no order, and
+    /// for an order not agreed yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<i64>,
 }
 
 /// A server item that rules can't express. The server keeps running it,

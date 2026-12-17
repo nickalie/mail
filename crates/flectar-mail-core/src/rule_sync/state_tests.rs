@@ -21,6 +21,7 @@ fn state() -> State {
             },
             origin: Origin::Server,
             synced_at: 1_797_487_015_000,
+            sequence: None,
         }],
         read_only: vec![ReadOnly {
             server_id: "ANe1Bxx".into(),
