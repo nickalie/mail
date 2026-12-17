@@ -42,6 +42,9 @@ pub fn trust_server() {
 pub struct Draft {
     /// The id of its message, which each save replaces with a new one.
     message: String,
+    /// The id of its thread: its own id, or the thread of the message that a
+    /// reply answers.
+    thread: String,
     pub mime: String,
     pub labels: BTreeSet<String>,
 }
@@ -53,10 +56,11 @@ impl Draft {
 }
 
 /// The drafts on Gmail, the messages sent from them and the mail delivered to
-/// the Inbox, by id, which is also the id of their thread; the messages that
-/// changed, in order; the changes the account asked for; a draft that another
-/// app discards right after the account next reads it; and how many changes a
-/// page of the history holds, when not all of them.
+/// the Inbox, by id, which is also the id of their thread unless a reply put
+/// them in another one; the threads that changed, in order; the changes the
+/// account asked for; a draft that another app discards right after the
+/// account next reads it; and how many changes a page of the history holds,
+/// when not all of them.
 #[derive(Default)]
 pub struct Gmail {
     pub drafts: BTreeMap<String, Draft>,
@@ -64,6 +68,10 @@ pub struct Gmail {
     pub calls: Vec<String>,
     pub discarding: Option<String>,
     pub history_page: Option<usize>,
+    /// A thread whose next read in the full format gets its answer as the
+    /// thread is at that time, but only after the test releases it: a slow
+    /// answer of Gmail.
+    pub held: Option<Held>,
     /// The method and path of every request to the Gmail API, in order.
     pub requests: Vec<String>,
     /// The method and target, with the query, of every request, in order.
@@ -76,6 +84,13 @@ pub struct Gmail {
     pub unauthorized: bool,
 }
 
+/// See [`Gmail::held`]. Only some tests hold a read.
+#[allow(dead_code)]
+pub struct Held {
+    pub thread: String,
+    pub release: Arc<tokio::sync::Notify>,
+}
+
 impl Gmail {
     /// Write draft `id`. As drafts.update does, this replaces its message with
     /// a new one. Google doesn't say whether the new message stays in Trash,
@@ -86,9 +101,11 @@ impl Gmail {
         if old.is_some_and(|draft| draft.labels.contains("TRASH")) {
             labels.insert("TRASH".to_owned());
         }
-        self.history.push(id.to_owned());
+        let thread = old.map_or_else(|| id.to_owned(), |draft| draft.thread.clone());
+        self.history.push(thread.clone());
         let draft = Draft {
             message: format!("{id}-{}", self.history.len()),
+            thread,
             mime: mime.to_owned(),
             labels,
         };
@@ -132,7 +149,7 @@ impl Gmail {
             payload.retain(|key, _| ["mimeType", "headers"].contains(&key.as_str()));
         }
         json!({
-            "id": draft.message, "threadId": id, "labelIds": draft.labels,
+            "id": draft.message, "threadId": draft.thread, "labelIds": draft.labels,
             "internalDate": now_ms().to_string(),
             "payload": payload,
         })
@@ -158,6 +175,24 @@ impl Gmail {
             (all || !(draft.labels.contains("SPAM") || draft.labels.contains("TRASH")))
                 && (!drafts || draft.unsent())
         })
+    }
+
+    /// The ids of the messages in thread `thread`.
+    fn in_thread<'a>(&'a self, thread: &'a str) -> impl Iterator<Item = &'a String> {
+        let drafts = self.drafts.iter();
+        drafts.filter_map(move |(id, draft)| (draft.thread == thread).then_some(id))
+    }
+
+    /// The release of the read of `target`, when the test holds it, as
+    /// [`Gmail::held`] says.
+    fn hold(&mut self, method: &str, target: &str) -> Option<Arc<tokio::sync::Notify>> {
+        let (path, query) = target.split_once('?')?;
+        let thread = path.strip_prefix("/gmail/v1/users/me/threads/")?;
+        let full = !query.contains("format=metadata");
+        let held = self
+            .held
+            .take_if(|held| method == "GET" && full && held.thread == thread)?;
+        Some(held.release)
     }
 
     fn history_id(&self) -> String {
@@ -197,7 +232,7 @@ impl Gmail {
             ["drafts", "send"] => String::new(),
             // A draft that went out is a draft no more.
             ["drafts", id] if !self.drafts.get(*id).is_some_and(Draft::unsent) => return missing,
-            ["threads", id, ..] if !self.drafts.contains_key(*id) => return missing,
+            ["threads", id, ..] if self.in_thread(id).next().is_none() => return missing,
             ["threads", id, ..] | ["drafts", id] => (*id).to_owned(),
             _ => String::new(),
         };
@@ -234,7 +269,7 @@ impl Gmail {
                 });
                 json!({
                     "messages": found
-                        .map(|(id, draft)| json!({"id": draft.message, "threadId": id}))
+                        .map(|(_, draft)| json!({"id": draft.message, "threadId": draft.thread}))
                         .collect::<Vec<_>>()
                 })
             }
@@ -242,7 +277,11 @@ impl Gmail {
             ("GET", ["messages", _, "attachments", attachment]) => {
                 self.attachment(&draft, attachment)
             }
-            ("GET", ["threads", id]) => json!({"id": id, "messages": [self.message(id, full)]}),
+            ("GET", ["threads", id]) => {
+                let ids = self.in_thread(id).cloned().collect::<Vec<_>>();
+                let messages = ids.iter().map(|id| self.message(id, full));
+                json!({"id": id, "messages": messages.collect::<Vec<_>>()})
+            }
             ("GET", ["drafts"]) => json!({
                 "drafts": self.listed(query, true)
                     .map(|(id, draft)| json!({"id": id, "message": {"id": draft.message}}))
@@ -250,11 +289,10 @@ impl Gmail {
             }),
             ("GET", ["drafts", _]) => {
                 let found = &self.drafts[&draft];
-                let message =
-                    json!({"id": found.message, "threadId": draft, "labelIds": found.labels});
+                let message = json!({"id": found.message, "threadId": found.thread, "labelIds": found.labels});
                 if self.discarding.take_if(|id| *id == draft).is_some() {
-                    self.drafts.remove(&draft);
-                    self.history.push(draft.clone());
+                    let thread = self.drafts.remove(&draft).unwrap().thread;
+                    self.history.push(thread);
                 }
                 json!({"id": draft, "message": message})
             }
@@ -267,11 +305,26 @@ impl Gmail {
                     _ => ("create", self.new_id(&mime)),
                 };
                 self.calls.push(format!("{call} {id}"));
+                // A new draft joins the thread it names, as a reply does.
+                let thread = body["message"]["threadId"].as_str();
+                if call == "create"
+                    && let Some(thread) = thread.filter(|thread| self.drafts.contains_key(*thread))
+                {
+                    let draft = Draft {
+                        message: String::new(),
+                        thread: thread.to_owned(),
+                        mime: String::new(),
+                        labels: BTreeSet::new(),
+                    };
+                    self.drafts.insert(id.clone(), draft);
+                }
                 self.write(&id, &mime);
                 let draft = &self.drafts[&id];
                 json!({
                     "id": id,
-                    "message": {"id": draft.message, "threadId": id, "labelIds": draft.labels},
+                    "message": {
+                        "id": draft.message, "threadId": draft.thread, "labelIds": draft.labels,
+                    },
                 })
             }
             // drafts.send sends a draft as a new message. Google doesn't say
@@ -285,9 +338,12 @@ impl Gmail {
                 draft.message = format!("{id}-sent");
                 draft.labels.remove("DRAFT");
                 draft.labels.insert("SENT".to_owned());
-                let sent = json!({"id": draft.message, "threadId": id, "labelIds": draft.labels});
+                let sent = json!({
+                    "id": draft.message, "threadId": draft.thread, "labelIds": draft.labels,
+                });
+                let thread = draft.thread.clone();
                 self.calls.push(format!("send {id}"));
-                self.history.push(id);
+                self.history.push(thread);
                 sent
             }
             // A page token is the place in the history where its page
@@ -356,10 +412,12 @@ impl Gmail {
     }
 
     pub fn change(&mut self, id: &str, add: &[&str], remove: &[&str]) {
-        let labels = &mut self.drafts.get_mut(id).unwrap().labels;
+        let draft = self.drafts.get_mut(id).unwrap();
+        let labels = &mut draft.labels;
         labels.extend(add.iter().map(|label| (*label).to_owned()));
         labels.retain(|label| !remove.contains(&label.as_str()));
-        self.history.push(id.to_owned());
+        let thread = draft.thread.clone();
+        self.history.push(thread);
     }
 }
 
@@ -480,7 +538,15 @@ async fn serve(
             parts + "--part--\r\n",
         )
     } else {
-        let (status, answer) = gmail.lock().unwrap().answer(method, target, &body);
+        let (answer, held) = {
+            let mut gmail = gmail.lock().unwrap();
+            let held = gmail.hold(method, target);
+            (gmail.answer(method, target, &body), held)
+        };
+        if let Some(release) = held {
+            release.notified().await;
+        }
+        let (status, answer) = answer;
         (status, "application/json", answer.to_string())
     };
     let head = format!(
