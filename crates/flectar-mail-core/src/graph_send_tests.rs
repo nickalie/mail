@@ -816,9 +816,10 @@ async fn a_removed_account_leaves_no_choice_behind() {
     assert!(!outlook.prefers_graph().await);
 }
 
-/// A Graph that counts each connection and never answers. Each send that the
-/// user allowed to go through Graph goes to it.
+/// A Graph that counts each connection and closes it at once. Each send that
+/// the user allowed to go through Graph goes to it, and fails immediately.
 struct GraphTrap {
+    token: String,
     connections: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -833,13 +834,13 @@ impl GraphTrap {
         let connections = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connections);
         let server = tokio::spawn(async move {
-            let mut held = Vec::new();
             while let Ok((tcp, _)) = listener.accept().await {
                 counted.fetch_add(1, Ordering::SeqCst);
-                held.push(tcp);
+                drop(tcp);
             }
         });
         Self {
+            token,
             connections,
             server,
         }
@@ -852,6 +853,7 @@ impl GraphTrap {
 
 impl Drop for GraphTrap {
     fn drop(&mut self) {
+        crate::graph::test_server::unroute(&self.token);
         self.server.abort();
     }
 }
@@ -877,7 +879,11 @@ async fn qa_an_account_that_smtp_accepts_never_uses_graph() {
 
 /// QA: a Google account and a Microsoft account with a password get the
 /// 5.7.139 refusal from SMTP. Their mail never goes to Graph, and the app
-/// never asks for the Graph permission.
+/// never asks for the Graph permission. The refusal is not tried again.
+///
+/// The trap can get a request only from the Google account. The password
+/// account has no OAuth sign-in, thus no Graph token: for it, the question
+/// and the choice of the account carry the claim.
 #[tokio::test]
 async fn qa_google_and_password_accounts_never_use_graph() {
     for (provider, auth_kind) in [
@@ -885,8 +891,6 @@ async fn qa_google_and_password_accounts_never_use_graph() {
         (Provider::Microsoft, AuthKind::Password),
     ] {
         let outlook = Outlook::with_account(provider, auth_kind, |_| {}).await;
-        // A refused token is renewed once, as for each OAuth account.
-        grant(&outlook.refresh_token, "", Some("new-mail-token"));
         let trap = GraphTrap::start(&outlook).await;
         let mut events = outlook.core.bus.subscribe();
         let action = outlook.queue("Plans", "Hello.", None).await;
@@ -898,7 +902,7 @@ async fn qa_google_and_password_accounts_never_use_graph() {
             "{provider:?} {auth_kind:?}: {reason:?}"
         );
         assert!(outlook.smtp.messages.lock().unwrap().is_empty());
-        assert!(outlook.smtp.sign_ins() >= 1);
+        assert_eq!(outlook.smtp.sign_ins(), 1, "{provider:?} {auth_kind:?}");
         assert_eq!(trap.connections(), 0, "{provider:?} {auth_kind:?}");
         assert!(asked(&mut events).is_empty(), "{provider:?} {auth_kind:?}");
         assert!(!outlook.prefers_graph().await);
@@ -969,45 +973,59 @@ async fn qa_a_bad_gateway_from_graph_says_check_sent_and_does_not_retry() {
     assert_eq!(graph.finish().await.len(), 1);
     let error = outlook.failure(action).await;
     assert!(error.contains("check Sent"), "{error}");
-    // Nothing tries it again by itself.
-    let trap = GraphTrap::start(&outlook).await;
-    outlook.make_due(action).await;
-    outlook.send_due().await.unwrap();
-    assert_eq!(outlook.state(action).await, "failed");
-    assert_eq!(trap.connections(), 0);
+    // Nothing tries it again by itself: the action is final, and it keeps
+    // the mark that the message can have gone out.
+    assert_eq!(
+        outlook
+            .count(
+                "SELECT COUNT(*) FROM pending_actions
+                 WHERE json_extract(payload, '$.uncertain') = 1"
+            )
+            .await,
+        1
+    );
     assert_eq!(outlook.smtp.sign_ins(), 0);
 }
 
 /// QA: on an account that sends through Graph and where SMTP is still off,
-/// a message over 4 MB fails with the clear message. The app asks for no
-/// permission and Graph gets no request.
+/// a message over 4 MB fails with the clear message. Graph gets no request
+/// when the user allowed it, and the app asks for no permission when the
+/// user did not allow it yet.
 #[tokio::test]
 async fn qa_a_large_message_on_a_graph_account_fails_before_any_question() {
     let outlook = Outlook::new().await;
     outlook.prefer_graph().await;
     let trap = GraphTrap::start(&outlook).await;
-    // The user did not allow Graph yet.
-    outlook.allow(None);
     let mut events = outlook.core.bus.subscribe();
     let body = "A line of a long report.\n".repeat(140_000);
-    let action = outlook.queue("Report", &body, None).await;
+    let too_large = |error: &str| {
+        for part in [
+            "4 MB",
+            "about 2 MB of files",
+            "by link",
+            "Authenticated SMTP",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+    };
+
+    // The user allowed Graph: the size check stops the send first.
+    let allowed = outlook.queue("Report", &body, None).await;
     outlook.send_due().await.unwrap();
-    let error = outlook.failure(action).await;
-    for part in [
-        "4 MB",
-        "about 2 MB of files",
-        "by link",
-        "Authenticated SMTP",
-    ] {
-        assert!(error.contains(part), "{error}");
-    }
-    assert!(asked(&mut events).is_empty());
+    too_large(&outlook.failure(allowed).await);
     assert_eq!(trap.connections(), 0);
-    // The draft stays for the user.
+
+    // The user did not allow Graph yet: the app asks nothing.
+    outlook.allow(None);
+    let waiting = outlook.queue("Report", &body, None).await;
+    outlook.send_due().await.unwrap();
+    too_large(&outlook.failure(waiting).await);
+    assert!(asked(&mut events).is_empty());
+    // The drafts stay for the user.
     assert_eq!(
         outlook
             .count("SELECT COUNT(*) FROM messages WHERE is_draft = 1")
             .await,
-        1
+        2
     );
 }

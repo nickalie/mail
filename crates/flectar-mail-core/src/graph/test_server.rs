@@ -20,6 +20,11 @@ pub(crate) fn route(token: &str, origin: String) {
     endpoints().lock().unwrap().insert(token.to_owned(), origin);
 }
 
+/// From here on, a request with `token` has no route.
+pub(crate) fn unroute(token: &str) {
+    endpoints().lock().unwrap().remove(token);
+}
+
 type Grants = HashMap<(String, String), Option<String>>;
 
 /// The token each stand-in sign-in gets, by its refresh token and the scope,
@@ -176,7 +181,7 @@ impl MockGraph {
 
 impl Drop for MockGraph {
     fn drop(&mut self) {
-        endpoints().lock().unwrap().remove(&self.token);
+        unroute(&self.token);
         if let Some(task) = &self.task {
             task.abort();
         }
