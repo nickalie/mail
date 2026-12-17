@@ -286,18 +286,33 @@ impl Server<'_> {
         }
     }
 
-    /// Changes the fields of item `id` that `fields` holds. False when the
-    /// item is gone. Only Outlook changes items.
-    async fn update(&self, id: &str, fields: &Value) -> Result<bool> {
+    /// Changes the fields of item `id` that `fields` holds, and tells what
+    /// the server did. Only Outlook changes items.
+    async fn update(&self, id: &str, fields: &Value) -> Result<Updated> {
         let Self::Outlook(graph) = self else {
             return Err(CoreError::Other("Gmail filters can't change".into()));
         };
         match graph.update_rule(id, fields).await {
-            Ok(_) => Ok(true),
-            Err(CoreError::NotFound(_)) => Ok(false),
+            Ok(_) => Ok(Updated::Done),
+            Err(CoreError::NotFound(_)) => Ok(Updated::Gone),
+            // Outlook refuses the change. The next pass tries again, and the
+            // writes after this one go on.
+            Err(CoreError::Other(refused)) => {
+                tracing::warn!(%refused, "Outlook refused a change to an inbox rule");
+                Ok(Updated::Refused)
+            }
             Err(error) => Err(error),
         }
     }
+}
+
+/// What the server did with a change to an item.
+enum Updated {
+    Done,
+    /// The item is gone.
+    Gone,
+    /// The server refused the change, and the item stays as it was.
+    Refused,
 }
 
 /// Whether the rules of `backend`'s accounts sync with the server: Gmail
@@ -563,13 +578,13 @@ async fn write(
                     break;
                 }
                 done += 1;
-                let there = server.update(&server_id, &fields).await?;
+                let updated = server.update(&server_id, &fields).await?;
                 let at = state
                     .links
                     .iter()
                     .position(|link| link.rule_id == rule_id && link.server_id == server_id);
-                match (there, at) {
-                    (true, Some(at)) => {
+                match (updated, at) {
+                    (Updated::Done, Some(at)) => {
                         let link = &mut state.links[at];
                         if let Some(synced) = synced {
                             link.server = synced.form;
@@ -578,14 +593,23 @@ async fn write(
                         }
                         if let Some(sequence) = fields.get("sequence").and_then(Value::as_i64) {
                             link.sequence = Some(sequence);
+                            link.moving = None;
                         }
                         link.synced_at = now_ms();
                     }
                     // Gone from the server since the list. An edit here
                     // keeps the rule, which the next pass makes again; a
                     // move alone leaves the delete to the next pass.
-                    (false, Some(at)) if synced.is_some() => {
+                    (Updated::Gone, Some(at)) if synced.is_some() => {
                         state.links.remove(at);
+                    }
+                    // The link keeps what Outlook has, so the next pass
+                    // tries again. Until then, Outlook runs the old version.
+                    (Updated::Refused, _) if synced.is_some() => {
+                        here.push(RuleHere {
+                            rule_id,
+                            why: RuleHereWhy::Unsupported,
+                        });
                     }
                     _ => {}
                 }
@@ -617,10 +641,14 @@ async fn write(
                     Ok(made) => made,
                     Err(why) => {
                         here.push(RuleHere { rule_id, why });
+                        if side.edits_in_place() && !state.refused.contains(&rule_id) {
+                            state.refused.push(rule_id);
+                        }
                         save(ctx, account_id, state).await?;
                         continue;
                     }
                 };
+                state.refused.retain(|refused| *refused != rule_id);
                 let now = now_ms();
                 let sequence = item.get("sequence").and_then(Value::as_i64);
                 let replaced = match state.links.iter_mut().find(|link| link.rule_id == rule_id) {
@@ -631,6 +659,7 @@ async fn write(
                         link.local = local;
                         link.synced_at = now;
                         link.sequence = sequence;
+                        link.moving = None;
                         (old != made).then_some(old)
                     }
                     None => {
@@ -643,6 +672,7 @@ async fn write(
                             origin,
                             synced_at: now,
                             sequence,
+                            moving: None,
                         });
                         None
                     }

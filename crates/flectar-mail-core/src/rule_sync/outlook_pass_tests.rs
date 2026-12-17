@@ -28,20 +28,41 @@ struct Outlook {
     rules: Arc<Mutex<Vec<Value>>>,
     requests: Arc<Mutex<Vec<Request>>>,
     mode: Arc<AtomicU8>,
+    /// The ids of the rules whose changes, and the names of the new rules,
+    /// that it refuses with 400.
+    refused: Arc<Mutex<Vec<String>>>,
+    /// How many writes it does before it answers each write with 429.
+    writes_left: Arc<AtomicUsize>,
 }
 
 impl Outlook {
     async fn start() -> Self {
         let rules = Arc::new(Mutex::new(Vec::<Value>::new()));
         let mode = Arc::new(AtomicU8::new(WORKS));
+        let refused = Arc::new(Mutex::new(Vec::<String>::new()));
+        let writes_left = Arc::new(AtomicUsize::new(usize::MAX));
         let (kept, answer_mode) = (Arc::clone(&rules), Arc::clone(&mode));
+        let (refusing, left) = (Arc::clone(&refused), Arc::clone(&writes_left));
         let made = AtomicUsize::new(0);
         let (origin, requests) = server(move |(method, target, body)| {
+            let busy = (429, json!({ "error": { "message": "Too many requests" } }));
             match answer_mode.load(Ordering::SeqCst) {
                 REFUSES_TOKEN => return (401, json!({ "error": { "message": "Unauthorized" } })),
-                BUSY => return (429, json!({ "error": { "message": "Too many requests" } })),
+                BUSY => return busy,
                 _ => {}
             }
+            let write = || {
+                left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| match left {
+                    0 => None,
+                    usize::MAX => Some(usize::MAX),
+                    left => Some(left - 1),
+                })
+            };
+            if method != "GET" && write().is_err() {
+                return busy;
+            }
+            let refuse = |what: &Value| refusing.lock().unwrap().iter().any(|id| what == id);
+            let bad = (400, json!({ "error": { "message": "Bad request" } }));
             let mut rules = kept.lock().unwrap();
             let folders = |list: Value| (200, json!({ "value": list }));
             let id = target.strip_prefix(&format!("{RULES}/"));
@@ -49,6 +70,9 @@ impl Outlook {
                 ("GET", RULES) => (200, json!({ "value": *rules })),
                 ("POST", RULES) => {
                     let mut rule: Value = serde_json::from_str(body).unwrap();
+                    if refuse(&rule["displayName"]) {
+                        return bad;
+                    }
                     rule["id"] = json!(format!("R{}", made.fetch_add(1, Ordering::SeqCst)));
                     rule["hasError"] = json!(false);
                     rules.push(rule.clone());
@@ -56,6 +80,9 @@ impl Outlook {
                 }
                 ("PATCH", _) if id.is_some() => {
                     let fields: Value = serde_json::from_str(body).unwrap();
+                    if refuse(&json!(id.unwrap())) {
+                        return bad;
+                    }
                     let Some(rule) = rules.iter_mut().find(|rule| rule["id"] == id.unwrap()) else {
                         return (404, json!({ "error": { "message": "Not found" } }));
                     };
@@ -94,7 +121,23 @@ impl Outlook {
             rules,
             requests,
             mode,
+            refused,
+            writes_left,
         }
+    }
+
+    /// Refuses the changes to rule `id`, or a new rule with name `id`.
+    fn refuse(&self, id: &str) {
+        self.refused.lock().unwrap().push(id.into());
+    }
+
+    fn take_all(&self) {
+        self.refused.lock().unwrap().clear();
+    }
+
+    /// Does `count` more writes, then answers each write with 429.
+    fn writes(&self, count: usize) {
+        self.writes_left.store(count, Ordering::SeqCst);
     }
 
     fn rules(&self) -> Vec<Value> {
@@ -885,4 +928,288 @@ async fn with_the_sync_off_the_rules_go_to_outlook_one_way() {
     assert_eq!(outlook.count(), 0);
     assert_eq!(state(&core).await, None);
     assert!(log(&core).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_change_keeps_the_rule_here_and_the_other_writes_go_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    let mark =
+        |name: &str, address: &str| rule(name, vec![from(address)], vec![RuleAction::MarkRead]);
+    let a = put(&core, mark("A", "a@shop.example")).await;
+    let b = put(&core, mark("B", "b@shop.example")).await;
+    sync(&core).await;
+    let (a_item, b_item) = ("R0", "R1");
+    assert_eq!(link_of(&core, a.id).await.unwrap().server_id, a_item);
+    put(
+        &core,
+        MailRule {
+            name: "A2".into(),
+            ..a.clone()
+        },
+    )
+    .await;
+    put(
+        &core,
+        MailRule {
+            name: "B2".into(),
+            ..b
+        },
+    )
+    .await;
+    outlook.refuse(a_item);
+    let checked = sync(&core).await;
+    assert_eq!(checked.state, ServerRulesState::Runs);
+    assert_eq!(outlook.rule(a_item).unwrap()["displayName"], "A");
+    assert_eq!(outlook.rule(b_item).unwrap()["displayName"], "B2");
+    assert!(checked.here.contains(&RuleHere {
+        rule_id: a.id,
+        why: RuleHereWhy::Unsupported,
+    }));
+    // Once Outlook takes it, the edit goes.
+    outlook.take_all();
+    sync(&core).await;
+    assert_eq!(outlook.rule(a_item).unwrap()["displayName"], "A2");
+}
+
+#[tokio::test]
+async fn a_rename_of_a_one_way_rule_that_stops_goes_at_the_next_pass() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    outlook.add(json!({
+        "id": "L1",
+        "displayName": "Flectar Mail: Old",
+        "sequence": 1,
+        "isEnabled": true,
+        "conditions": { "fromAddresses": [{ "emailAddress": { "address": "old@shop.example" } }] },
+        "actions": { "markAsRead": true },
+    }));
+    core.db
+        .write(|conn| {
+            repo::server_rules::set_mirror(
+                conn,
+                1,
+                &Mirror {
+                    allowed: true,
+                    ids: vec!["L1".into()],
+                    ..Mirror::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    outlook.writes(0);
+    assert!(try_sync(&core).await.is_err());
+    let old = rules(&core).await.remove(0);
+    assert_eq!(old.name, "Old");
+    assert_eq!(
+        outlook.rule("L1").unwrap()["displayName"],
+        "Flectar Mail: Old"
+    );
+    outlook.writes(usize::MAX);
+    sync(&core).await;
+    assert_eq!(outlook.rule("L1").unwrap()["displayName"], "Old");
+    assert_eq!(get(&core, old.id).await.unwrap().name, "Old");
+}
+
+#[tokio::test]
+async fn a_one_way_rule_listed_after_its_twin_goes() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    let x = put(
+        &core,
+        rule(
+            "X",
+            vec![from("x@shop.example")],
+            vec![RuleAction::MarkRead],
+        ),
+    )
+    .await;
+    outlook.add(inbox_rule("U1", "X", 1, "x@shop.example"));
+    outlook.add(json!({
+        "id": "L1",
+        "displayName": "Flectar Mail: X",
+        "sequence": 2,
+        "isEnabled": true,
+        "conditions": { "fromAddresses": [{ "emailAddress": { "address": "x@shop.example" } }] },
+        "actions": { "markAsRead": true, "stopProcessingRules": true },
+    }));
+    core.db
+        .write(|conn| {
+            repo::server_rules::set_mirror(
+                conn,
+                1,
+                &Mirror {
+                    allowed: true,
+                    ids: vec!["L1".into()],
+                    ..Mirror::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    sync(&core).await;
+    assert_eq!(rules(&core).await.len(), 1);
+    assert_eq!(link_of(&core, x.id).await.unwrap().server_id, "U1");
+    assert_eq!(outlook.rule("L1"), None);
+}
+
+/// The ids of the rules here, in order.
+async fn order(core: &Core) -> Vec<i64> {
+    rules(core).await.into_iter().map(|rule| rule.id).collect()
+}
+
+/// The `sequence` of Outlook rule `id`.
+fn sequence(outlook: &Outlook, id: &str) -> i64 {
+    outlook.rule(id).unwrap()["sequence"].as_i64().unwrap()
+}
+
+/// Account 1 with rules A, B and C from Outlook, which runs them in this
+/// order.
+async fn a_b_c(directory: &tempfile::TempDir, outlook: &Outlook) -> (Core, [i64; 3]) {
+    let core = core(directory, outlook).await;
+    outlook.add(inbox_rule("A", "A", 1, "a@shop.example"));
+    outlook.add(inbox_rule("B", "B", 2, "b@shop.example"));
+    outlook.add(inbox_rule("C", "C", 3, "c@shop.example"));
+    sync(&core).await;
+    let ids = order(&core).await;
+    (core, [ids[0], ids[1], ids[2]])
+}
+
+#[tokio::test]
+async fn a_new_outlook_rule_keeps_its_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let (core, [a, b, c]) = a_b_c(&directory, &outlook).await;
+    // The user adds N on Outlook, before the others.
+    for (id, sequence) in [("A", 2), ("B", 3), ("C", 4)] {
+        outlook.change(id, |rule| rule["sequence"] = json!(sequence));
+    }
+    outlook.add(inbox_rule("N", "N", 1, "n@shop.example"));
+    let before = outlook.count();
+    sync(&core).await;
+    assert!(outlook.writes_since(before).is_empty());
+    let n = link_of_item(&core, "N").await;
+    assert_eq!(order(&core).await, vec![n, a, b, c]);
+}
+
+/// The rule of Outlook rule `id`.
+async fn link_of_item(core: &Core, id: &str) -> i64 {
+    let state = state(core).await.unwrap();
+    let link = state.links.iter().find(|link| link.server_id == id);
+    link.unwrap().rule_id
+}
+
+#[tokio::test]
+async fn a_move_that_stops_part_way_ends_at_the_next_pass() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let (core, y, x) = y_and_x(&directory, &outlook, [1, 2, 3]).await;
+    reorder(&core, vec![x, y]).await;
+    // Outlook takes the move of Y, and then it is busy.
+    outlook.writes(1);
+    assert!(try_sync(&core).await.is_err());
+    outlook.writes(usize::MAX);
+    sync(&core).await;
+    assert_eq!(
+        [
+            sequence(&outlook, "X"),
+            sequence(&outlook, "forward"),
+            sequence(&outlook, "Y")
+        ],
+        [1, 2, 3]
+    );
+    assert_eq!(order(&core).await, vec![x, y]);
+    assert!(
+        log(&core)
+            .await
+            .iter()
+            .all(|entry| !matches!(entry.event, Some(SyncEvent::MoveRefused { .. })))
+    );
+    let before = outlook.count();
+    sync(&core).await;
+    assert!(outlook.writes_since(before).is_empty());
+}
+
+#[tokio::test]
+async fn a_new_rule_that_outlook_refuses_moves_no_other_rule() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let (core, [a, b, c]) = a_b_c(&directory, &outlook).await;
+    let u = put(
+        &core,
+        rule(
+            "U",
+            vec![from("u@shop.example")],
+            vec![RuleAction::MarkRead],
+        ),
+    )
+    .await;
+    reorder(&core, vec![a, u.id, b, c]).await;
+    outlook.refuse("U");
+    let checked = sync(&core).await;
+    assert!(checked.here.contains(&RuleHere {
+        rule_id: u.id,
+        why: RuleHereWhy::Unsupported,
+    }));
+    let places = || {
+        [
+            sequence(&outlook, "A"),
+            sequence(&outlook, "B"),
+            sequence(&outlook, "C"),
+        ]
+    };
+    let was = places();
+    // The next pass tries again, and moves nothing.
+    let before = outlook.count();
+    sync(&core).await;
+    let writes = outlook.writes_since(before);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "POST");
+    assert_eq!(places(), was);
+    // Once Outlook takes it, it goes to its place there.
+    outlook.take_all();
+    sync(&core).await;
+    sync(&core).await;
+    let u_item = link_of(&core, u.id).await.unwrap().server_id;
+    let mut ids = ["A", u_item.as_str(), "B", "C"].map(|id| sequence(&outlook, id));
+    let wanted = ids;
+    ids.sort();
+    assert_eq!(ids, wanted);
+    assert_eq!(order(&core).await, vec![a, u.id, b, c]);
+}
+
+#[tokio::test]
+async fn when_both_orders_change_the_order_here_wins_also_after_a_stop() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let (core, [a, b, c]) = a_b_c(&directory, &outlook).await;
+    reorder(&core, vec![b, a, c]).await;
+    for (id, sequence) in [("B", 1), ("C", 2), ("A", 3)] {
+        outlook.change(id, |rule| rule["sequence"] = json!(sequence));
+    }
+    // Outlook is busy for the moves.
+    outlook.writes(0);
+    assert!(try_sync(&core).await.is_err());
+    outlook.writes(usize::MAX);
+    sync(&core).await;
+    assert_eq!(order(&core).await, vec![b, a, c]);
+    let places = ["B", "A", "C"].map(|id| sequence(&outlook, id));
+    assert!(places[0] < places[1] && places[1] < places[2]);
+    // The log keeps Outlook's order, and undo gives it back.
+    let newer = log(&core)
+        .await
+        .into_iter()
+        .filter(|entry| matches!(entry.event, Some(SyncEvent::OrderLocalNewer { .. })))
+        .collect::<Vec<_>>();
+    assert_eq!(newer.len(), 1);
+    assert!(
+        core.undo_agent_activity(newer[0].activity.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(order(&core).await, vec![b, c, a]);
 }

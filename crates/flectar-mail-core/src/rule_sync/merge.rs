@@ -159,6 +159,7 @@ fn link(
         origin,
         synced_at: now,
         sequence: None,
+        moving: None,
     }
 }
 
@@ -500,6 +501,7 @@ pub(super) fn plan(
         log(conn, agent, account_id, now, &event, Some(change))?;
         kept.push(Link {
             sequence: link.sequence,
+            moving: link.moving,
             ..self::link(
                 side,
                 &saved,
@@ -544,17 +546,19 @@ pub(super) fn plan(
         .filter(|rule| rule.account_id == Some(account_id))
         .collect::<Vec<_>>();
     let linked = |state: &State, id: i64| state.links.iter().any(|link| link.rule_id == id);
-    // The item of each rule that can have one and has no link. An Outlook
-    // rule that is off is an item that is off.
-    let mut free = Vec::new();
-    for rule in &account_rules {
-        if (rule.enabled || side.edits_in_place())
-            && !linked(&state, rule.id)
-            && let Ok(item) = side.render(rule)
-        {
-            free.push((rule.id, side.canonical(&item), item));
-        }
-    }
+    // The rules that can have an item, with it. An Outlook rule that is off
+    // is an item that is off.
+    let syncable = account_rules
+        .iter()
+        .filter(|rule| rule.enabled || side.edits_in_place())
+        .filter_map(|rule| Some((rule, side.render(rule).ok()?)))
+        .collect::<Vec<_>>();
+    // The item of each rule that can have one and has no link.
+    let mut free = syncable
+        .iter()
+        .filter(|(rule, _)| !linked(&state, rule.id))
+        .map(|(rule, item)| (rule.id, side.canonical(item), item.clone()))
+        .collect::<Vec<_>>();
     let (mut from_server, mut same, mut from_device) = (0, 0, 0);
     // The new names of the Outlook rules of the one-way push.
     let mut renames = Vec::new();
@@ -579,12 +583,12 @@ pub(super) fn plan(
             continue;
         }
         if made.contains(server_id) {
-            // The one-way push made it for a rule here that can sync now:
-            // the rule's own item takes its place.
+            // The one-way push made it for a rule here that can sync now,
+            // also one that this pass linked: the rule's own item takes its
+            // place.
             let mut from_rule = false;
-            for (rule_id, ..) in &free {
-                let rule = by_rule(conn, *rule_id)?;
-                if one_way_of(conn, side, account_id, &rule, &listed[at])? {
+            for (rule, _) in &syncable {
+                if one_way_of(conn, side, account_id, rule, &listed[at])? {
                     from_rule = true;
                     break;
                 }
@@ -596,19 +600,25 @@ pub(super) fn plan(
         }
         match side.parse(&listed[at]) {
             Ok(mut rule) => {
+                let there = side.digest(&rule);
                 // The one-way push named its Outlook rules with a prefix,
                 // which a synced rule doesn't need.
                 let renamed = made.contains(server_id) && unprefix(side, &mut rule);
                 let saved = repo::rules::save(conn, &rule, now)?;
                 changed = true;
-                state.links.push(link(
-                    side,
-                    &saved,
-                    server_id,
-                    canonical[at].clone(),
-                    Origin::Server,
-                    now,
-                ));
+                state.links.push(Link {
+                    // Until Outlook has the new name, the link keeps the
+                    // name there: a pass that can't write it tries again.
+                    rule: there,
+                    ..link(
+                        side,
+                        &saved,
+                        server_id,
+                        canonical[at].clone(),
+                        Origin::Server,
+                        now,
+                    )
+                });
                 if renamed && let Ok(fields) = side.render(&saved) {
                     renames.push(Write::Update {
                         rule_id: saved.id,
@@ -937,6 +947,7 @@ fn adopt(state: &mut State, pending: &Value, listed: &[Value], canonical: &[Valu
             origin,
             synced_at: now,
             sequence: None,
+            moving: None,
         }),
     }
 }
@@ -1084,13 +1095,18 @@ fn rearranged(global: &[i64], group: &HashSet<i64>, wanted: &[i64]) -> Vec<i64> 
 /// doesn't move, such as read-only rules, which keep their `sequence`.
 ///
 /// The order is compared three ways, with the `sequence` of each link when
-/// the two sides last agreed. A move here goes to Outlook as new `sequence`
-/// values of the synced rules alone, added to `writes`, and new rules get
-/// theirs. A move on Outlook moves the rules here, inside the places that
-/// they have now. When both moved, the move here wins, and the log keeps
-/// Outlook's order, with undo. A move here that needs a read-only rule to
-/// move goes back to Outlook's order, with a log entry: the next pass then
-/// has nothing to move. Gives whether the rules here changed.
+/// the two sides last agreed. A rule without one, as one that the pass just
+/// took from Outlook, first takes its place here from Outlook. A move here
+/// goes to Outlook as new `sequence` values of the synced rules alone, added
+/// to `writes`, and new rules get theirs. Until Outlook has the new place of
+/// a rule, its link keeps that place, and the compare uses it, so a pass that
+/// stops part way doesn't change the plan. A move on Outlook moves the rules
+/// here, inside the places that they have now. When both moved, the move
+/// here wins, and the log keeps Outlook's order, with undo. A move here that
+/// needs a read-only rule to move goes back to Outlook's order, with a log
+/// entry: the next pass then has nothing to move. A rule whose new Outlook
+/// rule Outlook refused goes after all the others, and moves no other rule,
+/// until Outlook takes it. Gives whether the rules here changed.
 #[allow(clippy::too_many_arguments)]
 fn arrange(
     conn: &Connection,
@@ -1102,7 +1118,33 @@ fn arrange(
     listed: &[Value],
     writes: &mut Vec<Write>,
 ) -> Result<bool> {
-    let sequence_of = |at: usize| listed[at].get("sequence").and_then(Value::as_i64);
+    let index = listed
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| Some((id_of(item)?, at)))
+        .collect::<HashMap<_, _>>();
+    // The synced rule of each item, with the places that its link keeps.
+    let rule_at = state
+        .links
+        .iter()
+        .filter_map(|link| {
+            let at = *index.get(link.server_id.as_str())?;
+            Some((at, (link.rule_id, link.sequence, link.moving)))
+        })
+        .collect::<HashMap<_, _>>();
+    // Where Outlook has each item.
+    let real = |at: usize| {
+        listed[at]
+            .get("sequence")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    };
+    // Where each item is for the compare: the new place of a move that is
+    // not done yet, while Outlook still has the rule where it was.
+    let spot = |at: usize| match rule_at.get(&at) {
+        Some(&(_, Some(was), Some(to))) if was == real(at) => to,
+        _ => real(at),
+    };
     // The items that stay, in the order that Outlook runs them.
     let mut running = listed
         .iter()
@@ -1110,60 +1152,76 @@ fn arrange(
         .filter(|(_, item)| id_of(item).is_some_and(|id| !state.doomed.iter().any(|d| d == id)))
         .map(|(at, _)| at)
         .collect::<Vec<_>>();
-    running.sort_by_key(|at| (sequence_of(*at).unwrap_or(0), *at));
-    let index = listed
-        .iter()
-        .enumerate()
-        .filter_map(|(at, item)| Some((id_of(item)?, at)))
-        .collect::<HashMap<_, _>>();
-    // The synced rule of each item, and where each is now.
-    let rule_at = state
-        .links
-        .iter()
-        .filter_map(|link| Some((*index.get(link.server_id.as_str())?, link.rule_id)))
-        .collect::<HashMap<_, _>>();
+    running.sort_by_key(|at| (spot(*at), *at));
     let current = rule_at
         .iter()
-        .map(|(at, id)| (*id, sequence_of(*at).unwrap_or(0)))
+        .map(|(at, (id, ..))| (*id, spot(*at)))
+        .collect::<HashMap<_, _>>();
+    let there = rule_at
+        .iter()
+        .map(|(at, (id, ..))| (*id, real(*at)))
         .collect::<HashMap<_, _>>();
     let server_order = running
         .iter()
-        .filter_map(|at| rule_at.get(at).copied())
+        .filter_map(|at| rule_at.get(at).map(|(id, ..)| *id))
         .collect::<Vec<_>>();
-    let base_of = |id: i64| {
-        state
-            .links
-            .iter()
-            .find(|link| link.rule_id == id)
-            .and_then(|link| link.sequence)
-            .unwrap_or(current[&id])
-    };
-    let mut base_order = server_order.clone();
+    // The place of each rule when the two sides last agreed, if they did.
+    let base = rule_at
+        .values()
+        .filter_map(|(id, sequence, moving)| Some((*id, moving.or(*sequence)?)))
+        .collect::<HashMap<_, _>>();
+    let agreed = base.keys().copied().collect::<HashSet<_>>();
+    let mut base_order = server_order
+        .iter()
+        .copied()
+        .filter(|id| agreed.contains(id))
+        .collect::<Vec<_>>();
     // Stable, so that a tie keeps Outlook's order.
-    base_order.sort_by_key(|id| base_of(*id));
-    let new = writes
+    base_order.sort_by_key(|id| base[id]);
+    let base_order = rearranged(&server_order, &agreed, &base_order);
+    let synced = current.keys().copied().collect::<HashSet<_>>();
+    let mut global = order(conn)?;
+    let mut changed = false;
+    // The rules without an agreed place go where Outlook runs them, and the
+    // others keep their order here.
+    let agreed_here = global
+        .iter()
+        .copied()
+        .filter(|id| agreed.contains(id))
+        .collect::<Vec<_>>();
+    let placed = rearranged(
+        &global,
+        &synced,
+        &rearranged(&server_order, &agreed, &agreed_here),
+    );
+    if placed != global {
+        repo::rules::reorder(conn, &placed)?;
+        changed = true;
+        global = placed;
+    }
+    let creates = writes
         .iter()
         .filter_map(|write| match write {
             Write::Create { rule_id, .. } => Some(*rule_id),
             _ => None,
         })
         .collect::<HashSet<_>>();
-    let global = order(conn)?;
+    state.refused.retain(|id| creates.contains(id));
+    let new = creates
+        .into_iter()
+        .filter(|id| !state.refused.contains(id))
+        .collect::<HashSet<_>>();
     let local_order = global
         .iter()
         .copied()
-        .filter(|id| current.contains_key(id))
+        .filter(|id| synced.contains(id))
         .collect::<Vec<_>>();
     let new_order = global
         .iter()
         .copied()
         .filter(|id| new.contains(id))
         .collect::<Vec<_>>();
-    let group = current
-        .keys()
-        .copied()
-        .chain(new.iter().copied())
-        .collect::<HashSet<_>>();
+    let group = synced.union(&new).copied().collect::<HashSet<_>>();
     // Outlook's order, with the new rules at the end.
     let outlook_order = server_order
         .iter()
@@ -1177,19 +1235,17 @@ fn arrange(
         .collect::<Vec<_>>();
     let server_moved = server_order != base_order;
     let local_moved = local_order != base_order && local_order != server_order;
-    let mut changed = false;
+    // After all the items: the place of a rule that has none yet.
+    let last = running.iter().map(|at| spot(*at)).max().unwrap_or(0);
 
     let mut refused = None;
     if local_moved || (!server_moved && wanted != outlook_order) {
         let mut fill = wanted.iter().copied();
         let mut slots = running
             .iter()
-            .map(|at| {
-                let sequence = sequence_of(*at).unwrap_or(0);
-                match rule_at.get(at) {
-                    Some(_) => Slot::Rule(fill.next().unwrap_or_default(), Some(sequence)),
-                    None => Slot::Fixed(sequence, *at),
-                }
+            .map(|at| match rule_at.get(at) {
+                Some(_) => Slot::Rule(fill.next().unwrap_or_default(), Some(spot(*at))),
+                None => Slot::Fixed(real(*at), *at),
             })
             .collect::<Vec<_>>();
         slots.extend(fill.map(|id| Slot::Rule(id, None)));
@@ -1206,24 +1262,15 @@ fn arrange(
                     };
                     log(conn, agent, account_id, now, &event, Some(change))?;
                 }
-                place(state, writes, &current, &sequences);
-                return Ok(false);
+                place(state, writes, &there, &sequences, last);
+                return Ok(changed);
             }
             Err(at) => refused = Some(at),
         }
     }
 
-    // Outlook's order holds: new rules go after all the others there.
-    let last = running
-        .iter()
-        .filter_map(|at| sequence_of(*at))
-        .max()
-        .unwrap_or(0);
-    let mut sequences = current.clone();
-    for (count, id) in new_order.iter().enumerate() {
-        sequences.insert(*id, last + 1 + count as i64);
-    }
-    place(state, writes, &current, &sequences);
+    // Outlook's order holds.
+    place(state, writes, &there, &current, last);
     let after = rearranged(&global, &group, &outlook_order);
     if after != global {
         repo::rules::reorder(conn, &after)?;
@@ -1253,30 +1300,36 @@ fn arrange(
 }
 
 /// Gives each rule the `sequence` of `sequences`: a new rule in its item,
-/// a synced rule whose `sequence` is `current` in its link, and the others
-/// as a change in `writes`, which keeps it in the link once it is done.
+/// or a place after `last` and the others when it has none there, and a
+/// synced rule, which Outlook has at `there`, as a change in `writes` when
+/// it must move. The link of a rule keeps what Outlook has now, and the move
+/// until it is done.
 fn place(
     state: &mut State,
     writes: &mut Vec<Write>,
-    current: &HashMap<i64, i64>,
+    there: &HashMap<i64, i64>,
     sequences: &HashMap<i64, i64>,
+    last: i64,
 ) {
-    let mut moves = Vec::new();
+    let mut last = sequences.values().copied().fold(last, i64::max);
     for write in writes.iter_mut() {
-        if let Write::Create { rule_id, item, .. } = write
-            && let Some(sequence) = sequences.get(rule_id)
-        {
+        if let Write::Create { rule_id, item, .. } = write {
+            let sequence = sequences.get(rule_id).copied().unwrap_or_else(|| {
+                last += 1;
+                last
+            });
             item["sequence"] = json!(sequence);
         }
     }
+    let mut moves = Vec::new();
     for link in &mut state.links {
-        let (Some(&now), Some(&wanted)) =
-            (current.get(&link.rule_id), sequences.get(&link.rule_id))
+        let (Some(&now), Some(&wanted)) = (there.get(&link.rule_id), sequences.get(&link.rule_id))
         else {
             continue;
         };
+        link.sequence = Some(now);
+        link.moving = (now != wanted).then_some(wanted);
         if now == wanted {
-            link.sequence = Some(now);
             continue;
         }
         let update = writes.iter_mut().find_map(|write| match write {

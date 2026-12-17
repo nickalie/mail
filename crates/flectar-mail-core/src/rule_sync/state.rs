@@ -76,6 +76,11 @@ pub struct Link {
     /// for an order not agreed yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<i64>,
+    /// The place that a move of the app gives the Outlook rule, until
+    /// Outlook has it. A pass that stops before all the moves of an order
+    /// are done leaves the rest here, and the next pass completes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<i64>,
 }
 
 /// A server item that rules can't express. The server keeps running it,
@@ -115,6 +120,11 @@ pub struct State {
     /// deleted rules, and those that a new item replaced.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doomed: Vec<String>,
+    /// The rules whose new Outlook rule Outlook refused at the last try.
+    /// They have no place in the order until Outlook takes them, so that
+    /// their place doesn't move the other rules at each pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<i64>,
 }
 
 impl State {
@@ -129,6 +139,7 @@ impl State {
             read_only: Vec::new(),
             pending: None,
             doomed: Vec::new(),
+            refused: Vec::new(),
         }
     }
 }
