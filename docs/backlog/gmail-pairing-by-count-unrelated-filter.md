@@ -1,6 +1,6 @@
 ---
 worth: maybe
-where: crates/flectar-mail-core/src/rule_sync/merge.rs:136
+where: crates/flectar-mail-core/src/rule_sync/merge.rs:138
 added: 2026-12-17
 ---
 # Gmail pairing M3 by count can link a synced rule to an unrelated filter

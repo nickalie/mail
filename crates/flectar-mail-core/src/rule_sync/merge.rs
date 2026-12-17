@@ -203,11 +203,16 @@ pub(super) fn plan(
         .iter()
         .map(|rule| (rule.id, rule))
         .collect::<HashMap<_, _>>();
-    let synced = |link: &Link| {
+    // The rule of `link`, while it is in the account.
+    let rule_of = |link: &Link| {
         by_id
             .get(&link.rule_id)
-            .is_some_and(|rule| rule.account_id == Some(account_id))
+            .copied()
+            .filter(|rule| rule.account_id == Some(account_id))
     };
+    // Whether `rule` keeps its link and filter: Gmail filters can't be off,
+    // and Gmail must run the rule. Else its filter goes from Gmail.
+    let syncs = |rule: &MailRule| rule.enabled && gmail::render(rule, &context).is_ok();
 
     // A write cut short may have made the filter it was making.
     if let Some(pending) = state.pending.take() {
@@ -246,18 +251,12 @@ pub(super) fn plan(
             .iter()
             .map(|at| canonical[*at].clone())
             .collect::<Vec<_>>();
-        // A pairing by count is safe only when the pass keeps the link: its
-        // rule is in the account, on, and Gmail can run it. Otherwise the
-        // pass deletes the paired filter, which can be an unrelated one, so
-        // such a link pairs only by the same criteria or action.
-        let keeps = |link: &Link| {
-            by_id.get(&link.rule_id).is_some_and(|rule| {
-                rule.account_id == Some(account_id)
-                    && rule.enabled
-                    && gmail::render(rule, &context).is_ok()
-            })
-        };
-        let by_count = gone.iter().all(|at| keeps(&state.links[*at]));
+        // A pairing by count is a guess, which must not make the pass
+        // delete an unrelated filter: a link whose filter goes pairs only by
+        // the same criteria or action.
+        let by_count = gone
+            .iter()
+            .all(|at| rule_of(&state.links[*at]).is_some_and(syncs));
         for (g, n) in pairs(&bases, &new, by_count) {
             paired.insert(gone[g], unknown[n]);
         }
@@ -276,7 +275,7 @@ pub(super) fn plan(
             .copied()
             .or_else(|| paired.get(&at).copied());
         let server_changed = server.is_some_and(|server| canonical[server] != link.server);
-        let rule = by_id.get(&link.rule_id).copied().filter(|_| synced(&link));
+        let rule = rule_of(&link);
         let local_changed = rule.is_some_and(|rule| gmail::digest(rule) != link.rule);
         let newer_here =
             rule.is_some_and(|rule| updated.get(&rule.id).copied().unwrap_or(0) > last_ok_at);
@@ -292,9 +291,7 @@ pub(super) fn plan(
                         // express. The app never deletes or replaces such a
                         // filter (2.3): it stays on Gmail as it is, read-only,
                         // and the link goes.
-                        let synced = rule
-                            .filter(|rule| rule.enabled && gmail::render(rule, &context).is_ok());
-                        if let Some(rule) = synced {
+                        if let Some(rule) = rule.filter(|rule| syncs(rule)) {
                             if local_changed && newer_here {
                                 // The edit here gets a filter of its own.
                                 let event = SyncEvent::LocalNewer {
@@ -327,52 +324,51 @@ pub(super) fn plan(
                 after: rule.clone(),
             })
         };
-        let Some(rule) = rule else {
-            // Deleted on this device, or moved to another account.
-            if let Some(server) = server {
-                if let Some(theirs) = theirs.clone()
-                    && !by_id.contains_key(&link.rule_id)
-                {
-                    // The delete wins, as the user's newest act here.
-                    let event = SyncEvent::ChangedThenDeleted {
-                        name: theirs.name.clone(),
-                    };
-                    let change = RuleChange::Deleted {
-                        rule: theirs,
-                        order: order(conn)?,
-                    };
-                    log(conn, account_id, now, &event, Some(change))?;
+        let Some(rule) = rule.filter(|rule| syncs(rule)) else {
+            // The act here wins, as the user's newest: the filter goes, and
+            // Gmail's edit goes to the log, with undo.
+            let Some(server) = server else {
+                continue;
+            };
+            match rule {
+                // Deleted on this device. A rule moved to another account
+                // keeps no log here.
+                None => {
+                    if let Some(theirs) = theirs.clone()
+                        && !by_id.contains_key(&link.rule_id)
+                    {
+                        let event = SyncEvent::ChangedThenDeleted {
+                            name: theirs.name.clone(),
+                        };
+                        let change = RuleChange::Deleted {
+                            rule: theirs,
+                            order: order(conn)?,
+                        };
+                        log(conn, account_id, now, &event, Some(change))?;
+                    }
                 }
-                doom(&mut state, &listed[server]);
+                Some(rule) if !rule.enabled => {
+                    if let Some(change) = undo(rule) {
+                        let event = SyncEvent::LocalNewer {
+                            name: rule.name.clone(),
+                        };
+                        log(conn, account_id, now, &event, Some(change))?;
+                    }
+                }
+                // An edit made the rule one that Gmail can't run.
+                Some(rule) => {
+                    if let Err(why) = gmail::render(rule, &context) {
+                        let event = SyncEvent::Removed {
+                            name: rule.name.clone(),
+                            why,
+                        };
+                        log(conn, account_id, now, &event, undo(rule))?;
+                    }
+                }
             }
+            doom(&mut state, &listed[server]);
             continue;
         };
-        if !rule.enabled {
-            // Gmail filters can't be off. The turn-off wins, as the user's
-            // newest act here.
-            if let Some(server) = server {
-                if let Some(change) = undo(rule) {
-                    let event = SyncEvent::LocalNewer {
-                        name: rule.name.clone(),
-                    };
-                    log(conn, account_id, now, &event, Some(change))?;
-                }
-                doom(&mut state, &listed[server]);
-            }
-            continue;
-        }
-        if let Err(why) = gmail::render(rule, &context) {
-            // An edit made the rule one that Gmail can't run.
-            if let Some(server) = server {
-                doom(&mut state, &listed[server]);
-                let event = SyncEvent::Removed {
-                    name: rule.name.clone(),
-                    why,
-                };
-                log(conn, account_id, now, &event, undo(rule))?;
-            }
-            continue;
-        }
         let Some(server) = server else {
             if local_changed && newer_here {
                 // The edit here keeps the rule, which goes to Gmail again.

@@ -1,6 +1,6 @@
 ---
 worth: maybe
-where: crates/flectar-mail-core/src/rule_sync/merge.rs:290
+where: crates/flectar-mail-core/src/rule_sync/merge.rs:289
 added: 2026-12-17
 ---
 # A Gmail edit that adds a label this device doesn't know yet makes the filter read-only

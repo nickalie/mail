@@ -1311,51 +1311,31 @@ async fn a_delete_here_wins_over_a_gmail_edit_until_undo() {
 }
 
 #[tokio::test]
-async fn a_deleted_rule_doesnt_pair_with_an_unrelated_filter() {
-    let directory = tempfile::tempdir().unwrap();
-    let gmail = Gmail::start().await;
-    let (core, a, _) = merged(&directory, &gmail).await;
-    // The delete here doesn't reach Gmail, and Gmail loses A's filter and
-    // gets another.
-    core.db
-        .write(move |conn| repo::rules::delete(conn, a.id))
-        .await
-        .unwrap();
-    gmail.remove("F0");
-    let other = filter(
-        "other",
-        json!({ "subject": "Receipt" }),
-        json!({ "addLabelIds": ["STARRED"] }),
-    );
-    gmail.add(other);
-    sync(&core).await;
-    assert!(gmail.ids().contains(&"other".to_owned()));
-    assert_eq!(
-        log(&core).await[0].event,
-        Some(SyncEvent::Added {
-            name: "Subject “Receipt”".into()
-        })
-    );
-}
-
-#[tokio::test]
-async fn a_rule_turned_off_or_changed_here_doesnt_pair_with_an_unrelated_filter() {
-    for off in [true, false] {
+async fn a_rule_whose_filter_goes_doesnt_pair_with_an_unrelated_filter() {
+    for case in ["deleted", "off", "can't run"] {
         let directory = tempfile::tempdir().unwrap();
         let gmail = Gmail::start().await;
         let (core, a, _) = merged(&directory, &gmail).await;
-        // Turned off, or changed into one that Gmail can't run, here; and
-        // Gmail loses A's filter and gets another.
-        let changed = MailRule {
-            enabled: !off,
-            conditions: if off {
-                a.conditions.clone()
-            } else {
-                vec![condition(RuleField::Header, RuleOp::Contains, "x")]
-            },
-            ..a.clone()
-        };
-        put(&core, changed).await;
+        // A change here that doesn't reach Gmail, and Gmail loses A's filter
+        // and gets another.
+        if case == "deleted" {
+            core.db
+                .write(move |conn| repo::rules::delete(conn, a.id))
+                .await
+                .unwrap();
+        } else {
+            let off = case == "off";
+            let changed = MailRule {
+                enabled: !off,
+                conditions: if off {
+                    a.conditions.clone()
+                } else {
+                    vec![condition(RuleField::Header, RuleOp::Contains, "x")]
+                },
+                ..a.clone()
+            };
+            put(&core, changed).await;
+        }
         gmail.remove("F0");
         gmail.add(filter(
             "other",
@@ -1363,13 +1343,13 @@ async fn a_rule_turned_off_or_changed_here_doesnt_pair_with_an_unrelated_filter(
             json!({ "addLabelIds": ["STARRED"] }),
         ));
         sync(&core).await;
-        assert!(gmail.ids().contains(&"other".to_owned()), "off: {off}");
+        assert!(gmail.ids().contains(&"other".to_owned()), "{case}");
         assert_eq!(
             log(&core).await[0].event,
             Some(SyncEvent::Added {
                 name: "Subject “Receipt”".into()
             }),
-            "off: {off}"
+            "{case}"
         );
     }
 }

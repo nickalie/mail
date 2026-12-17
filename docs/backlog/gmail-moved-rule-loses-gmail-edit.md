@@ -1,6 +1,6 @@
 ---
 worth: maybe
-where: crates/flectar-mail-core/src/rule_sync/merge.rs:334
+where: crates/flectar-mail-core/src/rule_sync/merge.rs:338
 added: 2026-12-17
 ---
 # A rule moved to another account deletes a Gmail edit of its filter with no log entry
