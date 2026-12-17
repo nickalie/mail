@@ -434,6 +434,7 @@ msgstr ""
 #: ui/ai.slint
 #: ui/components/account-mail-preferences.slint
 #: ui/components/composer-actions.slint
+#: ui/components/composer-controls.slint
 #: ui/device-sync.slint
 #: ui/dialogs/settings-dialog.slint
 #: ui/link-services.slint
@@ -443,6 +444,7 @@ msgid "Remove"
 msgstr ""
 
 #: ui/ai.slint
+#: ui/components/composer-controls.slint
 #: ui/translation.slint
 msgid "Remove {}"
 msgstr ""
@@ -1088,8 +1090,10 @@ msgstr ""
 
 #: ui/app.slint
 #: ui/components/profile-switcher.slint
+#: ui/components/sidebar.slint
 #: ui/dialogs/move-dialog.slint
 #: ui/dialogs/settings-dialog.slint
+#: ui/views/contacts-view.slint
 #: ui/views/files-view.slint
 msgid "All accounts"
 msgstr ""
@@ -1561,6 +1565,10 @@ msgstr ""
 
 #: ui/app.slint
 msgid "Could not save the corners: {}"
+msgstr ""
+
+#: ui/app.slint
+msgid "Could not save the look: {}"
 msgstr ""
 
 #: ui/app.slint
@@ -2479,6 +2487,7 @@ msgid "Choose a calendar before saving."
 msgstr ""
 
 #: ui/app.slint
+#: ui/components/composer-controls.slint
 msgid "“{}” is not an email address."
 msgstr ""
 
@@ -3971,6 +3980,39 @@ msgid "Global Labels (local only)"
 msgstr ""
 
 #: ui/app.slint
+#: ui/components/tab-overview.slint
+#: ui/components/workspace-navigation.slint
+#: ui/dialogs/settings-dialog.slint
+msgid "Mail"
+msgstr ""
+
+#: ui/app.slint
+#: ui/components/tab-overview.slint
+#: ui/components/workspace-navigation.slint
+#: ui/dialogs/settings-dialog.slint
+#: ui/views/files-view.slint
+msgid "Files"
+msgstr ""
+
+#: ui/app.slint
+#: ui/components/tab-overview.slint
+#: ui/components/workspace-navigation.slint
+#: ui/dialogs/settings-dialog.slint
+#: ui/views/contacts-view.slint
+msgid "Contacts"
+msgstr ""
+
+#: ui/app.slint
+#: ui/auto-replies.slint
+#: ui/components/sidebar-controls.slint
+#: ui/components/tab-overview.slint
+#: ui/components/workspace-navigation.slint
+#: ui/dialogs/settings-dialog.slint
+#: ui/translation.slint
+msgid "Settings"
+msgstr ""
+
+#: ui/app.slint
 msgid "Drop to start a new message"
 msgstr ""
 
@@ -4198,14 +4240,6 @@ msgstr ""
 msgid "Turn off"
 msgstr ""
 
-#: ui/auto-replies.slint
-#: ui/components/sidebar-controls.slint
-#: ui/components/tab-overview.slint
-#: ui/components/workspace-navigation.slint
-#: ui/translation.slint
-msgid "Settings"
-msgstr ""
-
 #: ui/components/account-calendars.slint
 msgid "Reconnect calendar"
 msgstr ""
@@ -4274,6 +4308,7 @@ msgid "Connect Outlook calendar"
 msgstr ""
 
 #: ui/components/account-calendars.slint
+#: ui/components/calendar.slint
 msgid "Calendars"
 msgstr ""
 
@@ -6200,6 +6235,10 @@ msgstr ""
 msgid "Keep"
 msgstr ""
 
+#: ui/components/composer-controls.slint
+msgid "Edit address"
+msgstr ""
+
 #: ui/components/composer-fields.slint
 #: ui/dialogs/settings-dialog.slint
 #: ui/views/mail-reading-pane.slint
@@ -6278,7 +6317,9 @@ msgid "To"
 msgstr ""
 
 #: ui/components/composer-fields.slint
-msgid "name@example.com · separate with commas"
+#: ui/dialogs/settings-dialog.slint
+#: ui/shared-mailboxes.slint
+msgid "name@example.com"
 msgstr ""
 
 #: ui/components/composer-fields.slint
@@ -7860,6 +7901,14 @@ msgid "ACCOUNTS"
 msgstr ""
 
 #: ui/components/sidebar.slint
+#: ui/dialogs/settings-dialog.slint
+#: ui/network.slint
+#: ui/views/contacts-view.slint
+#: ui/views/files-view.slint
+msgid "Accounts"
+msgstr ""
+
+#: ui/components/sidebar.slint
 #: ui/views/contacts-view.slint
 #: ui/views/files-view.slint
 msgid "Add account"
@@ -7909,26 +7958,6 @@ msgid "{n} tab open"
 msgid_plural "{n} tabs open"
 msgstr[0] ""
 msgstr[1] ""
-
-#: ui/components/tab-overview.slint
-#: ui/components/workspace-navigation.slint
-#: ui/dialogs/settings-dialog.slint
-#: ui/views/files-view.slint
-msgid "Files"
-msgstr ""
-
-#: ui/components/tab-overview.slint
-#: ui/components/workspace-navigation.slint
-#: ui/dialogs/settings-dialog.slint
-#: ui/views/contacts-view.slint
-msgid "Contacts"
-msgstr ""
-
-#: ui/components/tab-overview.slint
-#: ui/components/workspace-navigation.slint
-#: ui/dialogs/settings-dialog.slint
-msgid "Mail"
-msgstr ""
 
 #: ui/components/tab-overview.slint
 #: ui/components/workspace-navigation.slint
@@ -10608,6 +10637,11 @@ msgstr ""
 msgid "Message appearance"
 msgstr ""
 
+#. A setting's name: the design the app is drawn in.
+#: ui/dialogs/settings-dialog.slint
+msgid "Look"
+msgstr ""
+
 #: ui/dialogs/settings-dialog.slint
 msgid "Interface"
 msgstr ""
@@ -10967,11 +11001,6 @@ msgid "General"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
-#: ui/network.slint
-msgid "Accounts"
-msgstr ""
-
-#: ui/dialogs/settings-dialog.slint
 msgid "Rules"
 msgstr ""
 
@@ -11013,6 +11042,12 @@ msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
 msgid "Manage appearance, privacy, and synchronization."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid ""
+"Omarchy shows the colors of the system's theme, with square corners and "
+"sidebar icons of one color."
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
@@ -12519,11 +12554,6 @@ msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
 msgid "Uses separate IMAP and SMTP servers for mail sync and sending."
-msgstr ""
-
-#: ui/dialogs/settings-dialog.slint
-#: ui/shared-mailboxes.slint
-msgid "name@example.com"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
@@ -14480,6 +14510,14 @@ msgid "Earlier"
 msgstr ""
 
 #: ui/views/mail-list-pane.slint
+msgid "Unread"
+msgstr ""
+
+#: ui/views/mail-list-pane.slint
+msgid "Has attachments"
+msgstr ""
+
+#: ui/views/mail-list-pane.slint
 msgid "Show folders"
 msgstr ""
 
@@ -14489,14 +14527,6 @@ msgstr ""
 
 #: ui/views/mail-list-pane.slint
 msgid "An account can't check mail"
-msgstr ""
-
-#: ui/views/mail-list-pane.slint
-msgid "Unread"
-msgstr ""
-
-#: ui/views/mail-list-pane.slint
-msgid "Has attachments"
 msgstr ""
 
 #: ui/views/mail-list-pane.slint
