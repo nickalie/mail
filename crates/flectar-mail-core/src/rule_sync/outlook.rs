@@ -521,18 +521,15 @@ pub fn parse(item: &Value, context: &Context) -> std::result::Result<MailRule, R
 }
 
 /// What the editor tells under `condition` of a rule that syncs with
-/// Outlook, where Outlook matches a little differently.
+/// Outlook, where Outlook matches a little differently. Nothing for a
+/// condition that Outlook can't test: such a rule runs only on this device.
 pub fn note(condition: &RuleCondition) -> Option<SyncNote> {
-    match (condition.field, condition.op) {
-        // Outlook compares whole addresses as the rule does, and it can't do
-        // the other comparisons: such a rule runs only on this device.
-        (_, RuleOp::Matches | RuleOp::StartsWith | RuleOp::EndsWith | RuleOp::Is) => None,
-        (RuleField::From | RuleField::ToOrCc | RuleField::Subject | RuleField::Body, _) => {
-            Some(SyncNote::Differently)
-        }
-        (RuleField::Attachments, _) => Some(SyncNote::Attachments),
-        (RuleField::Size, _) => Some(SyncNote::Size),
-        _ => None,
+    match predicate(condition).ok()? {
+        // Outlook compares whole addresses as the rule does.
+        Predicate::List(name, _) if ADDRESSES.contains(&name) => None,
+        Predicate::List(..) => Some(SyncNote::Differently),
+        Predicate::Attachments => Some(SyncNote::Attachments),
+        Predicate::Size(..) => Some(SyncNote::Size),
     }
 }
 

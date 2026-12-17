@@ -351,11 +351,11 @@ export component RuleEditor inherits Rectangle {
     drop-shadow-color: #00000055;
     clip: true;
     out property <length> content-height: content.preferred-height;
-    // The delete question takes the focus. When it closes and the editor
-    // stays, the editor gets the focus back, thus Escape closes it.
-    private property <bool> delete-open: MailRules.delete-open;
-    changed delete-open => {
-        if !root.delete-open && MailRules.editing {
+    // A question over the editor takes the focus, and the editor takes it
+    // back for Escape to keep working.
+    private property <bool> question-open: MailRules.delete-open || MailRules.run-open;
+    changed question-open => {
+        if !root.question-open && MailRules.editing {
             editor-keys.focus();
         }
     }

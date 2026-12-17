@@ -766,20 +766,16 @@ pub fn name(rule: &MailRule) -> String {
 }
 
 /// What the editor tells under `condition` of a rule that syncs with
-/// Gmail, where Gmail matches a little differently. A comparison that
-/// Gmail can't do gets no note, as the rule then runs only on this device.
-/// The editor does not give the value, thus "is" on To or Cc keeps the Bcc
-/// note: it syncs for a whole address, the usual value.
+/// Gmail, where Gmail matches a little differently. Nothing for a condition
+/// that Gmail can't test: such a rule runs only on this device.
 pub fn note(condition: &RuleCondition) -> Option<SyncNote> {
-    match (condition.field, condition.op) {
-        (_, RuleOp::Matches | RuleOp::StartsWith | RuleOp::EndsWith) => None,
-        (RuleField::From | RuleField::Cc, RuleOp::Is) => None,
-        (RuleField::ToOrCc, _) => Some(SyncNote::Bcc),
-        (_, RuleOp::Is) => None,
-        (RuleField::From | RuleField::Cc | RuleField::Subject, _) => Some(SyncNote::Words),
-        (RuleField::Body, _) => Some(SyncNote::WholeMessage),
-        (RuleField::Attachments, _) => Some(SyncNote::Attachments),
-        _ => None,
+    match term(condition).ok()? {
+        Term::To(_) => Some(SyncNote::Bcc),
+        Term::From(_) | Term::Cc(_) if condition.op == RuleOp::Is => None,
+        Term::From(_) | Term::Cc(_) | Term::Subject(_) => Some(SyncNote::Words),
+        Term::Body(_) => Some(SyncNote::WholeMessage),
+        Term::Attachment => Some(SyncNote::Attachments),
+        Term::List(_) | Term::Larger(_) | Term::Smaller(_) => None,
     }
 }
 

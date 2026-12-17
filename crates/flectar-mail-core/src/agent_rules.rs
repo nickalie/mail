@@ -316,18 +316,11 @@ pub(crate) fn can_take_back(conn: &Connection, change: &RuleChange) -> Result<bo
     })
 }
 
-/// Takes `change` back at `now`, and gives whose mail the rules sort. None,
-/// and nothing changed, when [`can_take_back`] is false. An error when the
-/// rule that comes back would make the same Gmail filter as another synced
-/// rule.
-pub(crate) fn take_back(
-    conn: &Connection,
-    change: &RuleChange,
-    now: i64,
-) -> Result<Option<Sorted>> {
-    if !can_take_back(conn, change)? {
-        return Ok(None);
-    }
+/// Takes `change` back at `now`, and gives whose mail the rules sort. Only
+/// for a change that [`can_take_back`] accepts, as
+/// [`repo::agent_activity::claim_undo`] gives. An error when the rule that
+/// comes back would make the same Gmail filter as another synced rule.
+pub(crate) fn take_back(conn: &Connection, change: &RuleChange, now: i64) -> Result<Sorted> {
     match change {
         RuleChange::Created { rule } => {
             repo::rules::delete(conn, rule.id)?;
@@ -368,7 +361,7 @@ pub(crate) fn take_back(
             repo::rules::reorder(conn, &restored)?;
         }
     }
-    Ok(Some(change.sorted()))
+    Ok(change.sorted())
 }
 
 /// Where rule `id` goes back into `current`, given the order it `was` in:

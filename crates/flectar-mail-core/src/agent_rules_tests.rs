@@ -119,6 +119,7 @@ async fn undo_deletes_a_rule_an_agent_made_unless_the_user_changed_it() {
     let (made, change) = core.save_agent_rule(make(), None).await.unwrap().unwrap();
     let entry = log(&core, change).await;
     core.set_mail_rule_enabled(made.id, false).await.unwrap();
+    assert!(!core.agent_activity(1).await.unwrap()[0].undoable);
     assert!(!core.undo_agent_activity(entry).await.unwrap());
     assert_eq!(names(&core).await, ["Mine", "Agent's"]);
     // The refusal leaves the entry as it was: the user can turn the rule on

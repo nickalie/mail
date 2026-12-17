@@ -889,19 +889,9 @@ impl Core {
     pub async fn rule_sync_log(&self, limit: i64) -> Result<Vec<SyncLogEntry>> {
         self.db
             .read(move |conn| {
-                let now = now_ms();
-                repo::agent_activity::list_tool(conn, TOOL, limit, now)?
+                repo::agent_activity::list_tool(conn, TOOL, limit, now_ms())?
                     .into_iter()
-                    .map(|mut activity| {
-                        // No Undo for a change that the user changed since,
-                        // or for one that this version can't read.
-                        if activity.undoable {
-                            let undo = repo::agent_activity::undoable(conn, activity.id, now)?;
-                            activity.undoable = match &undo.rule_change {
-                                Some(change) => crate::agent_rules::can_take_back(conn, change)?,
-                                None => !undo.is_empty(),
-                            };
-                        }
+                    .map(|activity| {
                         let event = repo::agent_activity::note(conn, activity.id)?
                             .and_then(|note| serde_json::from_value(note).ok());
                         Ok(SyncLogEntry { activity, event })

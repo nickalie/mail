@@ -1,6 +1,6 @@
 //! The activity log of AI agents using mail through the local MCP server
 //! (#237): what each did, never with message content.
-use crate::agent_rules::RuleChange;
+use crate::agent_rules::{RuleChange, can_take_back};
 use crate::error::Result;
 use crate::models::{AgentActivity, AgentOutcome};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -202,23 +202,14 @@ fn list_where(
     limit: i64,
     now: i64,
 ) -> Result<Vec<AgentActivity>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare(
         "SELECT a.id, a.occurred_at, a.agent, a.tool, a.account_id, a.folder_id, a.items,
-                a.outcome, a.undone_at IS NOT NULL,
-                a.undone_at IS NULL AND (
-                  EXISTS (SELECT 1 FROM agent_activity_actions l
-                          JOIN pending_actions p ON p.id = l.action_id
-                          WHERE l.activity_id = a.id AND {UNDOABLE})
-                  OR (a.occurred_at > ?2 - {UNDO_FOR_MS}
-                      AND (EXISTS (SELECT 1 FROM agent_activity_labels c
-                                   WHERE c.activity_id = a.id)
-                           OR EXISTS (SELECT 1 FROM app_settings s
-                                      WHERE s.key = '{RULE_CHANGE_KEY}' || a.id))))
+                a.outcome, a.undone_at IS NOT NULL
          FROM agent_activity a
-         WHERE (a.tool = ?3) = ?4
-         ORDER BY a.occurred_at DESC, a.id DESC LIMIT ?1"
-    ))?;
-    let rows = stmt.query_map(params![limit, now, tool, only], |r| {
+         WHERE (a.tool = ?2) = ?3
+         ORDER BY a.occurred_at DESC, a.id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit, tool, only], |r| {
         Ok(AgentActivity {
             id: r.get(0)?,
             occurred_at: r.get(1)?,
@@ -229,10 +220,17 @@ fn list_where(
             items: r.get(6)?,
             outcome: AgentOutcome::from_column(&r.get::<_, String>(7)?),
             undone: r.get(8)?,
-            undoable: r.get(9)?,
+            undoable: false,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    rows.map(|entry| {
+        let entry = entry?;
+        Ok(AgentActivity {
+            undoable: !undoable(conn, entry.id, now)?.is_empty(),
+            ..entry
+        })
+    })
+    .collect()
 }
 
 /// An action `p` that can still be taken back: queued or done, and not a
@@ -240,7 +238,8 @@ fn list_where(
 const UNDOABLE: &str = "p.kind != 'send' AND p.state IN ('pending', 'inflight', 'done')";
 
 /// What undoing entry `activity_id` at `now` takes back: nothing once it's
-/// undone, or once its changes are too old.
+/// undone, once its changes are too old, or when the rules are not as it left
+/// them. The logs offer Undo, and undo works, by this alone.
 pub fn undoable(conn: &Connection, activity_id: i64, now: i64) -> Result<Undo> {
     let mut stmt = conn.prepare(&format!(
         "SELECT p.id FROM agent_activity a
@@ -280,7 +279,11 @@ pub fn undoable(conn: &Connection, activity_id: i64, now: i64) -> Result<Undo> {
             |r| r.get::<_, String>(0),
         )
         .optional()?
-        .and_then(|json| serde_json::from_str(&json).ok());
+        .and_then(|json| serde_json::from_str::<RuleChange>(&json).ok());
+    let rule_change = match rule_change {
+        Some(change) if can_take_back(conn, &change)? => Some(change),
+        _ => None,
+    };
     Ok(Undo {
         action_ids,
         label_changes,
@@ -489,8 +492,15 @@ mod tests {
         clear_without(&conn, "rules-sync", 3).unwrap();
         let kept = list(&conn, 10, 3).unwrap();
         assert_eq!(tools(kept.clone()), ["rules-sync"]);
-        assert!(kept[0].undoable);
         assert_eq!(super::note(&conn, kept[0].id).unwrap(), Some(note));
+        let changes: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM app_settings WHERE key GLOB '{RULE_CHANGE_KEY}*'"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(changes, 1);
     }
 
     #[test]

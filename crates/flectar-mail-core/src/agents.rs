@@ -259,10 +259,7 @@ impl Core {
                 let undo = repo::agent_activity::claim_undo(&tx, activity_id, now)?;
                 // The rules go back with the claim, or not at all.
                 let rules = match &undo.rule_change {
-                    Some(change) => match crate::agent_rules::take_back(&tx, change, now)? {
-                        Some(sorted) => Some(sorted),
-                        None => return Ok((Undo::default(), None)),
-                    },
+                    Some(change) => Some(crate::agent_rules::take_back(&tx, change, now)?),
                     None => None,
                 };
                 tx.commit()?;

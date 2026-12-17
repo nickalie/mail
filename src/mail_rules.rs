@@ -402,11 +402,16 @@ impl Controller {
     }
 
     /// Shows the rule in the editor as it is now, after an AI agent or the
-    /// sync changed it, or closes the editor when the rule is gone. A rule that the user
-    /// already edits stays as the user wrote it.
+    /// sync changed it, or closes the editor when the rule is gone. A rule
+    /// that the user already edits stays as the user wrote it.
     fn follow(&self, app: &AppWindow, choices: Choices) {
         let ui = app.global::<MailRules>();
-        if !ui.get_editing() || ui.get_busy() {
+        if !ui.get_editing() {
+            return;
+        }
+        // Also when the rule and what the user wrote stay as they are.
+        self.show_sync(&ui, ui.get_account());
+        if ui.get_busy() {
             return;
         }
         let Some(opened) = self.editor.borrow().opened.clone() else {
@@ -426,16 +431,14 @@ impl Controller {
             .iter()
             .find(|rule| rule.id == opened.id)
             .cloned();
-        // A pass can change only the link of the rule, thus where it runs.
-        if let Some(rule) = &saved {
-            self.show_place(&ui, rule);
-        }
         if saved.as_ref().is_some_and(as_opened)
             || !self.written(app).is_ok_and(|rule| as_opened(&rule))
         {
             return;
         }
+        // The questions were about the rule as it was.
         ui.set_run_open(false);
+        ui.set_delete_open(false);
         match saved {
             Some(rule) => self.show(app, choices, Some(rule)),
             None => ui.set_editing(false),
@@ -592,22 +595,49 @@ impl Controller {
         );
     }
 
-    /// Shows in the editor where saved rule `rule` runs. A new rule shows
-    /// nothing.
-    fn show_place(&self, ui: &MailRules<'_>, rule: &MailRule) {
-        let (place, why, sync) = if rule.id == 0 {
-            ("", "", "")
-        } else {
-            where_runs(
-                rule,
-                &self.accounts.borrow(),
-                &self.servers.borrow(),
-                &self.syncs.borrow(),
-            )
-        };
+    /// Shows in the editor what it tells about the sync: where the saved rule
+    /// runs, and the notes of the server that account choice `account` syncs
+    /// with. A new rule runs nowhere yet.
+    fn show_sync(&self, ui: &MailRules<'_>, account: i32) {
+        let editor = self.editor.borrow();
+        let (rules, syncs) = (self.rules.borrow(), self.syncs.borrow());
+        let (place, why, sync) =
+            rules
+                .iter()
+                .find(|rule| rule.id == editor.id)
+                .map_or(("", "", ""), |rule| {
+                    where_runs(
+                        rule,
+                        &self.accounts.borrow(),
+                        &self.servers.borrow(),
+                        &syncs,
+                    )
+                });
         ui.set_place(place.into());
         ui.set_place_why(why.into());
         ui.set_place_sync(sync.into());
+        let provider = editor.choices.account(account).and_then(|account| {
+            syncs
+                .iter()
+                .find(|view| view.account_id == account.id)
+                .map(|view| view.provider)
+        });
+        ui.set_sync(provider.map_or("", provider_name).into());
+        ui.set_condition_notes(ModelRc::new(VecModel::from(
+            provider
+                .map(condition_notes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|notes| {
+                    ModelRc::new(VecModel::from(
+                        notes
+                            .into_iter()
+                            .map(SharedString::from)
+                            .collect::<Vec<_>>(),
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        )));
     }
 
     fn show(&self, app: &AppWindow, choices: Choices, rule: Option<MailRule>) {
@@ -658,7 +688,6 @@ impl Controller {
             stop: false,
         });
         ui.set_editing_id(i32::try_from(rule.id).unwrap_or_default());
-        self.show_place(&ui, &rule);
         ui.set_name(rule.name.as_str().into());
         ui.set_match(if rule.match_all { 0 } else { 1 });
         ui.set_stop(rule.stop);
@@ -720,30 +749,6 @@ impl Controller {
                 .collect::<Vec<_>>(),
         )));
         ui.set_can_copy(copies);
-        // The notes of the server that the account syncs with.
-        let provider = account.and_then(|account| {
-            self.syncs
-                .borrow()
-                .iter()
-                .find(|view| view.account_id == account.id)
-                .map(|view| view.provider)
-        });
-        ui.set_sync(provider.map_or("", provider_name).into());
-        ui.set_condition_notes(ModelRc::new(VecModel::from(
-            provider
-                .map(condition_notes)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|notes| {
-                    ModelRc::new(VecModel::from(
-                        notes
-                            .into_iter()
-                            .map(SharedString::from)
-                            .collect::<Vec<_>>(),
-                    ))
-                })
-                .collect::<Vec<_>>(),
-        )));
         let tabs = editor.choices.tabs();
         let words = app.global::<MailboxWords>();
         ui.set_tabs(ModelRc::new(VecModel::from(
@@ -757,6 +762,8 @@ impl Controller {
         editor.folders = folders.into_iter().map(|(id, _)| id).collect();
         editor.labels = labels.into_iter().map(|(id, _)| id).collect();
         editor.tabs = tabs.into_iter().map(|(key, _)| key).collect();
+        drop(editor);
+        self.show_sync(&ui, index);
     }
 
     /// Another account: what it can file into, by the same names where it

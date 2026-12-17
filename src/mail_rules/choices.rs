@@ -389,11 +389,17 @@ pub(super) fn condition_notes(provider: SyncProvider) -> Vec<Vec<&'static str>> 
             ops(*field)
                 .into_iter()
                 .map(|(op, negate)| {
+                    // A value that the server can test. "is" on an address
+                    // syncs only for a whole address.
+                    let value = match field {
+                        RuleField::Size => "1",
+                        _ => "ana@example.com",
+                    };
                     let condition = RuleCondition {
                         field: *field,
                         header: String::new(),
                         op,
-                        value: String::new(),
+                        value: value.into(),
                         negate,
                     };
                     let note = match provider {

@@ -165,6 +165,7 @@ fn an_open_editor_shows_where_its_rule_runs_after_a_pass() {
         controller.show(&app, two_accounts(), Some(rule.clone()));
     });
     assert_ne!(ui.get_place(), "gmail");
+    assert_eq!(ui.get_condition_notes().row_count(), 0);
     // The pass links the rule to Gmail, and changes nothing else.
     with_controller(|controller| {
         *controller.syncs.borrow_mut() = gmail_syncs();
@@ -173,6 +174,8 @@ fn an_open_editor_shows_where_its_rule_runs_after_a_pass() {
     assert!(ui.get_editing());
     assert_eq!(ui.get_place(), "gmail");
     assert_eq!(ui.get_place_sync(), "gmail");
+    assert_eq!(ui.get_sync(), "gmail");
+    assert_eq!(ui.get_condition_notes().row_count(), FIELDS.len());
 }
 
 fn account(
@@ -495,7 +498,12 @@ fn a_rule_that_syncs_asks_before_it_is_deleted() {
     });
     assert!(ui.get_delete_open());
     assert_eq!(ui.get_question_sync(), "gmail");
-    ui.set_delete_open(false);
+    // The question goes with the rule and its editor.
+    with_controller(|controller| {
+        controller.rules.borrow_mut().clear();
+        controller.follow(&app, two_accounts());
+    });
+    assert!(!ui.get_delete_open() && !ui.get_editing());
 
     // A rule of an account that doesn't sync is deleted as before.
     let here = MailRule {
