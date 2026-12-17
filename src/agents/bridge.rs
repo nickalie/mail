@@ -515,8 +515,12 @@ mod tests {
         /// Starts the app with its own data and cache folders.
         async fn start_with(paths: flectar_mail_core::config::Paths) -> Self {
             let data_dir = paths.data_dir.clone();
-            let data_dir = data_dir.as_path();
             let core = Self::start_core(paths).await;
+            Self::connect(core, &data_dir).await
+        }
+
+        /// Starts the app with this core, and connects a host to it.
+        async fn connect(core: Arc<flectar_mail_core::Core>, data_dir: &std::path::Path) -> Self {
             let app = super::super::server::AgentServer::start(
                 &tokio::runtime::Handle::current(),
                 data_dir,
@@ -627,6 +631,8 @@ mod tests {
     fn file(name: &str, contents: &str) -> (String, String) {
         (name.into(), contents.into())
     }
+
+    mod sync_coverage;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn agents_attach_files_to_their_drafts_and_take_them_off() {
