@@ -3074,7 +3074,10 @@ mod tests {
             }]
         );
         assert!(undo(&host).await);
-        assert_eq!(host.core.mail_rules().await.unwrap(), [saved.clone()]);
+        assert_eq!(
+            host.core.mail_rules().await.unwrap(),
+            std::slice::from_ref(&saved)
+        );
 
         let second = make_rule(&mut host, "Second", json!([{ "action": "trash" }])).await;
         let third = make_rule(&mut host, "Third", json!([{ "action": "junk" }])).await;
