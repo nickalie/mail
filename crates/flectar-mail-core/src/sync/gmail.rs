@@ -3686,8 +3686,10 @@ async fn hydrate_thread(
     api: &GmailApi,
     provider_thread_id: &str,
 ) -> Result<Vec<i64>> {
-    // No draft of the thread gets a new Gmail message until the thread as
-    // Gmail lists it now is stored (see `GmailApi::sharing_threads`).
+    // No upload of a draft of the thread gives it a new Gmail message until
+    // the thread as Gmail lists it now is stored (see
+    // `GmailApi::sharing_threads`). A send still can: see
+    // docs/backlog/gmail-send-races-thread-read.md.
     let threads = api.threads.lock().await;
     let mut thread = api.thread(provider_thread_id, true).await?;
     let resources = thread
