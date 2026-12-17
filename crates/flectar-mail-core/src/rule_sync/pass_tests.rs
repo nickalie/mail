@@ -900,6 +900,41 @@ async fn an_edit_that_gmail_cant_run_takes_the_filter_away() {
 }
 
 #[tokio::test]
+async fn an_edit_that_gmail_cant_run_keeps_gmails_edit_in_the_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    gmail.remove("F0");
+    gmail.add(a_from_digest("F0"));
+    put(
+        &core,
+        MailRule {
+            conditions: vec![condition(RuleField::Header, RuleOp::Contains, "x")],
+            ..a.clone()
+        },
+    )
+    .await;
+    sync(&core).await;
+    assert!(!gmail.ids().contains(&"F0".to_owned()));
+    let entry = log(&core).await.remove(0);
+    assert_eq!(
+        entry.event,
+        Some(SyncEvent::Removed {
+            name: "A".into(),
+            why: RuleHereWhy::Field,
+        })
+    );
+    // Undo gives Gmail's version back, and a pass makes its filter.
+    assert!(core.undo_agent_activity(entry.activity.id).await.unwrap());
+    let back = get(&core, a.id).await.unwrap();
+    assert_eq!(back.conditions, vec![from("digest.example")]);
+    until("Gmail's version came back", || {
+        gmail.like(&a_from_digest("")).is_some()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_pass_writes_at_most_fifty_times() {
     let directory = tempfile::tempdir().unwrap();
     let gmail = Gmail::start().await;
@@ -1166,6 +1201,44 @@ async fn a_rule_turned_off_keeps_gmails_edit_in_the_log() {
 }
 
 #[tokio::test]
+async fn undo_doesnt_turn_a_twin_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    gmail.remove("F0");
+    gmail.add(a_from_digest("F0"));
+    core.db
+        .write(move |conn| repo::rules::set_enabled(conn, a.id, false, now_ms()))
+        .await
+        .unwrap();
+    sync(&core).await;
+    let entry = log(&core).await.remove(0);
+    // Another rule takes the filter of Gmail's version.
+    let digest = put(
+        &core,
+        rule(
+            "Digest",
+            vec![from("digest.example")],
+            vec![RuleAction::Archive],
+        ),
+    )
+    .await;
+    sync(&core).await;
+    assert!(link_of(&core, digest.id).await.is_some());
+    let refused = core
+        .undo_agent_activity(entry.activity.id)
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("Gmail already has a filter that does this: rule “Digest”"),
+        "{refused}"
+    );
+    assert!(!get(&core, a.id).await.unwrap().enabled);
+}
+
+#[tokio::test]
 async fn an_edit_here_keeps_a_rule_that_gmail_deleted() {
     let directory = tempfile::tempdir().unwrap();
     let gmail = Gmail::start().await;
@@ -1266,6 +1339,42 @@ async fn a_deleted_rule_doesnt_pair_with_an_unrelated_filter() {
 }
 
 #[tokio::test]
+async fn a_rule_turned_off_or_changed_here_doesnt_pair_with_an_unrelated_filter() {
+    for off in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let gmail = Gmail::start().await;
+        let (core, a, _) = merged(&directory, &gmail).await;
+        // Turned off, or changed into one that Gmail can't run, here; and
+        // Gmail loses A's filter and gets another.
+        let changed = MailRule {
+            enabled: !off,
+            conditions: if off {
+                a.conditions.clone()
+            } else {
+                vec![condition(RuleField::Header, RuleOp::Contains, "x")]
+            },
+            ..a.clone()
+        };
+        put(&core, changed).await;
+        gmail.remove("F0");
+        gmail.add(filter(
+            "other",
+            json!({ "subject": "Receipt" }),
+            json!({ "addLabelIds": ["STARRED"] }),
+        ));
+        sync(&core).await;
+        assert!(gmail.ids().contains(&"other".to_owned()), "off: {off}");
+        assert_eq!(
+            log(&core).await[0].event,
+            Some(SyncEvent::Added {
+                name: "Subject “Receipt”".into()
+            }),
+            "off: {off}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_rule_stays_here_when_gmail_has_a_thousand_filters() {
     let directory = tempfile::tempdir().unwrap();
     let gmail = Gmail::start().await;
@@ -1361,7 +1470,7 @@ async fn a_pass_counts_both_writes_of_a_replaced_filter() {
     let made = core
         .db
         .write(|conn| {
-            (0..30)
+            (0..31)
                 .map(|at| {
                     let rule = rule(
                         &format!("Rule {at}"),
@@ -1375,7 +1484,15 @@ async fn a_pass_counts_both_writes_of_a_replaced_filter() {
         .await
         .unwrap();
     sync(&core).await;
-    for rule in &made {
+    // A delete first, so that the plan starts with one write: then a limit
+    // check for each write alone would give 51.
+    let (gone, made) = made.split_first().unwrap();
+    let gone = gone.id;
+    core.db
+        .write(move |conn| repo::rules::delete(conn, gone))
+        .await
+        .unwrap();
+    for rule in made {
         put(
             &core,
             MailRule {
@@ -1392,7 +1509,7 @@ async fn a_pass_counts_both_writes_of_a_replaced_filter() {
         .iter()
         .filter(|(method, _)| method != "GET")
         .count();
-    assert_eq!(writes, MOST_WRITES);
+    assert_eq!(writes, MOST_WRITES - 1);
     sync(&core).await;
     assert_eq!(gmail.filters().len(), 30);
     assert!(
@@ -1420,6 +1537,24 @@ async fn a_filter_that_gmail_refuses_doesnt_hold_up_the_rest() {
     // The next pass tries again.
     sync(&core).await;
     assert!(link_of(&core, a.id).await.is_some());
+    // A refused edit of a synced rule shows why it doesn't run on Gmail.
+    put(
+        &core,
+        MailRule {
+            actions: vec![RuleAction::Star],
+            ..get(&core, a.id).await.unwrap()
+        },
+    )
+    .await;
+    gmail.set(REFUSES);
+    let checked = sync(&core).await;
+    assert!(checked.here.contains(&RuleHere {
+        rule_id: a.id,
+        why: RuleHereWhy::Unsupported,
+    }));
+    assert!(!checked.on_server.contains(&a.id));
+    let checked = sync(&core).await;
+    assert!(checked.on_server.contains(&a.id));
 }
 
 #[test]

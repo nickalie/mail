@@ -54,8 +54,10 @@ pub enum SyncEvent {
     Deleted { name: String },
     /// A new server item became the rule.
     Added { name: String },
-    /// The server had another version of the rule. The edit on this device
-    /// was newer, and the server got it.
+    /// The server had another version of the rule. The act on this device
+    /// was newer and won: the server got the edit, as a new item when the
+    /// server's version stays read-only, or lost the item of a rule turned
+    /// off.
     LocalNewer { name: String },
     /// The server changed the rule after the edit on this device.
     ServerNewer { name: String },
@@ -412,12 +414,14 @@ fn where_rules_run(
         checked_at: now_ms(),
     };
     for rule in repo::rules::enabled_for(conn, account_id)? {
-        if state.links.iter().any(|link| link.rule_id == rule.id) {
-            checked.on_server.push(rule.id);
-            continue;
-        }
+        // A reason from the pass comes first: when Gmail refuses the new
+        // filter of a linked rule, Gmail still runs its old version.
         let why = match here.iter().find(|found| found.rule_id == rule.id) {
             Some(found) => Some(found.why),
+            None if state.links.iter().any(|link| link.rule_id == rule.id) => {
+                checked.on_server.push(rule.id);
+                continue;
+            }
             None => gmail::render(&rule, &context).err(),
         };
         // A rule without a reason waits for its write.

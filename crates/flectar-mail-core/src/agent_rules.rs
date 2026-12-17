@@ -282,7 +282,8 @@ pub(crate) fn order(conn: &Connection) -> Result<Vec<i64>> {
 
 /// Takes `change` back at `now`, and gives whose mail the rules sort. None,
 /// and nothing changed, when the rules are not as the agent left them: what
-/// the user did since stays.
+/// the user did since stays. An error when the rule that comes back would
+/// make the same Gmail filter as another synced rule.
 pub(crate) fn take_back(
     conn: &Connection,
     change: &RuleChange,
@@ -307,12 +308,15 @@ pub(crate) fn take_back(
             if !unchanged(after)? || !has_account(before)? {
                 return Ok(None);
             }
+            // Undo can turn a rule on: Gmail keeps one filter of a kind.
+            crate::rules::check_twin(conn, before)?;
             repo::rules::save(conn, before, now)?;
         }
         RuleChange::Deleted { rule, order: was } => {
             if !has_account(rule)? {
                 return Ok(None);
             }
+            crate::rules::check_twin(conn, rule)?;
             let mut now_in_order = order(conn)?;
             let id = repo::rules::restore(conn, rule, now)?;
             now_in_order.insert(place_of(rule.id, was, &now_in_order), id);

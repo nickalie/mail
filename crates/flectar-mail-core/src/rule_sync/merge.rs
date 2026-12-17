@@ -246,10 +246,18 @@ pub(super) fn plan(
             .iter()
             .map(|at| canonical[*at].clone())
             .collect::<Vec<_>>();
-        // A link whose rule is gone from the account keeps nothing that a
-        // pairing could save. Its filter pairs only by the same criteria or
-        // action, so that the pass doesn't delete an unrelated filter.
-        let by_count = gone.iter().all(|at| synced(&state.links[*at]));
+        // A pairing by count is safe only when the pass keeps the link: its
+        // rule is in the account, on, and Gmail can run it. Otherwise the
+        // pass deletes the paired filter, which can be an unrelated one, so
+        // such a link pairs only by the same criteria or action.
+        let keeps = |link: &Link| {
+            by_id.get(&link.rule_id).is_some_and(|rule| {
+                rule.account_id == Some(account_id)
+                    && rule.enabled
+                    && gmail::render(rule, &context).is_ok()
+            })
+        };
+        let by_count = gone.iter().all(|at| keeps(&state.links[*at]));
         for (g, n) in pairs(&bases, &new, by_count) {
             paired.insert(gone[g], unknown[n]);
         }
