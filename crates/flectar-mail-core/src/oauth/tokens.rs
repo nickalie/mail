@@ -382,6 +382,10 @@ impl TokenProvider {
         let cfg =
             for_provider(provider).ok_or_else(|| CoreError::Auth("not an oauth account".into()))?;
         let mut oauth = self.oauth_credentials(account_id, Some(provider)).await?;
+        #[cfg(test)]
+        if let Some(granted) = crate::graph::test_server::granted(&oauth.refresh_token, scope) {
+            return granted;
+        }
 
         let mut form = vec![
             ("grant_type".to_string(), "refresh_token".to_string()),
@@ -419,6 +423,13 @@ impl TokenProvider {
             return self.refresh_issued(account_id, oauth).await;
         };
         let mut oauth = self.oauth_credentials(account_id, Some(provider)).await?;
+        #[cfg(test)]
+        if let Some(granted) = crate::graph::test_server::granted(&oauth.refresh_token, "") {
+            return Ok(CachedToken {
+                access_token: granted?,
+                expires_at_ms: token_expiry_ms(Some(3600)),
+            });
+        }
 
         if provider == Provider::Gmail
             && let Some(scopes) = platform_google_scopes(&oauth.refresh_token)

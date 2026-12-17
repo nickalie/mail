@@ -73,6 +73,13 @@ pub enum CoreEvent {
         state: String,
         error: Option<String>,
     },
+    /// Sends of a Microsoft account wait for the user to let the app send
+    /// its mail through Microsoft Graph, as Microsoft refuses its SMTP
+    /// sign-in (see [`crate::Core::allow_sending_through_graph`]).
+    SendPermissionNeeded {
+        account_id: i64,
+        action_ids: Vec<i64>,
+    },
     /// Mail transfers to other accounts ended, done or failed.
     TransfersFinished(TransferReport),
     /// A sync found another number of an account's older unread messages

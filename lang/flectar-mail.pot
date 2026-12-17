@@ -3598,6 +3598,22 @@ msgid "Message was not sent: {} Your draft is preserved."
 msgstr ""
 
 #: ui/app.slint
+msgid ""
+"Microsoft needs your permission before Flectar Mail can send mail from {}. "
+"Your message waits until you allow it."
+msgstr ""
+
+#: ui/app.slint
+msgid ""
+"Allow Flectar Mail to send mail in your browser. Your message goes out after "
+"that."
+msgstr ""
+
+#: ui/app.slint
+msgid "Your message still waits for permission: {}"
+msgstr ""
+
+#: ui/app.slint
 msgid "Draft saved locally (#{})."
 msgstr ""
 
@@ -4552,6 +4568,7 @@ msgstr ""
 #: ui/components/confirmation-dialog.slint
 #: ui/components/email-composer.slint
 #: ui/components/email-templates.slint
+#: ui/components/notice-toast.slint
 #: ui/components/rule-editor.slint
 #: ui/device-sync.slint
 #: ui/dialogs/block-sender-dialog.slint
@@ -7158,6 +7175,11 @@ msgstr ""
 
 #: ui/components/notice-toast.slint
 msgid "Open draft"
+msgstr ""
+
+#: ui/components/notice-toast.slint
+#: ui/dialogs/settings-dialog.slint
+msgid "Allow"
 msgstr ""
 
 #: ui/components/oauth-browser-help.slint
@@ -11656,10 +11678,6 @@ msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
 msgid "Replace the changes"
-msgstr ""
-
-#: ui/dialogs/settings-dialog.slint
-msgid "Allow"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint

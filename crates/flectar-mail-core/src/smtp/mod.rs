@@ -449,6 +449,14 @@ fn smtp_auth_turned_off(error: &lettre::transport::smtp::Error) -> bool {
         .contains("smtpclientauthentication is disabled")
 }
 
+/// Whether Microsoft refused the account's SMTP sign-in with 5.7.139, which
+/// it gives where Authenticated SMTP is turned off and to some accounts whose
+/// token is good. `error` is a sign-in's, as [`send_raw_before`] gives it.
+pub(crate) fn refuses_sign_ins(error: &CoreError) -> bool {
+    matches!(error, CoreError::Smtp(message) | CoreError::Auth(message)
+        if message.contains("5.7.139 "))
+}
+
 /// What `auth` signs in with, and the mechanisms the account allows, in
 /// order of preference. `None` signs in not at all.
 fn smtp_auth(auth: &SmtpAuth, cfg: &AccountConfig) -> Option<(Credentials, Vec<Mechanism>)> {

@@ -660,6 +660,9 @@ pub(crate) struct PendingCoreUpdates {
     pub(crate) send_uncertain: bool,
     /// A send was tried, so the Scheduled view shows how it went.
     pub(crate) send_tried: bool,
+    /// The sends that wait for the user's permission to send for their
+    /// account, by account.
+    pub(crate) send_permissions: HashMap<i64, Vec<i64>>,
     /// What became of the latest mail copied or moved to other accounts.
     pub(crate) transfers: Option<TransferReport>,
     /// A sync counted older unread mail only on the server again.
@@ -934,6 +937,19 @@ pub(crate) fn spawn_core_event_listener(
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .send_tried = true;
+                    true
+                }
+                Ok(CoreEvent::SendPermissionNeeded {
+                    account_id,
+                    action_ids,
+                }) => {
+                    pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .send_permissions
+                        .entry(account_id)
+                        .or_default()
+                        .extend(action_ids);
                     true
                 }
                 Ok(CoreEvent::TransfersFinished(report)) => {

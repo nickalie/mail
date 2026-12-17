@@ -607,6 +607,7 @@ pub fn delete(conn: &Connection, id: i64) -> Result<()> {
     super::jmap_contacts::note_kept_contacts(conn, id)?;
     // A later account can get the same id.
     crate::rule_sync::state::delete(conn, id)?;
+    super::graph_sends::forget(conn, id)?;
     conn.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
     Ok(())
 }

@@ -14,6 +14,7 @@ A closer look at what the [README](../README.md) summarizes.
 - [Mailboxes in the sidebar](#mailboxes-in-the-sidebar)
 - [Sender addresses](#sender-addresses)
 - [Shared mailboxes](#shared-mailboxes)
+- [Microsoft accounts without SMTP](#microsoft-accounts-without-smtp)
 - [Automatic Cc and Bcc](#automatic-cc-and-bcc)
 - [New-mail notifications](#new-mail-notifications)
 - [Event reminders](#event-reminders)
@@ -484,6 +485,32 @@ When the Outlook account needs to sign in again, so do its shared mailboxes.
 mailboxes go on with it. Removing the Outlook account removes its shared
 mailboxes from the device too. Flectar Mail Sync takes them to your other
 devices, where they open once the Outlook account is signed in there.
+
+## Microsoft accounts without SMTP
+
+Mail apps usually send mail over SMTP. Many Microsoft 365 organizations turn
+Authenticated SMTP off, and Microsoft then refuses the SMTP sign-in with error
+5.7.139. For an Outlook account, Flectar Mail then sends the message through
+Microsoft Graph. The recipient gets the same message, with its format, files and
+signature. Mail arrives as before.
+
+The first time, Microsoft must ask for your permission. The message waits, and a
+notice at the foot of the window tells you. Choose **Allow** and confirm in your
+browser. The message then goes out. If you close the notice, the message stays in
+Drafts. A scheduled message stays in **Scheduled** and shows the reason. Choose
+**Send now** there to see the notice again.
+
+After the first message, the account tries Graph first. If Graph refuses a
+message, Flectar Mail tries SMTP. If SMTP accepts it, the account uses SMTP
+again. Microsoft puts a copy of each message that goes through Graph in Sent.
+Flectar Mail adds no second copy, even if the account is set to save one.
+
+Graph accepts messages up to 4 MB, which is about 2 MB of files. Flectar Mail
+does not send a larger message this way, and tells you why. Send large files by
+link, or ask an administrator to turn on Authenticated SMTP for the mailbox.
+
+Shared mailboxes and read receipts use only SMTP. For these, Authenticated SMTP
+must be on for the Outlook account.
 
 ## Automatic Cc and Bcc
 

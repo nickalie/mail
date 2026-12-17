@@ -21,6 +21,10 @@ pub const MS_ONLINE_MEETINGS_SCOPE: &str = "https://graph.microsoft.com/OnlineMe
 /// user's Outlook / Microsoft 365 calendar, so events created in the app show
 /// up in Outlook and Teams. Same single-resource caveat as the meetings scope.
 pub const MS_CALENDARS_SCOPE: &str = "https://graph.microsoft.com/Calendars.ReadWrite";
+/// Incremental-consent scope (Microsoft Graph) for sending mail, asked for
+/// only when Microsoft refuses the account's SMTP sign-in (#670). It works
+/// for personal accounts. Same single-resource caveat as the meetings scope.
+pub const MS_MAIL_SEND_SCOPE: &str = "https://graph.microsoft.com/Mail.Send";
 /// Reading and changing a Microsoft mailbox's settings, such as its automatic
 /// replies (#239). It needs no admin consent and works for personal accounts.
 pub const MS_MAILBOX_SETTINGS_SCOPE: &str = "https://graph.microsoft.com/MailboxSettings.ReadWrite";

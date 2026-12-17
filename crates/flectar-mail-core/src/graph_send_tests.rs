@@ -1,0 +1,746 @@
+//! Sends of a Microsoft account against a stand-in Exchange SMTP server and
+//! a stand-in Graph.
+
+use super::*;
+use crate::accounts::credentials::DevelopmentFileCredentialStore;
+use crate::config::Paths;
+use crate::graph::test_server::{MockGraph, Request, Response, grant};
+use crate::models::{
+    AccountSettings, Address, ConnectionSecurity, MailConnectionSettings, QueueSendArgs,
+    SaveDraftArgs, SentCopyPolicy, roles,
+};
+use crate::queue::execute_due_sends;
+use base64::Engine;
+use serde_json::json;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::broadcast::Receiver;
+
+const TURNED_OFF: &str = "535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled for the Tenant. Visit https://aka.ms/smtp_auth_disabled for more information.";
+
+/// The stand-in SMTP server, which refuses every sign-in while `off`.
+#[derive(Default)]
+struct Smtp {
+    port: u16,
+    refusal: Mutex<String>,
+    off: AtomicBool,
+    sign_ins: AtomicUsize,
+    messages: Mutex<Vec<String>>,
+}
+
+impl Smtp {
+    async fn start() -> Arc<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp = Arc::new(Self {
+            port: listener.local_addr().unwrap().port(),
+            refusal: Mutex::new(TURNED_OFF.into()),
+            off: AtomicBool::new(true),
+            ..Self::default()
+        });
+        let server = Arc::clone(&smtp);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let server = Arc::clone(&server);
+                tokio::spawn(async move {
+                    let tls = crate::sieve::test_server::acceptor().accept(tcp).await;
+                    server.serve(BufReader::new(tls.unwrap())).await;
+                });
+            }
+        });
+        smtp
+    }
+
+    async fn serve(
+        &self,
+        mut stream: BufReader<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+    ) {
+        stream.write_all(b"220 Exchange ready\r\n").await.unwrap();
+        let mut line = String::new();
+        while stream.read_line(&mut line).await.unwrap_or(0) != 0 {
+            let verb = line.split([' ', '\r']).next().unwrap_or_default();
+            let reply = match verb {
+                "EHLO" => "250-Exchange\r\n250 AUTH LOGIN XOAUTH2\r\n".to_owned(),
+                "AUTH" => {
+                    self.sign_ins.fetch_add(1, Ordering::SeqCst);
+                    if self.off.load(Ordering::SeqCst) {
+                        format!("{}\r\n", self.refusal.lock().unwrap())
+                    } else {
+                        "235 2.7.0 Authentication successful\r\n".to_owned()
+                    }
+                }
+                "DATA" => {
+                    stream.write_all(b"354 Start mail input\r\n").await.unwrap();
+                    let mut message = String::new();
+                    while !message.ends_with("\r\n.\r\n") {
+                        if stream.read_line(&mut message).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    self.messages.lock().unwrap().push(message);
+                    "250 2.0.0 OK\r\n".to_owned()
+                }
+                _ => "250 2.0.0 OK\r\n".to_owned(),
+            };
+            if stream.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+            line.clear();
+        }
+    }
+
+    fn sign_ins(&self) -> usize {
+        self.sign_ins.load(Ordering::SeqCst)
+    }
+}
+
+/// An Outlook work account on the stand-in servers. It has no worker, so only
+/// the test sends its mail.
+struct Outlook {
+    _directory: tempfile::TempDir,
+    core: Core,
+    smtp: Arc<Smtp>,
+    config: AccountConfig,
+    refresh_token: String,
+}
+
+impl Outlook {
+    async fn new() -> Self {
+        Self::with_settings(|_| {}).await
+    }
+
+    async fn with_settings(adjust: impl FnOnce(&mut AccountSettings)) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let credentials = Arc::new(DevelopmentFileCredentialStore::new(
+            directory.path().join("credentials.json"),
+        ));
+        let core =
+            Core::start_mail_ui_with_credentials(Paths::for_tests(directory.path()), credentials)
+                .await
+                .unwrap();
+        let smtp = Smtp::start().await;
+        let mut settings = AccountSettings::new(MailConnectionSettings {
+            trusted_certificate_pem: crate::sieve::test_server::CERT.into(),
+            ..MailConnectionSettings::new(ConnectionSecurity::Tls, ConnectionSecurity::Tls)
+        });
+        adjust(&mut settings);
+        let smtp_port = smtp.port;
+        let config = core
+            .db
+            .write(move |conn| {
+                let id = repo::accounts::insert(
+                    conn,
+                    &repo::accounts::NewAccount {
+                        email: "megan@contoso.example",
+                        display_name: Some("Megan Bowen"),
+                        avatar_url: None,
+                        provider: Provider::Microsoft,
+                        auth_kind: AuthKind::Oauth2,
+                        mail_protocol: MailProtocol::Imap,
+                        username: "megan@contoso.example",
+                        jmap_url: "",
+                        jmap_account_id: None,
+                        ews_url: "",
+                        incoming_host: "127.0.0.1",
+                        incoming_port: 993,
+                        smtp_host: "127.0.0.1",
+                        smtp_port,
+                    },
+                    &settings,
+                )?;
+                for (path, role) in [
+                    ("INBOX", roles::INBOX),
+                    ("Sent Items", roles::SENT),
+                    ("Drafts", roles::DRAFTS),
+                ] {
+                    repo::folders::upsert(conn, id, path, None, Some(role))?;
+                }
+                Ok(repo::accounts::get_config(conn, id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        // The port sets each test's sign-in apart.
+        let refresh_token = format!("graph-send-refresh-{smtp_port}");
+        core.tokens
+            .store_initial(
+                config.id,
+                "mail-token".into(),
+                Some(3600),
+                Some(refresh_token.clone()),
+                "oauth-client".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        let outlook = Self {
+            _directory: directory,
+            core,
+            smtp,
+            config,
+            refresh_token,
+        };
+        outlook.allow(None);
+        outlook
+    }
+
+    /// Whether the user let the app send through Graph, which then knows it
+    /// by `token`.
+    fn allow(&self, token: Option<&str>) {
+        grant(&self.refresh_token, MS_MAIL_SEND_SCOPE, token);
+    }
+
+    /// A stand-in Graph that gives `responses`, which the user allowed.
+    async fn graph(&self, responses: Vec<(Response, &'static str)>) -> MockGraph {
+        let graph = MockGraph::start_with_headers(responses).await;
+        self.allow(Some(&graph.token));
+        graph
+    }
+
+    async fn queue(&self, subject: &str, body: &str, send_at: Option<i64>) -> i64 {
+        let to = |email: &str| Address {
+            name: None,
+            email: email.into(),
+        };
+        let draft_id = self
+            .core
+            .save_draft(SaveDraftArgs {
+                draft_id: None,
+                account_id: self.config.id,
+                from: None,
+                to: vec![to("alice@fabrikam.example")],
+                cc: vec![],
+                bcc: vec![to("bob@fabrikam.example")],
+                subject: subject.into(),
+                body_text: body.into(),
+                body_html: None,
+                mode: "new".into(),
+                in_reply_to_message_id: None,
+                in_reply_to_header: None,
+                attachments: vec![],
+                request_read_receipt: false,
+                importance: Default::default(),
+            })
+            .await
+            .unwrap();
+        let action = self
+            .core
+            .queue_send(QueueSendArgs {
+                draft_id,
+                send_at,
+                remind_at: None,
+            })
+            .await
+            .unwrap()
+            .action_id;
+        self.make_due(action).await;
+        action
+    }
+
+    async fn make_due(&self, action: i64) {
+        self.core
+            .db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE pending_actions SET not_before = ?2 WHERE id = ?1",
+                    rusqlite::params![action, now_ms() - 1],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn send_due(&self) -> Result<usize> {
+        execute_due_sends(&self.core.sync_ctx(), &self.config)
+            .await
+            .map(|ran| ran.processed)
+    }
+
+    /// The action's state, its attempts, when it may run next and why it last
+    /// didn't.
+    async fn action(&self, id: i64) -> (String, i64, Option<i64>, Option<String>) {
+        self.core
+            .db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT state, attempts, not_before, last_error FROM pending_actions
+                     WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn state(&self, id: i64) -> String {
+        self.action(id).await.0
+    }
+
+    async fn failure(&self, id: i64) -> String {
+        let (state, _, _, error) = self.action(id).await;
+        assert_eq!(state, "failed", "{error:?}");
+        error.unwrap()
+    }
+
+    async fn count(&self, sql: &'static str) -> i64 {
+        self.core
+            .db
+            .read(move |conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
+            .await
+            .unwrap()
+    }
+
+    async fn prefers_graph(&self) -> bool {
+        let id = self.config.id;
+        self.core
+            .db
+            .read(move |conn| repo::graph_sends::preferred(conn, id))
+            .await
+            .unwrap()
+    }
+
+    async fn prefer_graph(&self) {
+        let id = self.config.id;
+        self.core
+            .db
+            .write(move |conn| repo::graph_sends::prefer(conn, id))
+            .await
+            .unwrap();
+    }
+}
+
+fn accepted() -> (Response, &'static str) {
+    answer(202, "", "")
+}
+
+fn answer(status: u16, code: &str, message: &str) -> (Response, &'static str) {
+    let body = json!({ "error": { "code": code, "message": message } });
+    (Response { status, body }, "")
+}
+
+/// The message a request carries.
+fn mime(request: &Request) -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD
+        .decode(request.body.as_str().unwrap())
+        .unwrap()
+}
+
+fn asked(events: &mut Receiver<CoreEvent>) -> Vec<(i64, Vec<i64>)> {
+    let mut asked = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let CoreEvent::SendPermissionNeeded {
+            account_id,
+            action_ids,
+        } = event
+        {
+            asked.push((account_id, action_ids));
+        }
+    }
+    asked
+}
+
+#[tokio::test]
+async fn a_refused_smtp_sign_in_sends_the_same_message_through_graph() {
+    let outlook = Outlook::new().await;
+    let mut graph = outlook.graph(vec![accepted()]).await;
+    let action = outlook.queue("Plans", "See you then.", None).await;
+    assert_eq!(outlook.send_due().await.unwrap(), 1);
+
+    let requests = graph.finish().await;
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/v1.0/me/sendMail");
+    let headers = requests[0].headers.to_ascii_lowercase();
+    assert!(headers.contains("content-type: text/plain"), "{headers}");
+    // Byte for byte the app's own message, which the outbox keeps.
+    let kept: String = outlook
+        .core
+        .db
+        .read(|conn| {
+            Ok(conn.query_row("SELECT raw_path FROM messages", [], |row| {
+                row.get::<_, String>(0)
+            })?)
+        })
+        .await
+        .unwrap();
+    let sent = mime(&requests[0]);
+    assert_eq!(sent, std::fs::read(kept).unwrap());
+    // Graph reads the recipients from the message, so Bcc stays in it.
+    let text = String::from_utf8(sent).unwrap();
+    assert!(text.contains("bob@fabrikam.example"), "{text}");
+    assert!(text.contains("Subject: Plans"), "{text}");
+
+    assert_eq!(outlook.state(action).await, "done");
+    assert!(outlook.smtp.messages.lock().unwrap().is_empty());
+    assert!(outlook.prefers_graph().await);
+}
+
+/// Exchange files the copy itself, so one from the app would be a second
+/// one, even where the user chose that the app files Sent copies.
+#[tokio::test]
+async fn a_message_sent_through_graph_gets_no_sent_copy_from_the_app() {
+    const APPENDS: &str = "SELECT COUNT(*) FROM pending_actions WHERE kind = 'append_sent'";
+    let outlook =
+        Outlook::with_settings(|settings| settings.sent_copy_policy = SentCopyPolicy::Client).await;
+    let mut graph = outlook.graph(vec![accepted()]).await;
+    let action = outlook.queue("Plans", "See you then.", None).await;
+    outlook.send_due().await.unwrap();
+    graph.finish().await;
+    assert_eq!(outlook.state(action).await, "done");
+    assert_eq!(outlook.count(APPENDS).await, 0);
+    // The message is in Sent once, where the sync meets Exchange's copy.
+    assert_eq!(
+        outlook
+            .count(
+                "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = 'sent' AND m.is_draft = 0 AND m.message_id IS NOT NULL"
+            )
+            .await,
+        1
+    );
+
+    // Over SMTP the same account's copy is the app's to file.
+    let id = outlook.config.id;
+    outlook
+        .core
+        .db
+        .write(move |conn| repo::graph_sends::forget(conn, id))
+        .await
+        .unwrap();
+    outlook.smtp.off.store(false, Ordering::SeqCst);
+    outlook.queue("More plans", "See you then.", None).await;
+    outlook.send_due().await.unwrap();
+    assert_eq!(outlook.count(APPENDS).await, 1);
+}
+
+#[tokio::test]
+async fn an_account_that_sent_through_graph_starts_with_it() {
+    let outlook = Outlook::new().await;
+    let mut graph = outlook.graph(vec![accepted(), accepted()]).await;
+    for subject in ["First", "Second"] {
+        let action = outlook.queue(subject, "Hello.", None).await;
+        outlook.send_due().await.unwrap();
+        assert_eq!(outlook.state(action).await, "done");
+    }
+    assert_eq!(graph.finish().await.len(), 2);
+    // Only the first message tried SMTP.
+    assert_eq!(outlook.smtp.sign_ins(), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_by_graph_goes_back_to_smtp() {
+    let outlook = Outlook::new().await;
+    outlook.prefer_graph().await;
+    outlook.smtp.off.store(false, Ordering::SeqCst);
+    let mut graph = outlook
+        .graph(vec![answer(403, "ErrorAccessDenied", "Access is denied.")])
+        .await;
+    let action = outlook.queue("Plans", "Hello.", None).await;
+    outlook.send_due().await.unwrap();
+    graph.finish().await;
+    assert_eq!(outlook.state(action).await, "done");
+    assert_eq!(outlook.smtp.messages.lock().unwrap().len(), 1);
+    // SMTP took it, so the next message starts there.
+    assert!(!outlook.prefers_graph().await);
+}
+
+#[tokio::test]
+async fn refusals_fail_the_message_and_say_why() {
+    for (preferred, response, expected) in [
+        (
+            false,
+            answer(403, "ErrorAccessDenied", "Access is denied."),
+            "An administrator can turn on Authenticated SMTP",
+        ),
+        (
+            true,
+            answer(
+                400,
+                "ErrorInvalidRecipients",
+                "At least one recipient isn't valid: not connected.",
+            ),
+            "Microsoft refused the message (HTTP 400: ErrorInvalidRecipients",
+        ),
+        (
+            false,
+            answer(403, "ErrorSendAsDenied", "Not allowed to send as Megan."),
+            "the server refused to send as megan@contoso.example",
+        ),
+    ] {
+        let outlook = Outlook::new().await;
+        if preferred {
+            outlook.prefer_graph().await;
+        }
+        let mut graph = outlook.graph(vec![response]).await;
+        let action = outlook.queue("Plans", "Hello.", None).await;
+        outlook.send_due().await.unwrap();
+        // One request only, also where the account starts with Graph.
+        assert_eq!(graph.finish().await.len(), 1);
+        let error = outlook.failure(action).await;
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(outlook.prefers_graph().await, preferred);
+    }
+}
+
+/// The message waits for the user, the notice is asked for once, and the
+/// message goes out after the consent.
+#[tokio::test]
+async fn a_send_waits_for_permission_and_goes_out_once_it_is_given() {
+    let outlook = Outlook::new().await;
+    let mut events = outlook.core.bus.subscribe();
+    let first = outlook.queue("Plans", "Hello.", None).await;
+    let second = outlook.queue("More plans", "Hello.", None).await;
+    let before = now_ms();
+    outlook.send_due().await.unwrap();
+
+    assert_eq!(
+        asked(&mut events),
+        [(outlook.config.id, vec![first, second])]
+    );
+    // The second message didn't try for itself.
+    assert_eq!(outlook.smtp.sign_ins(), 1);
+    for id in [first, second] {
+        let (state, attempts, not_before, reason) = outlook.action(id).await;
+        assert_eq!((state.as_str(), attempts), ("pending", 0));
+        assert!(not_before.unwrap() >= before + PERMISSION_RETRY_MS);
+        assert!(reason.unwrap().contains("needs your permission"));
+    }
+    // Whoever waits for the message goes on waiting, and it isn't cancelled.
+    let core = outlook.core.clone();
+    let waiter = tokio::spawn(async move { core.wait_for_send(first).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished());
+
+    let mut graph = outlook.graph(vec![accepted(), accepted()]).await;
+    outlook
+        .core
+        .allow_sending_through_graph(outlook.config.id, |_| panic!("already allowed"))
+        .await
+        .unwrap();
+    outlook.send_due().await.unwrap();
+    assert_eq!(graph.finish().await.len(), 2);
+    for id in [first, second] {
+        assert_eq!(outlook.state(id).await, "done");
+    }
+    waiter.await.unwrap().unwrap();
+    assert!(asked(&mut events).is_empty());
+}
+
+#[tokio::test]
+async fn without_permission_the_draft_stays_and_a_scheduled_message_keeps_waiting() {
+    let outlook = Outlook::new().await;
+    let now = outlook.queue("Plans", "Hello.", None).await;
+    let later = outlook
+        .queue("Scheduled", "Hello.", Some(now_ms() + 3_600_000))
+        .await;
+    outlook.send_due().await.unwrap();
+    outlook
+        .core
+        .decline_sending_through_graph(outlook.config.id)
+        .await
+        .unwrap();
+
+    let error = outlook.core.wait_for_send(now).await.unwrap_err();
+    assert!(error.to_string().contains("needs your permission"));
+    assert_eq!(
+        outlook
+            .count("SELECT COUNT(*) FROM messages WHERE is_draft = 1")
+            .await,
+        2
+    );
+    // Scheduled shows it with the reason.
+    let scheduled = outlook.core.scheduled_sends().await.unwrap();
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].action_id, later);
+    assert_eq!(scheduled[0].state, "pending");
+    assert!(scheduled[0].error.is_some());
+
+    // And it goes out with the permission, as any other message.
+    let mut graph = outlook.graph(vec![accepted()]).await;
+    outlook
+        .core
+        .allow_sending_through_graph(outlook.config.id, |_| panic!("already allowed"))
+        .await
+        .unwrap();
+    outlook.send_due().await.unwrap();
+    graph.finish().await;
+    assert_eq!(outlook.state(later).await, "done");
+    assert_eq!(outlook.state(now).await, "failed");
+}
+
+/// Permission taken back in the Microsoft account asks again.
+#[tokio::test]
+async fn a_withdrawn_permission_is_asked_for_again() {
+    let outlook = Outlook::new().await;
+    outlook.prefer_graph().await;
+    let mut events = outlook.core.bus.subscribe();
+    let action = outlook.queue("Plans", "Hello.", None).await;
+    outlook.send_due().await.unwrap();
+    assert_eq!(asked(&mut events), [(outlook.config.id, vec![action])]);
+    assert_eq!(outlook.smtp.sign_ins(), 1);
+}
+
+#[tokio::test]
+async fn graph_s_rate_limit_holds_the_accounts_mail_as_long_as_it_says() {
+    let outlook = Outlook::new().await;
+    outlook.prefer_graph().await;
+    let (limited, _) = answer(429, "ApplicationThrottled", "Too many requests.");
+    let mut graph = outlook.graph(vec![(limited, "Retry-After: 120\r\n")]).await;
+    let first = outlook.queue("Plans", "Hello.", None).await;
+    let second = outlook.queue("More plans", "Hello.", None).await;
+    let before = now_ms();
+    let ran = outlook.send_due().await;
+    assert!(matches!(ran, Err(CoreError::RateLimited { .. })), "{ran:?}");
+    assert_eq!(graph.finish().await.len(), 1);
+    for id in [first, second] {
+        let (state, attempts, not_before, _) = outlook.action(id).await;
+        assert_eq!((state.as_str(), attempts), ("pending", 0));
+        let wait = not_before.unwrap() - before;
+        assert!((120_000..150_000).contains(&wait), "{wait}");
+    }
+    assert_eq!(outlook.smtp.sign_ins(), 0);
+}
+
+#[tokio::test]
+async fn a_server_error_is_tried_again_and_an_unanswered_request_is_not() {
+    let outlook = Outlook::new().await;
+    outlook.prefer_graph().await;
+    let mut graph = outlook
+        .graph(vec![
+            answer(500, "ErrorInternalServerError", "Try later."),
+            accepted(),
+        ])
+        .await;
+    let action = outlook.queue("Plans", "Hello.", None).await;
+    outlook.send_due().await.unwrap();
+    let (state, attempts, _, _) = outlook.action(action).await;
+    assert_eq!((state.as_str(), attempts), ("pending", 1));
+    outlook.make_due(action).await;
+    outlook.send_due().await.unwrap();
+    assert_eq!(outlook.state(action).await, "done");
+    graph.finish().await;
+
+    // Graph may have taken these, so only the user sends them again.
+    for response in [answer(0, "", ""), answer(504, "UnknownError", "")] {
+        let mut graph = outlook.graph(vec![response]).await;
+        let action = outlook.queue("Plans", "Hello.", None).await;
+        outlook.send_due().await.unwrap();
+        graph.finish().await;
+        let error = outlook.failure(action).await;
+        assert!(error.contains("check Sent"), "{error}");
+        assert_eq!(
+            outlook
+                .count(
+                    "SELECT COUNT(*) FROM pending_actions
+                     WHERE id = (SELECT MAX(id) FROM pending_actions)
+                       AND json_extract(payload, '$.uncertain') = 1"
+                )
+                .await,
+            1
+        );
+    }
+    assert_eq!(outlook.smtp.sign_ins(), 0);
+}
+
+#[tokio::test]
+async fn a_rejected_graph_token_waits_for_a_sign_in() {
+    let outlook = Outlook::new().await;
+    outlook.prefer_graph().await;
+    let mut graph = outlook
+        .graph(vec![answer(401, "InvalidAuthenticationToken", "Expired.")])
+        .await;
+    let action = outlook.queue("Plans", "Hello.", None).await;
+    let ran = outlook.send_due().await;
+    assert!(matches!(ran, Err(CoreError::NeedsReauth)), "{ran:?}");
+    graph.finish().await;
+    let (state, _, _, reason) = outlook.action(action).await;
+    assert_eq!(state, "pending");
+    assert!(reason.unwrap().contains("InvalidAuthenticationToken"));
+}
+
+/// A message over Graph's limit asks for no permission, and tells the limit
+/// and what an administrator can do. Where SMTP works again it goes out.
+#[tokio::test]
+async fn a_message_over_four_megabytes_goes_only_over_smtp() {
+    let outlook = Outlook::new().await;
+    let mut events = outlook.core.bus.subscribe();
+    let body = "A line of a long report.\n".repeat(140_000);
+    let action = outlook.queue("Report", &body, None).await;
+    outlook.send_due().await.unwrap();
+    let error = outlook.failure(action).await;
+    for part in ["4 MB", "administrator", "Authenticated SMTP"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(asked(&mut events).is_empty());
+
+    outlook.prefer_graph().await;
+    outlook.smtp.off.store(false, Ordering::SeqCst);
+    let action = outlook.queue("Report", &body, None).await;
+    outlook.send_due().await.unwrap();
+    assert_eq!(outlook.state(action).await, "done");
+    assert_eq!(outlook.smtp.messages.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn the_size_limit_counts_the_message_in_base64() {
+    assert!(graph::fits_send_mime(&vec![b'a'; 3 * 1024 * 1024]));
+    assert!(!graph::fits_send_mime(&vec![b'a'; 3 * 1024 * 1024 + 1]));
+}
+
+/// Some accounts get another 5.7.139 with a good token. Any other 535 is
+/// about the token, which a new sign-in fixes.
+#[tokio::test]
+async fn only_a_5_7_139_refusal_goes_to_graph() {
+    let outlook = Outlook::new().await;
+    *outlook.smtp.refusal.lock().unwrap() = "535 5.7.139 Authentication unsuccessful, the request did not meet the criteria to be authenticated successfully.".into();
+    // The refused token is renewed once first.
+    grant(&outlook.refresh_token, "", Some("new-mail-token"));
+    let mut graph = outlook.graph(vec![accepted()]).await;
+    let action = outlook.queue("Plans", "Hello.", None).await;
+    outlook.send_due().await.unwrap();
+    graph.finish().await;
+    assert_eq!(outlook.state(action).await, "done");
+    assert_eq!(outlook.smtp.sign_ins(), 2);
+
+    assert!(smtp::refuses_sign_ins(&CoreError::Auth(format!(
+        "refused ({TURNED_OFF})"
+    ))));
+    assert!(!smtp::refuses_sign_ins(&CoreError::Auth(
+        "refused (535 5.7.3 Authentication unsuccessful)".into()
+    )));
+    assert!(!smtp::refuses_sign_ins(&CoreError::SendUncertain(
+        TURNED_OFF.into()
+    )));
+}
+
+#[tokio::test]
+async fn other_accounts_and_shared_mailboxes_stay_with_smtp() {
+    let outlook = Outlook::new().await;
+    assert!(applies(&outlook.config));
+    let mut shared = outlook.config.clone();
+    shared.settings.connection.oauth_login_email = Some("alex@contoso.example".into());
+    assert!(!applies(&shared));
+    let mut password = outlook.config.clone();
+    password.auth_kind = AuthKind::Password;
+    assert!(!applies(&password));
+    let mut gmail = outlook.config.clone();
+    gmail.provider = Provider::Gmail;
+    assert!(!applies(&gmail));
+}
+
+/// Removing the account forgets how it sends, as a later one can get its id.
+#[tokio::test]
+async fn a_removed_account_leaves_no_choice_behind() {
+    let outlook = Outlook::new().await;
+    outlook.prefer_graph().await;
+    let id = outlook.config.id;
+    outlook
+        .core
+        .db
+        .write(move |conn| repo::accounts::delete(conn, id))
+        .await
+        .unwrap();
+    assert!(!outlook.prefers_graph().await);
+}

@@ -5094,6 +5094,11 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             app.set_render_status(message.clone());
             app.set_sync_status(message);
         }
+        if let Some(app) = mail_update_app.upgrade() {
+            for (account_id, action_ids) in pending.send_permissions {
+                undo::ask_permission(&app, account_id, &action_ids);
+            }
+        }
         // Moves and copies to another account can't be undone, so the
         // notice tells how they went, and a failure stays until it's read.
         if let Some(report) = pending.transfers
@@ -7526,7 +7531,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             }
         });
     }
-    undo::install(&app, &state, &runtime);
+    undo::install(&app, &state, &runtime, platform.external_urls.clone());
     unsubscribe::install(&app, &state, &runtime, platform.external_urls.clone());
     link_services::install(&app, &state, &runtime, platform.external_urls.clone());
     read_receipts::install(&app, &state, &runtime);
@@ -9346,7 +9351,7 @@ mod calendar_tests {
             false,
             WarmStartCacheWriter::spawn(runtime.handle(), dir.path().join("warm.json")),
         )));
-        undo::install(&app, &state, runtime.handle());
+        undo::install(&app, &state, runtime.handle(), ExternalUrlOpener::default());
         let core = runtime
             .block_on(flectar_mail_core::Core::start_mail_ui(
                 flectar_mail_core::config::Paths::for_tests(dir.path()),

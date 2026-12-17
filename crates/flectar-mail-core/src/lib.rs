@@ -29,6 +29,7 @@ mod file_io;
 pub mod files;
 pub mod googlecal;
 pub mod graph;
+mod graph_send;
 pub mod graphcal;
 mod html_bodies;
 mod http_body;
@@ -7863,9 +7864,10 @@ impl Core {
                         .query_row(
                             &format!(
                                 "SELECT kind, state, last_error, not_before,
-                                        {}
+                                        {}, {}
                                  FROM pending_actions WHERE id = ?1",
-                                repo::actions::SEND_TAKEN
+                                repo::actions::SEND_TAKEN,
+                                repo::graph_sends::WAITS_FOR_PERMISSION
                             ),
                             rusqlite::params![action_id],
                             |row| {
@@ -7875,13 +7877,15 @@ impl Core {
                                     row.get::<_, Option<String>>(2)?,
                                     row.get::<_, Option<i64>>(3)?,
                                     row.get::<_, bool>(4)?,
+                                    row.get::<_, bool>(5)?,
                                 ))
                             },
                         )
                         .optional()?)
                 })
                 .await?;
-            let Some((kind, state, last_error, not_before, taken)) = status else {
+            let Some((kind, state, last_error, not_before, taken, needs_permission)) = status
+            else {
                 return Err(CoreError::NotFound("send action".into()));
             };
             if kind != "send" {
@@ -7903,6 +7907,9 @@ impl Core {
                 "cancelled" => {
                     return Err(CoreError::Other("message delivery was cancelled".into()));
                 }
+                // It goes out once the user lets the app send through Graph,
+                // and fails if they won't.
+                "pending" if needs_permission => {}
                 // A retryable failure has already been written back to the
                 // pending row. There is a backoff before another claim, so the
                 // cancellation normally wins immediately; if another worker

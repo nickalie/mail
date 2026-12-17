@@ -41,6 +41,8 @@ export component NoticeToast inherits Rectangle {
 
     private property <string> action-label: Notice.action == "undo" ? @tr("Undo")
         : Notice.action == "open-draft" ? @tr("Open draft")
+        : Notice.action == "allow-send" ? @tr("Allow")
+        : Notice.action == "cancel-allow" ? @tr("Cancel")
         : "";
     private property <color> text-color: AppTheme.dark ? #1f1f1f : #f2f2f2;
     private property <color> action-color: Notice.error

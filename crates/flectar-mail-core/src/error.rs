@@ -47,6 +47,13 @@ pub enum CoreError {
     /// again gets the same answer.
     #[error("exchange error: {0}")]
     ExchangeRefused(String),
+    /// Microsoft refuses the account's SMTP sign-in, and the user hasn't let
+    /// the app send its mail through Microsoft Graph yet. The send waits for
+    /// that.
+    #[error(
+        "Microsoft has SMTP turned off for this mailbox, so Flectar Mail needs your permission to send its mail through Microsoft 365"
+    )]
+    NeedsSendPermission,
     #[error("send status uncertain: {0}")]
     SendUncertain(String),
     #[error("smtp error: {0}")]
@@ -106,6 +113,7 @@ impl CoreError {
             CoreError::Jmap(_) => "jmap",
             CoreError::Pop3(_) => "pop3",
             CoreError::Exchange(_) | CoreError::ExchangeRefused(_) => "exchange",
+            CoreError::NeedsSendPermission => "needs_send_permission",
             CoreError::SendUncertain(_) => "send_uncertain",
             CoreError::Smtp(_) => "smtp",
             CoreError::Tls(_) => "tls",

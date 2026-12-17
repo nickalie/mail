@@ -203,6 +203,36 @@ async fn execute_actions(
                     .await?;
                 return Err(CoreError::NeedsReauth);
             }
+            Err(e @ CoreError::NeedsSendPermission) => {
+                // Every send of the account needs it, so they wait together
+                // until the user decides.
+                tracing::info!(
+                    account_id,
+                    action_id,
+                    "sends wait for permission to use Graph"
+                );
+                let reason = e.to_string();
+                let saved = reason.clone();
+                let retry_at = now_ms().saturating_add(crate::graph_send::PERMISSION_RETRY_MS);
+                let waiting = ctx
+                    .db
+                    .write(move |conn| {
+                        repo::graph_sends::wait(conn, account_id, action_id, retry_at, &saved)
+                    })
+                    .await?;
+                for &action_id in &waiting {
+                    ctx.bus.emit(CoreEvent::ActionState {
+                        action_id,
+                        state: "paused".into(),
+                        error: Some(reason.clone()),
+                    });
+                }
+                ctx.bus.emit(CoreEvent::SendPermissionNeeded {
+                    account_id,
+                    action_ids: waiting,
+                });
+                break;
+            }
             Err(e @ CoreError::RateLimited { .. }) => {
                 // This slice stops so the account backs off as a whole.
                 let until = defer_limited(ctx, action_id, &e).await?;
@@ -231,7 +261,11 @@ async fn execute_actions(
             }
             Err(e) => {
                 let msg = e.to_string();
-                if action.kind == "send" && is_connection_failure(&msg) {
+                // A refusal is final, whatever words it quotes.
+                if action.kind == "send"
+                    && !matches!(e, CoreError::ExchangeRefused(_))
+                    && is_connection_failure(&msg)
+                {
                     // SMTP has no shared session whose successful connection
                     // can gate this independent worker. A refused/timed-out
                     // connection means the transport is unavailable, not that
@@ -1543,6 +1577,12 @@ async fn send_action(
             .write(move |conn| repo::actions::forget_end_of_data(conn, action_id))
             .await?;
     }
+    if action.payload["needsSendPermission"].as_bool() == Some(true) {
+        let action_id = action.id;
+        ctx.db
+            .write(move |conn| repo::graph_sends::stop_waiting(conn, action_id))
+            .await?;
+    }
     // A send queued before the account stopped sending fails for good.
     if !config.sends_mail() {
         return Err(CoreError::NotFound(format!(
@@ -1610,11 +1650,6 @@ async fn send_action(
     // Exchange takes the message over its web services, which file it in
     // Sent Items; the others hand it to an SMTP server.
     let exchange = config.mail_protocol == MailProtocol::Exchange;
-    let auth = if exchange {
-        None
-    } else {
-        Some(smtp::account_auth(ctx, config).await?)
-    };
     // A draft the Exchange server has, as one written in Outlook, is a
     // message of its own there, which goes once this one is sent.
     let server_draft = if exchange {
@@ -1670,46 +1705,26 @@ async fn send_action(
         already_sent,
         "smtp send: dispatching",
     );
+    // Graph's copy in Sent is Exchange's own, whatever the account's policy.
+    let mut through_graph = false;
     let submitted = if already_sent {
         Ok(())
-    } else if let Some(auth) = &auth {
-        match smtp::send_raw_before(
-            config,
-            auth,
-            &from,
-            &recipients,
-            &raw,
+    } else if !exchange {
+        let message = crate::graph_send::Message {
+            from: &from,
+            recipients: &recipients,
+            raw: &raw,
             deadline,
-            end_of_data(),
-        )
-        .await
-        {
-            Err(CoreError::Auth(_)) if config.auth_kind == AuthKind::Oauth2 => {
-                // AUTH rejection happens before MAIL FROM/DATA, so it is safe
-                // to invalidate an unexpectedly stale provider token and retry
-                // the connection once without risking a duplicate delivery.
-                tracing::info!(
-                    account_id = config.id,
-                    provider = ?config.provider,
-                    "SMTP rejected cached OAuth token; refreshing once"
-                );
-                if let smtp::SmtpAuth::XOAuth2(rejected) = auth {
-                    crate::sync::engine::invalidate_rejected(ctx, config, rejected).await?;
-                }
-                let retry_auth =
-                    smtp::SmtpAuth::XOAuth2(crate::sync::engine::access_token(ctx, config).await?);
-                smtp::send_raw_before(
-                    config,
-                    &retry_auth,
-                    &from,
-                    &recipients,
-                    &raw,
-                    deadline,
-                    end_of_data(),
-                )
-                .await
+        };
+        match crate::graph_send::submit(ctx, config, &message, &end_of_data).await? {
+            crate::graph_send::Submission::Smtp(answer) => answer,
+            crate::graph_send::Submission::Graph => {
+                through_graph = true;
+                Ok(())
             }
-            result => result,
+            crate::graph_send::Submission::SenderRefused(message) => {
+                Err(CoreError::ExchangeRefused(message))
+            }
         }
     } else {
         // A sender the server refused shows next to the identity, as over
@@ -1832,7 +1847,7 @@ async fn send_action(
             let current = repo::accounts::get_config(&tx, account_id)?
                 .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?;
             let should_append_sent = match current.mail_protocol {
-                MailProtocol::Imap => current.appends_sent_copies(),
+                MailProtocol::Imap => !through_graph && current.appends_sent_copies(),
                 // The local Sent folder is the only one a POP3 account has.
                 MailProtocol::Pop3 => false,
                 // Mail kept on this device is never sent.
