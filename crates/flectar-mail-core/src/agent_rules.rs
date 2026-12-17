@@ -93,6 +93,8 @@ impl Core {
                     // be turned off.
                     if !only_switched(before, &rule) {
                         rules::check_saved(&tx, &rule)?;
+                    } else if rule.enabled {
+                        rules::check_twin(&tx, &rule)?;
                     }
                 } else {
                     rules::check_saved(&tx, &rule)?;
@@ -270,7 +272,8 @@ pub fn only_switched(before: &MailRule, after: &MailRule) -> bool {
         }
 }
 
-fn order(conn: &Connection) -> Result<Vec<i64>> {
+/// Every rule's id, in order.
+pub(crate) fn order(conn: &Connection) -> Result<Vec<i64>> {
     Ok(repo::rules::list(conn)?
         .into_iter()
         .map(|rule| rule.id)

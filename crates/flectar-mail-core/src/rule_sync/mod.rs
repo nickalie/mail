@@ -84,7 +84,8 @@ pub enum SyncEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncLogEntry {
     pub activity: AgentActivity,
-    /// None for an entry that a newer version wrote another way.
+    /// None for an entry that a newer version wrote another way. An entry
+    /// keeps its event as long as the log keeps the entry.
     pub event: Option<SyncEvent>,
 }
 
@@ -216,11 +217,6 @@ async fn stored(ctx: &SyncCtx, account_id: i64, state: ServerRulesState) -> Resu
     Ok(checked)
 }
 
-/// The id of `filter`, as Gmail gives it.
-fn id_of(filter: &Value) -> Option<String> {
-    filter.get("id").and_then(Value::as_str).map(str::to_owned)
-}
-
 /// Keeps `state` as account `account_id`'s.
 async fn save(ctx: &SyncCtx, account_id: i64, state: &State) -> Result<()> {
     let state = state.clone();
@@ -266,7 +262,8 @@ async fn pass(
 }
 
 /// Carries out `writes` on Gmail, at most [`MOST_WRITES`], and keeps in
-/// `state` what each did, as it goes.
+/// `state` what each did, as it goes. A rule whose filter Gmail refuses goes
+/// in `here`.
 async fn write(
     ctx: &SyncCtx,
     account_id: i64,
@@ -277,72 +274,53 @@ async fn write(
 ) -> Result<()> {
     let mut done = 0;
     for write in writes {
-        if done >= MOST_WRITES {
-            break;
-        }
         match write {
             Write::Delete(id) => {
-                filters.delete(&id).await?;
+                if done >= MOST_WRITES {
+                    break;
+                }
                 done += 1;
+                filters.delete(&id).await?;
                 state.doomed.retain(|doomed| *doomed != id);
             }
             Write::Create {
                 rule_id,
                 item,
                 digest,
+                local,
                 origin,
             } => {
+                // A new filter for a linked rule replaces its filter, which
+                // goes: two writes.
+                let replaces = state.links.iter().any(|link| link.rule_id == rule_id);
+                let writes = if replaces { 2 } else { 1 };
+                if done + writes > MOST_WRITES {
+                    break;
+                }
+                done += writes;
                 let form = gmail::canonical(&item);
                 // Should the answer get lost, the next pass knows what this
                 // made.
                 state.pending = Some(merge::pending(rule_id, &item, &digest, origin));
                 save(ctx, account_id, state).await?;
-                let made = match filters.create(&item).await {
-                    Ok(made) => id_of(&made).ok_or_else(|| {
-                        CoreError::Network("Gmail made a filter without an id".into())
-                    })?,
-                    // Gmail keeps one filter of a kind, and refuses another
-                    // ("Filter already exists").
-                    Err(refused @ CoreError::Other(_)) => {
-                        state.pending = None;
-                        let listed = filters.list().await?;
-                        let Some(there) = listed
-                            .iter()
-                            .find(|filter| gmail::canonical(filter) == form)
-                            .and_then(id_of)
-                        else {
-                            return Err(refused);
-                        };
-                        let owner = state
-                            .links
-                            .iter()
-                            .find(|link| link.server_id == there)
-                            .map(|link| link.rule_id);
-                        if owner.is_some_and(|owner| owner != rule_id)
-                            || state.doomed.contains(&there)
-                        {
-                            // Another rule here does the same.
-                            here.push(RuleHere {
-                                rule_id,
-                                why: RuleHereWhy::Twin,
-                            });
-                            save(ctx, account_id, state).await?;
-                            continue;
-                        }
-                        // The user's own, or another device's: they become
-                        // one.
-                        there
-                    }
-                    Err(error) => return Err(error),
-                };
-                done += 1;
+                // An error keeps `pending`, which the next pass reads.
+                let made = create(filters, state, rule_id, &item, &form).await?;
                 state.pending = None;
+                let made = match made {
+                    Ok(made) => made,
+                    Err(why) => {
+                        here.push(RuleHere { rule_id, why });
+                        save(ctx, account_id, state).await?;
+                        continue;
+                    }
+                };
                 let now = now_ms();
                 let replaced = match state.links.iter_mut().find(|link| link.rule_id == rule_id) {
                     Some(link) => {
                         let old = std::mem::replace(&mut link.server_id, made.clone());
                         link.server = form;
                         link.rule = digest;
+                        link.local = local;
                         link.synced_at = now;
                         (old != made).then_some(old)
                     }
@@ -352,7 +330,7 @@ async fn write(
                             server_id: made,
                             server: form,
                             rule: digest,
-                            local: Default::default(),
+                            local,
                             origin,
                             synced_at: now,
                         });
@@ -363,7 +341,6 @@ async fn write(
                     state.doomed.push(old.clone());
                     save(ctx, account_id, state).await?;
                     filters.delete(&old).await?;
-                    done += 1;
                     state.doomed.retain(|doomed| *doomed != old);
                 }
             }
@@ -371,6 +348,51 @@ async fn write(
         save(ctx, account_id, state).await?;
     }
     Ok(())
+}
+
+/// Makes `item`, whose canonical form is `form`, on Gmail for rule
+/// `rule_id`, and gives the id of the filter that does it, or why the rule
+/// stays on this device.
+async fn create(
+    filters: &crate::sync::gmail::Filters,
+    state: &State,
+    rule_id: i64,
+    item: &Value,
+    form: &Value,
+) -> Result<std::result::Result<String, RuleHereWhy>> {
+    let refused = match filters.create(item).await {
+        Ok(made) => {
+            return merge::id_of(&made)
+                .map(|id| Ok(id.to_owned()))
+                .ok_or_else(|| CoreError::Network("Gmail made a filter without an id".into()));
+        }
+        Err(CoreError::Other(refused)) => refused,
+        Err(error) => return Err(error),
+    };
+    // Gmail keeps one filter of a kind, and refuses another ("Filter already
+    // exists").
+    let listed = filters.list().await?;
+    let Some(there) = listed
+        .iter()
+        .find(|filter| gmail::canonical(filter) == *form)
+        .and_then(merge::id_of)
+    else {
+        // Gmail refuses the filter for another reason. The next pass tries
+        // again, and the writes after this one go on.
+        tracing::warn!(rule_id, %refused, "Gmail refused a filter");
+        return Ok(Err(RuleHereWhy::Unsupported));
+    };
+    let owner = state
+        .links
+        .iter()
+        .find(|link| link.server_id == there)
+        .map(|link| link.rule_id);
+    if owner.is_some_and(|owner| owner != rule_id) || state.doomed.iter().any(|id| id == there) {
+        // Another rule here does the same.
+        return Ok(Err(RuleHereWhy::Twin));
+    }
+    // The user's own, or another device's: they become one.
+    Ok(Ok(there.to_owned()))
 }
 
 /// Where account `account_id`'s rules run, as `state` links them, with the
@@ -410,8 +432,8 @@ fn where_rules_run(
 }
 
 /// The name of another rule that syncs with Gmail and makes the same filter
-/// as `rule`, if `rule` is to sync with Gmail. Gmail keeps one filter of a
-/// kind.
+/// as `rule`, if `rule` is to sync with Gmail and the save makes that filter
+/// new. Gmail keeps one filter of a kind.
 pub(crate) fn gmail_twin(conn: &Connection, rule: &MailRule) -> Result<Option<String>> {
     let Some(account_id) = rule.account_id else {
         return Ok(None);
@@ -433,12 +455,20 @@ pub(crate) fn gmail_twin(conn: &Connection, rule: &MailRule) -> Result<Option<St
         return Ok(None);
     };
     let form = gmail::canonical(&item);
+    let makes = |other: &MailRule| {
+        other.account_id == Some(account_id)
+            && other.enabled
+            && gmail::render(other, &context).map(|item| gmail::canonical(&item))
+                == Ok(form.clone())
+    };
+    // A rule that already made this filter, such as a twin that a pass left
+    // on this device, can still change what stays on this device.
+    if repo::rules::get(conn, rule.id)?.is_some_and(|before| makes(&before)) {
+        return Ok(None);
+    }
     for link in state.links.iter().filter(|link| link.rule_id != rule.id) {
         if let Some(other) = repo::rules::get(conn, link.rule_id)?
-            && other.account_id == Some(account_id)
-            && other.enabled
-            && gmail::render(&other, &context).map(|item| gmail::canonical(&item))
-                == Ok(form.clone())
+            && makes(&other)
         {
             return Ok(Some(other.name));
         }

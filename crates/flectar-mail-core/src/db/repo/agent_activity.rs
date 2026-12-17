@@ -61,7 +61,7 @@ const RULE_CHANGE_KEY: &str = "agent-undo:";
 const NOTE_KEY: &str = "rules-sync-log:";
 
 /// Forgets what entries did to the rules once they are gone, undone or too
-/// old to undo at `now`, and their notes once they are gone or that old.
+/// old to undo at `now`, and their notes once they are gone.
 pub fn forget_rule_changes(conn: &Connection, now: i64) -> Result<()> {
     conn.execute(
         &format!(
@@ -72,15 +72,15 @@ pub fn forget_rule_changes(conn: &Connection, now: i64) -> Result<()> {
         ),
         params![now],
     )?;
-    // An undone entry keeps its note, which tells what was undone.
+    // A note tells what its entry did, also once it is undone or too old
+    // to undo.
     conn.execute(
         &format!(
             "DELETE FROM app_settings
              WHERE key GLOB '{NOTE_KEY}*'
-               AND key NOT IN (SELECT '{NOTE_KEY}' || id FROM agent_activity
-                               WHERE occurred_at > ?1 - {UNDO_FOR_MS})"
+               AND key NOT IN (SELECT '{NOTE_KEY}' || id FROM agent_activity)"
         ),
-        params![now],
+        [],
     )?;
     Ok(())
 }
@@ -425,9 +425,9 @@ mod tests {
         claim_undo(&conn, id, 100).unwrap();
         forget_rule_changes(&conn, 100).unwrap();
         assert_eq!(note(&conn, id).unwrap(), Some(kept.clone()));
-        // Too old, it loses it.
+        // Too old to undo, it keeps it.
         forget_rule_changes(&conn, 100 + UNDO_FOR_MS).unwrap();
-        assert_eq!(note(&conn, id).unwrap(), None);
+        assert_eq!(note(&conn, id).unwrap(), Some(kept.clone()));
         // With the entries that go.
         let id = noted(200);
         conn.execute("DELETE FROM agent_activity WHERE id = ?1", params![id])
@@ -435,7 +435,8 @@ mod tests {
         record(&conn, &entry(201, None)).unwrap();
         assert_eq!(note(&conn, id).unwrap(), None);
         noted(300);
-        assert_eq!(key_count(), 1);
+        // Entry 100 and entry 300 keep theirs.
+        assert_eq!(key_count(), 2);
         clear(&conn).unwrap();
         assert_eq!(key_count(), 0);
     }

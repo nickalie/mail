@@ -5891,6 +5891,9 @@ impl Core {
         let account_id = self
             .db
             .write(move |conn| {
+                if enabled && let Some(rule) = repo::rules::get(conn, id)? {
+                    rules::check_twin(conn, &MailRule { enabled, ..rule })?;
+                }
                 repo::rules::set_enabled(conn, id, enabled, now_ms())?;
                 Ok(repo::rules::get(conn, id)?.and_then(|rule| rule.account_id))
             })

@@ -220,6 +220,12 @@ pub(crate) fn check(conn: &Connection, rule: &MailRule) -> Result<()> {
 /// keeps one filter of a kind.
 pub(crate) fn check_saved(conn: &Connection, rule: &MailRule) -> Result<()> {
     check(conn, rule)?;
+    check_twin(conn, rule)
+}
+
+/// Check that `rule` doesn't make the same Gmail filter as another rule that
+/// syncs with Gmail, as a rule that is turned on can.
+pub(crate) fn check_twin(conn: &Connection, rule: &MailRule) -> Result<()> {
     if let Some(other) = crate::rule_sync::gmail_twin(conn, rule)? {
         return Err(CoreError::Other(format!(
             "rule: Gmail already has a filter that does this: rule \u{201c}{other}\u{201d}"

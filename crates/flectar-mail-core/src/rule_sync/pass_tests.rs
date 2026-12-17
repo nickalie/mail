@@ -23,6 +23,8 @@ const FAILS_CREATE: u8 = 2;
 const FAILS_DELETE: u8 = 3;
 /// Another device makes the next filter just before the app does.
 const RACES: u8 = 4;
+/// It refuses the next filter, as one that it can't keep.
+const REFUSES: u8 = 5;
 
 /// A Gmail stand-in.
 struct Gmail {
@@ -53,6 +55,10 @@ impl Gmail {
                     }
                 }
                 "POST" if mode == FAILS_CREATE => failed(),
+                "POST" if mode == REFUSES => {
+                    answer_mode.store(WORKS, Ordering::SeqCst);
+                    (400, json!({ "error": { "message": "Invalid filter" } }))
+                }
                 "POST" => {
                     assert_eq!(target, path);
                     let mut filter: Value = serde_json::from_str(body).unwrap();
@@ -1028,21 +1034,411 @@ async fn the_sync_on_demand_reads_gmail_now() {
     assert!(core.refresh_synced_rules(None).await.unwrap().is_empty());
 }
 
+/// Gmail's filter `id` for A, as the user changed it in Gmail: it also
+/// forwards, which rules can't do.
+fn a_forwards(id: &str) -> Value {
+    filter(
+        id,
+        json!({ "from": "news.example" }),
+        json!({ "removeLabelIds": ["INBOX"], "forward": "sam@work.example" }),
+    )
+}
+
+/// Gmail's filter `id` for A, as the user changed it in Gmail: from
+/// digest.example.
+fn a_from_digest(id: &str) -> Value {
+    filter(
+        id,
+        json!({ "from": "digest.example" }),
+        json!({ "removeLabelIds": ["INBOX"] }),
+    )
+}
+
+async fn read_only_ids(core: &Core) -> Vec<String> {
+    state(core)
+        .await
+        .unwrap()
+        .read_only
+        .into_iter()
+        .map(|item| item.server_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_gmail_edit_that_rules_cant_express_stays_on_gmail() {
+    // Against a newer edit here: the edit gets a filter of its own.
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, b) = merged(&directory, &gmail).await;
+    gmail.remove("F0");
+    gmail.add(a_forwards("fwdA"));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let ours = put(
+        &core,
+        MailRule {
+            conditions: vec![from("letters.example")],
+            ..a.clone()
+        },
+    )
+    .await;
+    sync(&core).await;
+    assert!(gmail.ids().contains(&"fwdA".to_owned()));
+    assert!(read_only_ids(&core).await.contains(&"fwdA".to_owned()));
+    assert_eq!(get(&core, a.id).await, Some(ours));
+    let link = link_of(&core, a.id).await.unwrap();
+    assert_eq!(
+        gmail.like(&link.server).unwrap()["criteria"]["from"],
+        "letters.example"
+    );
+    assert_eq!(
+        log(&core).await[0].event,
+        Some(SyncEvent::LocalNewer { name: "A".into() })
+    );
+
+    // Against a delete here: the filter stays, read-only.
+    gmail.remove("theirsB");
+    gmail.add(filter(
+        "theirsB",
+        json!({ "from": "billing@shop.example" }),
+        json!({ "forward": "sam@work.example" }),
+    ));
+    core.db
+        .write(move |conn| repo::rules::delete(conn, b.id))
+        .await
+        .unwrap();
+    sync(&core).await;
+    assert!(gmail.ids().contains(&"theirsB".to_owned()));
+    assert!(read_only_ids(&core).await.contains(&"theirsB".to_owned()));
+    assert!(state(&core).await.unwrap().doomed.is_empty());
+
+    // With no edit here: the rule goes, until undo.
+    let (core, a) = {
+        let directory = tempfile::tempdir().unwrap();
+        let gmail = Gmail::start().await;
+        let (core, a, _) = merged(&directory, &gmail).await;
+        gmail.remove("F0");
+        gmail.add(a_forwards("F0"));
+        sync(&core).await;
+        assert!(gmail.ids().contains(&"F0".to_owned()));
+        assert!(read_only_ids(&core).await.contains(&"F0".to_owned()));
+        (core, a)
+    };
+    assert_eq!(get(&core, a.id).await, None);
+    assert_eq!(
+        log(&core).await[0].event,
+        Some(SyncEvent::NowReadOnly {
+            name: "A".into(),
+            why: ReadOnlyWhy::Forward,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_rule_turned_off_keeps_gmails_edit_in_the_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    gmail.remove("F0");
+    gmail.add(a_from_digest("F0"));
+    core.db
+        .write(move |conn| repo::rules::set_enabled(conn, a.id, false, now_ms()))
+        .await
+        .unwrap();
+    sync(&core).await;
+    assert!(!gmail.ids().contains(&"F0".to_owned()));
+    let off = get(&core, a.id).await.unwrap();
+    assert!(!off.enabled);
+    assert_eq!(off.conditions, a.conditions);
+    let entry = log(&core).await.remove(0);
+    assert_eq!(
+        entry.event,
+        Some(SyncEvent::LocalNewer { name: "A".into() })
+    );
+    // Undo gives Gmail's version back, on, and a pass makes its filter.
+    assert!(core.undo_agent_activity(entry.activity.id).await.unwrap());
+    let back = get(&core, a.id).await.unwrap();
+    assert!(back.enabled);
+    assert_eq!(back.conditions, vec![from("digest.example")]);
+    until("Gmail's version came back", || {
+        gmail.like(&a_from_digest("")).is_some()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_edit_here_keeps_a_rule_that_gmail_deleted() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, _, b) = merged(&directory, &gmail).await;
+    gmail.remove("theirsB");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let ours = put(
+        &core,
+        MailRule {
+            conditions: vec![condition(
+                RuleField::From,
+                RuleOp::Is,
+                "invoices@shop.example",
+            )],
+            ..b.clone()
+        },
+    )
+    .await;
+    sync(&core).await;
+    assert_eq!(get(&core, b.id).await, Some(ours));
+    let link = link_of(&core, b.id).await.unwrap();
+    let made = gmail.like(&link.server).unwrap();
+    assert_eq!(made["criteria"]["from"], "invoices@shop.example");
+    let entry = log(&core).await.remove(0);
+    assert_eq!(
+        entry.event,
+        Some(SyncEvent::KeptHere {
+            name: "Bills".into()
+        })
+    );
+    // Undo deletes the rule, and a pass its filter.
+    assert!(core.undo_agent_activity(entry.activity.id).await.unwrap());
+    assert_eq!(get(&core, b.id).await, None);
+    until("the filter went", || gmail.like(&made).is_none()).await;
+}
+
+#[tokio::test]
+async fn a_delete_here_wins_over_a_gmail_edit_until_undo() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    // Gmail gave the edit a new id, with the same criteria.
+    gmail.remove("F0");
+    let theirs = filter(
+        "starred",
+        json!({ "from": "news.example" }),
+        json!({ "addLabelIds": ["STARRED"], "removeLabelIds": ["INBOX"] }),
+    );
+    gmail.add(theirs.clone());
+    core.db
+        .write(move |conn| repo::rules::delete(conn, a.id))
+        .await
+        .unwrap();
+    sync(&core).await;
+    assert!(gmail.like(&theirs).is_none());
+    assert_eq!(rules(&core).await.len(), 2);
+    let entry = log(&core).await.remove(0);
+    assert_eq!(
+        entry.event,
+        Some(SyncEvent::ChangedThenDeleted { name: "A".into() })
+    );
+    // Undo restores Gmail's version, and a pass gives it to Gmail.
+    assert!(core.undo_agent_activity(entry.activity.id).await.unwrap());
+    let back = get(&core, a.id).await.unwrap();
+    assert_eq!(back.actions, vec![RuleAction::Archive, RuleAction::Star]);
+    until("Gmail's version came back", || {
+        gmail.like(&theirs).is_some()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deleted_rule_doesnt_pair_with_an_unrelated_filter() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    // The delete here doesn't reach Gmail, and Gmail loses A's filter and
+    // gets another.
+    core.db
+        .write(move |conn| repo::rules::delete(conn, a.id))
+        .await
+        .unwrap();
+    gmail.remove("F0");
+    let other = filter(
+        "other",
+        json!({ "subject": "Receipt" }),
+        json!({ "addLabelIds": ["STARRED"] }),
+    );
+    gmail.add(other);
+    sync(&core).await;
+    assert!(gmail.ids().contains(&"other".to_owned()));
+    assert_eq!(
+        log(&core).await[0].event,
+        Some(SyncEvent::Added {
+            name: "Subject “Receipt”".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_rule_stays_here_when_gmail_has_a_thousand_filters() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let core = core(&directory, &gmail, true).await;
+    for at in 0..merge::MOST_FILTERS {
+        gmail.add(filter(
+            &format!("fwd{at}"),
+            json!({ "from": format!("sender{at}.example") }),
+            json!({ "forward": "sam@work.example" }),
+        ));
+    }
+    let (a, _) = a_and_b();
+    let a = put(&core, a).await;
+    let checked = sync(&core).await;
+    assert_eq!(gmail.filters().len(), merge::MOST_FILTERS);
+    assert_eq!(
+        checked.here,
+        vec![RuleHere {
+            rule_id: a.id,
+            why: RuleHereWhy::Limit,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_twin_left_here_can_change_but_not_turn_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    // The same filter as A, saved before the check.
+    let twin = put(
+        &core,
+        MailRule {
+            id: 0,
+            name: "News".into(),
+            ..a.clone()
+        },
+    )
+    .await;
+    let checked = sync(&core).await;
+    assert!(checked.here.contains(&RuleHere {
+        rule_id: twin.id,
+        why: RuleHereWhy::Twin,
+    }));
+    // What stays on this device can change.
+    let renamed = MailRule {
+        name: "Newsletters".into(),
+        stop: true,
+        ..twin.clone()
+    };
+    let renamed = core.save_mail_rule(renamed).await.unwrap();
+    let (renamed, _) = core
+        .save_agent_rule(
+            MailRule {
+                name: "Letters".into(),
+                ..renamed.clone()
+            },
+            Some(renamed),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // Off, it can't come on again.
+    core.set_mail_rule_enabled(twin.id, false).await.unwrap();
+    let refused = core.set_mail_rule_enabled(twin.id, true).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("Gmail already has a filter that does this: rule “A”"),
+        "{refused}"
+    );
+    let off = get(&core, twin.id).await.unwrap();
+    assert!(!off.enabled);
+    assert!(
+        core.save_agent_rule(
+            MailRule {
+                enabled: true,
+                ..off.clone()
+            },
+            Some(off),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(renamed.name, "Letters");
+}
+
+#[tokio::test]
+async fn a_pass_counts_both_writes_of_a_replaced_filter() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let core = core(&directory, &gmail, true).await;
+    let made = core
+        .db
+        .write(|conn| {
+            (0..30)
+                .map(|at| {
+                    let rule = rule(
+                        &format!("Rule {at}"),
+                        vec![from(&format!("sender{at}.example"))],
+                        vec![RuleAction::MarkRead],
+                    );
+                    repo::rules::save(conn, &rule, now_ms())
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        .unwrap();
+    sync(&core).await;
+    for rule in &made {
+        put(
+            &core,
+            MailRule {
+                actions: vec![RuleAction::Star],
+                ..rule.clone()
+            },
+        )
+        .await;
+    }
+    let before = gmail.count();
+    sync(&core).await;
+    let writes = gmail
+        .requests_since(before)
+        .iter()
+        .filter(|(method, _)| method != "GET")
+        .count();
+    assert_eq!(writes, MOST_WRITES);
+    sync(&core).await;
+    assert_eq!(gmail.filters().len(), 30);
+    assert!(
+        gmail
+            .filters()
+            .iter()
+            .all(|filter| filter["action"]["addLabelIds"] == json!(["STARRED"]))
+    );
+}
+
+#[tokio::test]
+async fn a_filter_that_gmail_refuses_doesnt_hold_up_the_rest() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let core = core(&directory, &gmail, true).await;
+    let (a, b) = a_and_b();
+    let (a, b) = (put(&core, a).await, put(&core, b).await);
+    gmail.set(REFUSES);
+    let checked = sync(&core).await;
+    assert!(checked.here.contains(&RuleHere {
+        rule_id: a.id,
+        why: RuleHereWhy::Unsupported,
+    }));
+    assert!(link_of(&core, b.id).await.is_some());
+    // The next pass tries again.
+    sync(&core).await;
+    assert!(link_of(&core, a.id).await.is_some());
+}
+
 #[test]
 fn a_gone_filter_pairs_with_a_new_one_when_only_one_fits() {
     let item = |from: &str, label: &str| json!({ "criteria": { "from": from }, "action": { "addLabelIds": [label] } });
     // One gone and one new.
     assert_eq!(
-        merge::pairs(&[&item("a", "X")], &[item("b", "Y")]),
+        merge::pairs(&[&item("a", "X")], &[item("b", "Y")], true),
         vec![(0, 0)]
     );
     // Else by the same criteria, then the same action.
     let gone = [item("a", "X"), item("b", "Y")];
     let gone = gone.iter().collect::<Vec<_>>();
     assert_eq!(
-        merge::pairs(&gone, &[item("c", "Y"), item("a", "Z")]),
+        merge::pairs(&gone, &[item("c", "Y"), item("a", "Z")], true),
         vec![(0, 1), (1, 0)]
     );
     // Two that fit as well: no pair.
-    assert!(merge::pairs(&gone, &[item("c", "Y"), item("d", "Y")]).is_empty());
+    assert!(merge::pairs(&gone, &[item("c", "Y"), item("d", "Y")], true).is_empty());
+    // Not by count: only by the same parts.
+    assert!(merge::pairs(&[&item("a", "X")], &[item("b", "Y")], false).is_empty());
 }
