@@ -469,14 +469,19 @@ mod tests {
 
         /// Starts the app with its own data and cache folders.
         async fn start_with(paths: flectar_mail_core::config::Paths) -> Self {
+            let data_dir = paths.data_dir.clone();
+            let core = flectar_mail_core::Core::start_mail_ui(paths).await.unwrap();
+            Self::connect(core, &data_dir).await
+        }
+
+        /// Connects a host to the app of `core`, whose data is in `data_dir`.
+        async fn connect(core: flectar_mail_core::Core, data_dir: &std::path::Path) -> Self {
             use flectar_mail_core::models::{
                 AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings,
                 MailProtocol, PortableAccountConfig, Provider,
             };
 
-            let data_dir = paths.data_dir.clone();
-            let data_dir = data_dir.as_path();
-            let core = Arc::new(flectar_mail_core::Core::start_mail_ui(paths).await.unwrap());
+            let core = Arc::new(core);
             core.import_account_configs(vec![PortableAccountConfig {
                 email: "alex@example.com".into(),
                 display_name: None,
@@ -3913,6 +3918,526 @@ mod tests {
         heard().await;
         assert!(undo(&host).await);
         heard().await;
+    }
+
+    /// Each message as the user sees it: its folder, read, starred and its
+    /// labels, in the order of the ids. Also the count of rules and of mail
+    /// actions that wait for a server.
+    async fn mailbox(host: &ConnectedHost) -> (Vec<(i64, i64, bool, bool, String)>, i64, i64) {
+        host.core
+            .db
+            .read(|conn| {
+                let (messages, rules, actions): (String, i64, i64) = conn.query_row(
+                    "SELECT (SELECT json_group_array(json_array(id, folder_id, is_read,
+                                is_starred, labels)) FROM (
+                                SELECT id, folder_id, is_read, is_starred,
+                                    (SELECT COALESCE(GROUP_CONCAT(label_id), '')
+                                     FROM message_labels WHERE message_id = messages.id)
+                                    AS labels
+                                FROM messages ORDER BY id)),
+                            (SELECT COUNT(*) FROM mail_rules),
+                            (SELECT COUNT(*) FROM pending_actions)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let messages = serde_json::from_str::<Vec<(i64, i64, i64, i64, String)>>(&messages)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(id, folder_id, read, starred, labels)| {
+                        (id, folder_id, read == 1, starred == 1, labels)
+                    })
+                    .collect();
+                Ok((messages, rules, actions))
+            })
+            .await
+            .unwrap()
+    }
+
+    /// The newest activity log entry of `tool`.
+    async fn entry_of(
+        host: &ConnectedHost,
+        tool: &str,
+    ) -> flectar_mail_core::models::AgentActivity {
+        host.core
+            .agent_activity(50)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.tool == tool)
+            .unwrap_or_else(|| panic!("no entry of {tool}"))
+    }
+
+    /// Without a change of the settings, agents read rules but change none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn managing_rules_is_off_in_a_new_profile() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut host = ConnectedHost::start(profile.path()).await;
+        let settings = host.core.get_settings().await.unwrap();
+        assert!(settings.agent_access.enabled);
+        assert!(!settings.agent_access.can_manage_rules);
+        let account_id = host.account_id;
+        let before = mailbox(&host).await;
+
+        let tools = host.list_tools().await;
+        let changing = tools
+            .iter()
+            .filter(|tool| {
+                tool["name"].as_str().unwrap().contains("rule")
+                    && tool["annotations"]["readOnlyHint"] == false
+            })
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changing,
+            [
+                "create_rule",
+                "update_rule",
+                "reorder_rules",
+                "delete_rule",
+                "run_rule"
+            ]
+        );
+        for tool in &changing {
+            let arguments = match tool.as_str() {
+                "create_rule" => json!({
+                    "name": "Invoices", "account_id": account_id,
+                    "conditions": from_supplier(), "actions": [{ "action": "star" }],
+                }),
+                "update_rule" => json!({ "rule_id": 1, "enabled": false }),
+                "reorder_rules" => json!({ "rule_ids": [1] }),
+                _ => json!({ "rule_id": 1 }),
+            };
+            let refused = host.call(tool, arguments).await.unwrap_err();
+            assert!(
+                refused.starts_with("Managing rules is off.") && refused.contains("AI agents"),
+                "{tool}: {refused}"
+            );
+            let entry = host.core.agent_activity(1).await.unwrap().remove(0);
+            assert_eq!(
+                (entry.tool.as_str(), entry.outcome, entry.undoable),
+                (
+                    tool.as_str(),
+                    flectar_mail_core::models::AgentOutcome::Refused,
+                    false
+                )
+            );
+        }
+        assert_eq!(mailbox(&host).await, before);
+        let listed = host.call("list_rules", json!({})).await.unwrap();
+        assert_eq!(listed["rules"], json!([]));
+    }
+
+    /// A POP3 server for one account. The test puts new mail in `maildrop`
+    /// while the app runs. Each session sees the mail of its start.
+    async fn pop3_server(maildrop: Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mail = maildrop.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = tcp.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    if write.write_all(b"+OK ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let each = |line: &dyn Fn(usize, &String) -> String| {
+                        let mut reply = String::from("+OK\r\n");
+                        for (index, raw) in mail.iter().enumerate() {
+                            reply.push_str(&line(index + 1, raw));
+                            reply.push_str("\r\n");
+                        }
+                        reply + ".\r\n"
+                    };
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let mut words = line.split(' ');
+                        let command = words.next().unwrap_or_default().to_ascii_uppercase();
+                        let message = words
+                            .next()
+                            .and_then(|number| number.parse::<usize>().ok())
+                            .and_then(|number| mail.get(number.checked_sub(1)?));
+                        let reply = match (command.as_str(), message) {
+                            ("CAPA", _) => "+OK\r\nUSER\r\nUIDL\r\n.\r\n".to_owned(),
+                            ("USER" | "PASS" | "NOOP", _) => "+OK\r\n".to_owned(),
+                            ("UIDL", _) => each(&|number, _| format!("{number} uidl-{number}")),
+                            ("LIST", _) => each(&|number, raw| format!("{number} {}", raw.len())),
+                            ("RETR", Some(raw)) => format!("+OK\r\n{raw}.\r\n"),
+                            ("QUIT", _) => {
+                                let _ = write.write_all(b"+OK bye\r\n").await;
+                                return;
+                            }
+                            _ => "-ERR unsupported\r\n".to_owned(),
+                        };
+                        if write.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn letter(id: &str, from: &str, subject: &str) -> String {
+        format!(
+            "Message-ID: <{id}@mail.example>\r\nFrom: {from}\r\nTo: Me <me@example.com>\r\n\
+             Subject: {subject}\r\nDate: {}\r\n\r\nHello.\r\n",
+            chrono::Utc::now().to_rfc2822()
+        )
+    }
+
+    /// Waits until the message with Message-ID `<id@mail.example>` is in
+    /// `folder_id` and is `read` and `starred` as given.
+    async fn arrives(host: &ConnectedHost, id: &str, folder_id: i64, read: bool, starred: bool) {
+        let message_id = format!("%{id}@mail.example%");
+        let mut seen = None;
+        for _ in 0..200 {
+            let message_id = message_id.clone();
+            seen = host
+                .core
+                .db
+                .read(move |conn| {
+                    let seen: String = conn.query_row(
+                        "SELECT COALESCE((SELECT json_array(folder_id, is_read,
+                            is_starred) FROM messages WHERE message_id LIKE ?1), 'null')",
+                        [message_id],
+                        |row| row.get(0),
+                    )?;
+                    Ok(serde_json::from_str::<Option<(i64, i64, i64)>>(&seen).unwrap())
+                })
+                .await
+                .unwrap();
+            if seen == Some((folder_id, i64::from(read), i64::from(starred))) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{id}: {seen:?}, not ({folder_id}, {read}, {starred})");
+    }
+
+    /// The rule that an agent makes, changes, turns off and on and deletes
+    /// sorts the next new mail at once, as the user's own rules do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_mail_gets_the_actions_of_the_rules_of_agents_at_once() {
+        use flectar_mail_core::models::{
+            AddPasswordAccountArgs, ConnectionSecurity, MailConnectionSettings, MailProtocol,
+        };
+
+        let profile = tempfile::tempdir().unwrap();
+        let paths = flectar_mail_core::config::Paths::for_tests(profile.path());
+        let data_dir = paths.data_dir.clone();
+        // Passwords go to a file of the test, not to the keyring of the system.
+        let core = flectar_mail_core::Core::start_mail_ui_with_credentials(
+            paths,
+            Arc::new(
+                flectar_mail_core::accounts::credentials::DevelopmentFileCredentialStore::new(
+                    profile.path().join("credentials.json"),
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+        let mut host = ConnectedHost::connect(core, &data_dir).await;
+        allow(&host, |access| access.can_manage_rules = true).await;
+        let maildrop = Arc::new(std::sync::Mutex::new(vec![letter(
+            "welcome",
+            "Team <team@mail.example>",
+            "Welcome",
+        )]));
+        let port = pop3_server(maildrop.clone()).await;
+        let account_id = host
+            .core
+            .add_account_password(AddPasswordAccountArgs {
+                email: "me@example.com".into(),
+                display_name: None,
+                username: "me".into(),
+                password: "secret".into(),
+                mail_protocol: MailProtocol::Pop3,
+                jmap_url: String::new(),
+                ews_url: String::new(),
+                incoming_host: "127.0.0.1".into(),
+                incoming_port: port,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_password: None,
+                connection: MailConnectionSettings::new(
+                    ConnectionSecurity::None,
+                    ConnectionSecurity::None,
+                ),
+            })
+            .await
+            .unwrap()
+            .id;
+        let sync = async |host: &ConnectedHost| {
+            for _ in 0..200 {
+                if host.core.sync_accounts(Some(&[account_id])).await.is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the account does not sync");
+        };
+        // The first download is old mail, which rules leave alone.
+        let inbox = host
+            .core
+            .list_folders(Some(account_id))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.role.as_deref() == Some("inbox"))
+            .unwrap()
+            .id;
+        arrives(&host, "welcome", inbox, false, false).await;
+        sync(&host).await;
+        for name in ["Receipts", "Orders"] {
+            host.core
+                .create_folder(account_id, None, name.into())
+                .await
+                .unwrap();
+        }
+        let folder = async |host: &ConnectedHost, name: &str| {
+            host.core
+                .list_folders(Some(account_id))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|folder| folder.display_name == name)
+                .unwrap()
+                .id
+        };
+        let receipts = folder(&host, "Receipts").await;
+        let orders = folder(&host, "Orders").await;
+        let deliver = async |host: &ConnectedHost, id: &str, from: &str| {
+            maildrop
+                .lock()
+                .unwrap()
+                .push(letter(id, from, "Your invoice"));
+            sync(host).await;
+        };
+
+        let made = host
+            .call(
+                "create_rule",
+                json!({
+                    "name": "Invoices", "account_id": account_id,
+                    "conditions": from_supplier(),
+                    "actions": [
+                        { "action": "move", "folder_id": receipts },
+                        { "action": "mark_read" },
+                        { "action": "star" },
+                    ],
+                }),
+            )
+            .await
+            .unwrap();
+        let rule_id = made["rule"]["id"].as_i64().unwrap();
+        let listed = host.call("list_rules", json!({})).await.unwrap();
+        assert_eq!(listed["rules"][0]["id"], rule_id);
+        assert_eq!(listed["rules"][0]["account_id"], account_id);
+        assert_eq!(listed["rules"][0]["enabled"], true);
+        deliver(&host, "first", "Billing <billing@supplier.example>").await;
+        deliver(&host, "friend", "Ana <ana@friend.example>").await;
+        arrives(&host, "first", receipts, true, true).await;
+        arrives(&host, "friend", inbox, false, false).await;
+
+        host.call(
+            "update_rule",
+            json!({
+                "rule_id": rule_id,
+                "actions": [{ "action": "move", "folder_id": orders }],
+            }),
+        )
+        .await
+        .unwrap();
+        deliver(&host, "second", "billing@supplier.example").await;
+        arrives(&host, "second", orders, false, false).await;
+
+        host.call(
+            "update_rule",
+            json!({ "rule_id": rule_id, "enabled": false }),
+        )
+        .await
+        .unwrap();
+        deliver(&host, "third", "billing@supplier.example").await;
+        arrives(&host, "third", inbox, false, false).await;
+
+        host.call(
+            "update_rule",
+            json!({ "rule_id": rule_id, "enabled": true }),
+        )
+        .await
+        .unwrap();
+        deliver(&host, "fourth", "billing@supplier.example").await;
+        arrives(&host, "fourth", orders, false, false).await;
+
+        host.call("delete_rule", json!({ "rule_id": rule_id }))
+            .await
+            .unwrap();
+        let listed = host.call("list_rules", json!({})).await.unwrap();
+        assert_eq!(listed["rules"], json!([]));
+        deliver(&host, "fifth", "billing@supplier.example").await;
+        arrives(&host, "fifth", inbox, false, false).await;
+        // Mail that came before stays where the rule put it.
+        arrives(&host, "first", receipts, true, true).await;
+    }
+
+    /// A count reads the Inbox and changes nothing: no mail, no rule, and
+    /// nothing to undo. A new rule waits for new mail and leaves the Inbox
+    /// as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_count_and_a_new_rule_leave_the_inbox_as_it_is() {
+        let profile = tempfile::tempdir().unwrap();
+        let (mut host, _) = host_with_rules(profile.path()).await;
+        fill_inbox(&host, 1, 10, "billing@supplier.example", 3).await;
+        fill_inbox(&host, 1, 10, "ana@friend.example", 2).await;
+        let actions = json!([
+            { "action": "move", "folder_id": 13 },
+            { "action": "label", "label_id": 7 },
+            { "action": "mark_read" },
+            { "action": "star" },
+        ]);
+        let before = mailbox(&host).await;
+        let rule_id = make_rule(&mut host, "Invoices", actions.clone()).await;
+        let (messages, rules, waiting) = mailbox(&host).await;
+        assert_eq!((&messages, rules, waiting), (&before.0, 1, before.2));
+        let rules = host.core.mail_rules().await.unwrap();
+        let after = mailbox(&host).await;
+
+        for arguments in [
+            json!({ "rule_id": rule_id }),
+            json!({ "account_id": 1, "conditions": from_supplier() }),
+            json!({ "all_accounts": true, "conditions": from_supplier() }),
+        ] {
+            let counted = host.call("preview_rule", arguments.clone()).await.unwrap();
+            assert_eq!(counted["matches"], 3, "{arguments}");
+            let entry = host.core.agent_activity(1).await.unwrap().remove(0);
+            assert_eq!(
+                (entry.tool.as_str(), entry.undoable),
+                ("preview_rule", false)
+            );
+        }
+        assert_eq!(mailbox(&host).await, after);
+        assert_eq!(host.core.mail_rules().await.unwrap(), rules);
+    }
+
+    /// The user undoes the run of a rule and then the rule itself, from the
+    /// activity log, and the Inbox and the rules are as before the agent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_undoes_a_run_and_then_the_rule_that_ran() {
+        let profile = tempfile::tempdir().unwrap();
+        let (mut host, _) = host_with_rules(profile.path()).await;
+        let invoices = fill_inbox(&host, 1, 10, "billing@supplier.example", 4).await;
+        fill_inbox(&host, 1, 10, "ana@friend.example", 2).await;
+        let before = mailbox(&host).await;
+
+        let rule_id = make_rule(
+            &mut host,
+            "Invoices",
+            json!([
+                { "action": "star" },
+                { "action": "label", "label_id": 7 },
+                { "action": "mark_read" },
+                { "action": "move", "folder_id": 13 },
+            ]),
+        )
+        .await;
+        let counted = host
+            .call("preview_rule", json!({ "rule_id": rule_id }))
+            .await
+            .unwrap();
+        assert_eq!(counted["matches"], 4);
+        let ran = host
+            .call("run_rule", json!({ "rule_id": rule_id }))
+            .await
+            .unwrap();
+        assert_eq!((&ran["messages"], &ran["left"]), (&json!(4), &json!(0)));
+        let (messages, _, _) = mailbox(&host).await;
+        for (id, folder_id, read, starred, labels) in &messages {
+            let changed = invoices.contains(id);
+            assert_eq!(
+                (*folder_id, *read, *starred, labels.as_str()),
+                if changed {
+                    (13, true, true, "7")
+                } else {
+                    (10, false, false, "")
+                },
+                "message {id}"
+            );
+        }
+
+        let run = entry_of(&host, "run_rule").await;
+        assert!(run.undoable && run.items == 4);
+        assert!(host.core.undo_agent_activity(run.id).await.unwrap());
+        let (messages, rules, _) = mailbox(&host).await;
+        assert_eq!((&messages, rules), (&before.0, 1));
+
+        let made = entry_of(&host, "create_rule").await;
+        assert!(made.undoable);
+        assert!(host.core.undo_agent_activity(made.id).await.unwrap());
+        assert!(host.core.mail_rules().await.unwrap().is_empty());
+        assert_eq!(mailbox(&host).await.0, before.0);
+        for tool in ["run_rule", "create_rule"] {
+            let entry = entry_of(&host, tool).await;
+            assert!(entry.undone && !entry.undoable, "{tool}");
+        }
+        let gone = host
+            .call("run_rule", json!({ "rule_id": rule_id }))
+            .await
+            .unwrap_err();
+        assert!(
+            gone.contains(&format!("no rule with id {rule_id}")),
+            "{gone}"
+        );
+    }
+
+    /// A rule of an agent runs only on the Inbox of an account that agents
+    /// can see. Mail in hidden folders and hidden accounts stays as it is,
+    /// and the answer holds no words of the mail.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_leaves_mail_that_agents_cannot_see_alone() {
+        let profile = tempfile::tempdir().unwrap();
+        let (mut host, other) = host_with_rules(profile.path()).await;
+        let seen = fill_inbox(&host, 1, 10, "billing@supplier.example", 2).await;
+        fill_inbox(&host, 1, 14, "billing@supplier.example", 2).await;
+        fill_inbox(&host, 1, 11, "billing@supplier.example", 1).await;
+        fill_inbox(&host, other, 20, "billing@supplier.example", 2).await;
+        allow(&host, move |access| {
+            access.hidden_folders = vec![14];
+            access.hidden_accounts = vec![other];
+        })
+        .await;
+        let before = mailbox(&host).await;
+
+        let rule_id = make_rule(
+            &mut host,
+            "Invoices",
+            json!([{ "action": "star" }, { "action": "mark_read" }]),
+        )
+        .await;
+        let counted = host
+            .call("preview_rule", json!({ "rule_id": rule_id }))
+            .await
+            .unwrap();
+        assert_eq!(counted["matches"], 2);
+        let ran = host
+            .call("run_rule", json!({ "rule_id": rule_id }))
+            .await
+            .unwrap();
+        assert_eq!(ran["messages"], 2);
+        for answer in [&counted, &ran] {
+            let answer = answer.to_string();
+            for words in ["Secret", "billing", "Private", "team@example.com"] {
+                assert!(!answer.contains(words), "{words}: {answer}");
+            }
+        }
+        let (messages, _, _) = mailbox(&host).await;
+        for ((id, folder_id, read, starred, labels), old) in messages.iter().zip(&before.0) {
+            if seen.contains(id) {
+                assert_eq!((*folder_id, *read, *starred), (10, true, true), "{id}");
+            } else {
+                assert_eq!(&(*id, *folder_id, *read, *starred, labels.clone()), old);
+            }
+        }
     }
 
     #[tokio::test]

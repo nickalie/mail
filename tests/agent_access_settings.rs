@@ -1,6 +1,6 @@
 //! Settings → AI agents: "Attach files" is a switch of its own, under "Write
 //! drafts", and it works only while agents can write drafts. "Manage rules" is
-//! off until the user turns it on.
+//! off until the user turns it on, and a second click turns it off.
 
 use flectar_mail::{AccountRow, AgentAccess, AgentActivityEntry, AppWindow, MotionSettings};
 use i_slint_core::accessibility::{AccessibilityAction, AccessibleStringProperty};
@@ -124,6 +124,12 @@ fn attach_files_follows_write_drafts_and_manage_rules_starts_off() {
     draw();
     assert_eq!(*rule_changes.borrow(), [true]);
     assert!(access.get_can_manage_rules());
+    // A second click turns it off again.
+    let rules = switch(&app, "Manage rules");
+    rules.accessible_action(&AccessibilityAction::Default);
+    draw();
+    assert_eq!(*rule_changes.borrow(), [true, false]);
+    assert!(!access.get_can_manage_rules());
 
     // For a look at the page: FLECTAR_SCREENSHOT_DIR=<folder>.
     if let Some(folder) = std::env::var_os("FLECTAR_SCREENSHOT_DIR") {
