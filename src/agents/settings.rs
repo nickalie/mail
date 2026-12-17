@@ -3,12 +3,11 @@
 //! what agents did.
 
 use super::shell_word;
-use crate::date_format::{self, DateStyle};
+use crate::date_format;
 use crate::ui_message::{AppWindowMessages, UiMessage, translated};
 use crate::{
     AgentAccess as AccessUi, AgentAccount, AgentActivityEntry, AgentFolder, AppWindow, InboxState,
 };
-use chrono::{Local, Timelike};
 use flectar_mail_core::{
     Core,
     models::{AgentAccess, AgentActivity, AgentOutcome, FolderInfo, roles},
@@ -496,7 +495,7 @@ fn activity_row(
         id: i32::try_from(entry.id).unwrap_or_default(),
         undoable: entry.undoable,
         undone: entry.undone,
-        time: activity_time(entry.occurred_at).into(),
+        time: date_format::clock_or_day(entry.occurred_at).into(),
         agent: entry.agent.as_str().into(),
         action: translated(app, &action),
         detail: detail.join(" · ").into(),
@@ -525,25 +524,6 @@ fn changes_rules(tool: &str) -> bool {
         tool,
         "create_rule" | "update_rule" | "reorder_rules" | "delete_rule"
     )
-}
-
-/// The time today, or the day and time before that.
-fn activity_time(occurred_at: i64) -> String {
-    let Some(time) =
-        chrono::DateTime::from_timestamp_millis(occurred_at).map(|time| time.with_timezone(&Local))
-    else {
-        return String::new();
-    };
-    let formats = date_format::current();
-    let clock = formats.time(time.hour(), time.minute());
-    if time.date_naive() == Local::now().date_naive() {
-        clock
-    } else {
-        format!(
-            "{} {clock}",
-            formats.date(DateStyle::ShortDayMonth, time.date_naive())
-        )
-    }
 }
 
 /// How an agent's app starts the bridge, for the setup the page shows.

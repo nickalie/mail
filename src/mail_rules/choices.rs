@@ -4,9 +4,12 @@
 use crate::MailboxRole;
 use crate::mail_scope::label_role;
 use flectar_mail_core::models::{
-    Account, FolderInfo, Label, MailProtocol, MailRule, Provider, RuleAction, RuleField,
-    RuleHereWhy, RuleOp, ServerRules, ServerRulesState,
+    Account, FolderInfo, Label, MailProtocol, MailRule, Provider, ReadOnlyWhy, RuleAction,
+    RuleCondition, RuleField, RuleHereWhy, RuleOp, ServerRules, ServerRulesState, SyncNote,
 };
+use flectar_mail_core::rule_sync::state::SyncProvider;
+use flectar_mail_core::rule_sync::view::{SyncPlace, SyncView};
+use flectar_mail_core::rule_sync::{SyncEvent, gmail, outlook};
 
 /// What a category the rule editor offers is called.
 #[derive(Clone, Debug, PartialEq)]
@@ -280,32 +283,232 @@ pub(super) fn place(
     let why = checked
         .iter()
         .find_map(|server| server.here.iter().find(|here| here.rule_id == rule.id))
-        .map_or("", |here| match here.why {
-            RuleHereWhy::Pattern => "pattern",
-            RuleHereWhy::Attachments => "attachments",
-            RuleHereWhy::Case => "case",
-            RuleHereWhy::Name => "name",
-            RuleHereWhy::Folder => "folder",
-            RuleHereWhy::Label => "label",
-            RuleHereWhy::Unsupported => "unsupported",
-            RuleHereWhy::After => "after",
-            RuleHereWhy::Text => "text",
-            RuleHereWhy::Address => "address",
-            RuleHereWhy::Combined => "combined",
-            RuleHereWhy::Size => "size",
-            RuleHereWhy::Order => "order",
-            // The reasons of the sync with Gmail and Outlook, which nothing
-            // gives yet.
-            RuleHereWhy::Field
-            | RuleHereWhy::Compare
-            | RuleHereWhy::Quote
-            | RuleHereWhy::Action
-            | RuleHereWhy::Labels
-            | RuleHereWhy::AllAccounts
-            | RuleHereWhy::Twin
-            | RuleHereWhy::Limit => "unsupported",
-        });
+        .map_or("", |here| why_name(here.why));
     ("app", why)
+}
+
+/// The name of `why` for the editor's `place-why`.
+fn why_name(why: RuleHereWhy) -> &'static str {
+    match why {
+        RuleHereWhy::Pattern => "pattern",
+        RuleHereWhy::Attachments => "attachments",
+        RuleHereWhy::Case => "case",
+        RuleHereWhy::Name => "name",
+        RuleHereWhy::Folder => "folder",
+        RuleHereWhy::Label => "label",
+        RuleHereWhy::Unsupported => "unsupported",
+        RuleHereWhy::After => "after",
+        RuleHereWhy::Text => "text",
+        RuleHereWhy::Address => "address",
+        RuleHereWhy::Combined => "combined",
+        RuleHereWhy::Size => "size",
+        RuleHereWhy::Order => "order",
+        // The reasons of the sync with Gmail and Outlook.
+        RuleHereWhy::Field => "field",
+        RuleHereWhy::Compare => "compare",
+        RuleHereWhy::Quote => "quote",
+        RuleHereWhy::Action => "action",
+        RuleHereWhy::Labels => "labels",
+        RuleHereWhy::AllAccounts => "all-accounts",
+        RuleHereWhy::Twin => "twin",
+        RuleHereWhy::Limit => "limit",
+    }
+}
+
+/// The name of `provider` for the page: "gmail" or "outlook".
+pub(super) fn provider_name(provider: SyncProvider) -> &'static str {
+    match provider {
+        SyncProvider::Gmail => "gmail",
+        SyncProvider::Outlook => "outlook",
+    }
+}
+
+/// Where `rule` runs, as the list and the editor tell, also for an account
+/// that syncs its rules with Gmail or Outlook (`syncs`): the place, why it
+/// runs on this device, and the server that the rule's account syncs with,
+/// if it does. A rule of all accounts tells how to sync it ("all-gmail" or
+/// "all-outlook"). Empty for a rule that is off.
+pub(super) fn where_runs(
+    rule: &MailRule,
+    accounts: &[Account],
+    servers: &[ServerRules],
+    syncs: &[SyncView],
+) -> (&'static str, &'static str, &'static str) {
+    if !rule.enabled {
+        return ("", "", "");
+    }
+    let view = syncs
+        .iter()
+        .find(|view| Some(view.account_id) == rule.account_id);
+    if let Some(view) = view
+        && let Some(found) = view.rules.iter().find(|found| found.rule_id == rule.id)
+    {
+        let provider = provider_name(view.provider);
+        return match found.place {
+            SyncPlace::Synced => (provider, "", provider),
+            SyncPlace::Waiting => ("waiting", "", provider),
+            SyncPlace::Here(why) => ("app", why_name(why), provider),
+        };
+    }
+    match place(rule, accounts, servers) {
+        (place, "all-accounts") => {
+            let all = match syncs.first().map(|view| view.provider) {
+                Some(SyncProvider::Outlook) => "all-outlook",
+                _ => "all-gmail",
+            };
+            (place, all, "")
+        }
+        (place, why) => (place, why, ""),
+    }
+}
+
+/// The server that a change of `rule` also goes to: "gmail" or "outlook"
+/// when the rule's account syncs, and the server has the rule or waits for
+/// it. A Gmail rule that is off has no filter.
+pub(super) fn syncs_with(rule: &MailRule, syncs: &[SyncView]) -> &'static str {
+    let Some(view) = syncs
+        .iter()
+        .find(|view| Some(view.account_id) == rule.account_id)
+    else {
+        return "";
+    };
+    let on_server = view.rules.iter().any(|found| {
+        found.rule_id == rule.id && matches!(found.place, SyncPlace::Synced | SyncPlace::Waiting)
+    });
+    match view.provider {
+        SyncProvider::Gmail if !rule.enabled => "",
+        provider if on_server => provider_name(provider),
+        _ => "",
+    }
+}
+
+/// What the editor tells under each condition of a rule that syncs with
+/// `provider`, by the condition's field and comparison, as the editor lists
+/// them.
+pub(super) fn condition_notes(provider: SyncProvider) -> Vec<Vec<&'static str>> {
+    FIELDS
+        .iter()
+        .map(|field| {
+            ops(*field)
+                .into_iter()
+                .map(|(op, negate)| {
+                    let condition = RuleCondition {
+                        field: *field,
+                        header: String::new(),
+                        op,
+                        value: String::new(),
+                        negate,
+                    };
+                    let note = match provider {
+                        SyncProvider::Gmail => gmail::note(&condition),
+                        SyncProvider::Outlook => outlook::note(&condition),
+                    };
+                    note.map_or("", note_name)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The name of `note` for the editor. The notes about the whole rule show
+/// by their own conditions.
+fn note_name(note: SyncNote) -> &'static str {
+    match note {
+        SyncNote::Words => "words",
+        SyncNote::Bcc => "bcc",
+        SyncNote::WholeMessage => "whole-message",
+        SyncNote::Attachments => "attachments",
+        SyncNote::Size => "size",
+        SyncNote::Differently => "differently",
+        SyncNote::Name | SyncNote::Stop | SyncNote::AfterMove => "",
+    }
+}
+
+/// The name of `why` for Details.
+pub(super) fn read_only_name(why: ReadOnlyWhy) -> &'static str {
+    match why {
+        ReadOnlyWhy::Forward => "forward",
+        ReadOnlyWhy::DeleteForGood => "delete-for-good",
+        ReadOnlyWhy::Categories => "categories",
+        ReadOnlyWhy::Importance => "importance",
+        ReadOnlyWhy::Action => "action",
+        ReadOnlyWhy::Condition => "condition",
+        ReadOnlyWhy::NoConditions => "no-conditions",
+        ReadOnlyWhy::Combined => "combined",
+        ReadOnlyWhy::Missing => "missing",
+        ReadOnlyWhy::Search => "search",
+        ReadOnlyWhy::Locked => "locked",
+        ReadOnlyWhy::Error => "error",
+    }
+}
+
+/// Where the server items of `syncs` that rules can't express go among
+/// `rules`: as (place, view, item), the item goes before the rule at that
+/// place in `rules`, or after them all at `rules.len()`. Outlook runs its
+/// rules in order, so its items keep their place among the account's rules
+/// that it has. Gmail runs every filter, so its items go at the end.
+pub(super) fn locked_places(rules: &[MailRule], syncs: &[SyncView]) -> Vec<(usize, usize, usize)> {
+    let mut places = Vec::new();
+    for (index, view) in syncs.iter().enumerate() {
+        // The account's rules that Outlook has, by their place in `rules`.
+        let on_server = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                view.rules.iter().any(|found| {
+                    found.rule_id == rule.id
+                        && matches!(found.place, SyncPlace::Synced | SyncPlace::Waiting)
+                })
+            })
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        for (item, found) in view.read_only.iter().enumerate() {
+            let place = match view.provider {
+                SyncProvider::Gmail => rules.len(),
+                SyncProvider::Outlook => {
+                    let before = view
+                        .read_only
+                        .iter()
+                        .filter(|other| other.place < found.place)
+                        .count();
+                    match on_server.get(found.place.saturating_sub(before)) {
+                        Some(at) => *at,
+                        None => on_server.last().map_or(rules.len(), |last| last + 1),
+                    }
+                }
+            };
+            places.push((place, index, item));
+        }
+    }
+    // Stable: the items of one place keep the server's order.
+    places.sort_by_key(|(place, _, _)| *place);
+    places
+}
+
+/// What a change of the sync says: its kind for the page, the rule's name,
+/// and for a first sync the rules from the server, from this device, and
+/// the same on both.
+pub(super) fn event_parts(event: Option<&SyncEvent>) -> (&'static str, String, [usize; 3]) {
+    let Some(event) = event else {
+        return ("", String::new(), [0; 3]);
+    };
+    match event {
+        SyncEvent::Changed { name } => ("changed", name.clone(), [0; 3]),
+        SyncEvent::Deleted { name } => ("deleted", name.clone(), [0; 3]),
+        SyncEvent::Added { name } => ("added", name.clone(), [0; 3]),
+        SyncEvent::LocalNewer { name } => ("local-newer", name.clone(), [0; 3]),
+        SyncEvent::ServerNewer { name } => ("server-newer", name.clone(), [0; 3]),
+        SyncEvent::KeptHere { name } => ("kept-here", name.clone(), [0; 3]),
+        SyncEvent::ChangedThenDeleted { name } => ("changed-then-deleted", name.clone(), [0; 3]),
+        SyncEvent::NowReadOnly { name, .. } => ("now-read-only", name.clone(), [0; 3]),
+        SyncEvent::Removed { name, .. } => ("removed", name.clone(), [0; 3]),
+        SyncEvent::Merged {
+            from_server,
+            from_device,
+            same,
+            ..
+        } => ("merged", String::new(), [*from_server, *from_device, *same]),
+    }
 }
 
 /// What an account's server needs before it runs the rules, as its notice
@@ -781,5 +984,178 @@ mod tests {
             &choices.folders,
             &choices.labels
         ));
+    }
+
+    fn view(
+        account_id: i64,
+        provider: SyncProvider,
+        rules: &[(i64, SyncPlace)],
+        read_only: &[usize],
+    ) -> SyncView {
+        SyncView {
+            account_id,
+            provider,
+            rules: rules
+                .iter()
+                .map(
+                    |(rule_id, place)| flectar_mail_core::rule_sync::view::SyncedRule {
+                        rule_id: *rule_id,
+                        place: *place,
+                    },
+                )
+                .collect(),
+            read_only: read_only
+                .iter()
+                .map(|place| ReadOnlyItem {
+                    server_id: format!("S{place}"),
+                    name: String::new(),
+                    why: ReadOnlyWhy::Forward,
+                    place: *place,
+                    lines: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    use flectar_mail_core::rule_sync::view::ReadOnlyItem;
+
+    #[test]
+    fn rules_that_sync_tell_where_they_are() {
+        let accounts = [
+            account(1, MailProtocol::Gmail),
+            account(2, MailProtocol::Imap),
+        ];
+        let syncs = [view(
+            1,
+            SyncProvider::Gmail,
+            &[
+                (10, SyncPlace::Synced),
+                (11, SyncPlace::Waiting),
+                (12, SyncPlace::Here(RuleHereWhy::Twin)),
+            ],
+            &[],
+        )];
+        // Account 2 runs its rules on its server, as before.
+        let servers = [
+            server(
+                1,
+                ServerRulesState::Runs,
+                &[10],
+                &[(13, RuleHereWhy::AllAccounts)],
+            ),
+            server(2, ServerRulesState::Runs, &[14], &[]),
+        ];
+        let at = |rule: &MailRule| where_runs(rule, &accounts, &servers, &syncs);
+        assert_eq!(at(&mail_rule(10, Some(1))), ("gmail", "", "gmail"));
+        assert_eq!(at(&mail_rule(11, Some(1))), ("waiting", "", "gmail"));
+        assert_eq!(at(&mail_rule(12, Some(1))), ("app", "twin", "gmail"));
+        // Rules of accounts that don't sync are as before.
+        assert_eq!(at(&mail_rule(14, Some(2))), ("server", "", ""));
+        // A rule of all accounts tells how to sync it.
+        assert_eq!(at(&mail_rule(13, None)), ("app", "all-gmail", ""));
+        let off = MailRule {
+            enabled: false,
+            ..mail_rule(10, Some(1))
+        };
+        assert_eq!(at(&off), ("", "", ""));
+
+        // A change goes to Gmail for the rules it has or waits for. A Gmail
+        // rule that is off has no filter there.
+        assert_eq!(syncs_with(&mail_rule(10, Some(1)), &syncs), "gmail");
+        assert_eq!(syncs_with(&mail_rule(11, Some(1)), &syncs), "gmail");
+        assert_eq!(syncs_with(&mail_rule(12, Some(1)), &syncs), "");
+        assert_eq!(syncs_with(&mail_rule(14, Some(2)), &syncs), "");
+        assert_eq!(syncs_with(&off, &syncs), "");
+        let outlook = [view(
+            1,
+            SyncProvider::Outlook,
+            &[(10, SyncPlace::Synced)],
+            &[],
+        )];
+        assert_eq!(syncs_with(&off, &outlook), "outlook");
+    }
+
+    #[test]
+    fn locked_items_keep_their_place_on_outlook_and_end_the_list_on_gmail() {
+        let rules = [
+            mail_rule(1, Some(1)),
+            mail_rule(2, Some(2)),
+            mail_rule(3, Some(1)),
+            mail_rule(4, Some(1)),
+        ];
+        // Outlook runs: S0, rule 1, S2, rule 3, S4, S5. Rule 4 stays here.
+        let outlook = view(
+            1,
+            SyncProvider::Outlook,
+            &[
+                (1, SyncPlace::Synced),
+                (3, SyncPlace::Waiting),
+                (4, SyncPlace::Here(RuleHereWhy::Field)),
+            ],
+            &[0, 2, 4, 5],
+        );
+        let gmail = view(2, SyncProvider::Gmail, &[(2, SyncPlace::Synced)], &[0]);
+        assert_eq!(
+            locked_places(&rules, &[outlook, gmail]),
+            [(0, 0, 0), (2, 0, 1), (3, 0, 2), (3, 0, 3), (4, 1, 0)]
+        );
+        // An account with no rule on the server puts its items at the end.
+        let alone = view(1, SyncProvider::Outlook, &[], &[0, 1]);
+        assert_eq!(locked_places(&rules, &[alone]), [(4, 0, 0), (4, 0, 1)]);
+    }
+
+    #[test]
+    fn conditions_tell_how_the_server_matches() {
+        let gmail = condition_notes(SyncProvider::Gmail);
+        let outlook = condition_notes(SyncProvider::Outlook);
+        let at = |notes: &[Vec<&'static str>], field: RuleField, op: (RuleOp, bool)| {
+            let field_at = FIELDS.iter().position(|known| *known == field).unwrap();
+            let op_at = ops(field).iter().position(|known| *known == op).unwrap();
+            notes[field_at][op_at]
+        };
+        assert_eq!(gmail.len(), FIELDS.len());
+        assert_eq!(
+            at(&gmail, RuleField::From, (RuleOp::Contains, false)),
+            "words"
+        );
+        assert_eq!(at(&gmail, RuleField::From, (RuleOp::Is, false)), "");
+        assert_eq!(
+            at(&gmail, RuleField::ToOrCc, (RuleOp::Contains, false)),
+            "bcc"
+        );
+        assert_eq!(
+            at(&gmail, RuleField::Body, (RuleOp::Contains, false)),
+            "whole-message"
+        );
+        assert_eq!(
+            at(&gmail, RuleField::Attachments, (RuleOp::Exists, false)),
+            "attachments"
+        );
+        assert_eq!(
+            at(&outlook, RuleField::Subject, (RuleOp::Contains, false)),
+            "differently"
+        );
+        assert_eq!(at(&outlook, RuleField::Size, (RuleOp::Over, false)), "size");
+        assert_eq!(at(&outlook, RuleField::From, (RuleOp::Is, false)), "");
+    }
+
+    #[test]
+    fn changes_of_the_sync_tell_what_happened() {
+        assert_eq!(
+            event_parts(Some(&SyncEvent::Deleted {
+                name: "Receipts".into()
+            })),
+            ("deleted", "Receipts".to_owned(), [0; 3])
+        );
+        assert_eq!(
+            event_parts(Some(&SyncEvent::Merged {
+                email: "ana@example.com".into(),
+                from_server: 2,
+                from_device: 1,
+                same: 1,
+            })),
+            ("merged", String::new(), [2, 1, 1])
+        );
+        assert_eq!(event_parts(None), ("", String::new(), [0; 3]));
     }
 }

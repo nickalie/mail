@@ -237,10 +237,14 @@ impl Core {
             .await
     }
 
-    /// The newest `limit` activity log entries, newest first.
+    /// The newest `limit` activity log entries of agents, newest first. The
+    /// changes of the sync of rules with Gmail and Outlook show in Settings →
+    /// Rules, not here.
     pub async fn agent_activity(&self, limit: i64) -> Result<Vec<AgentActivity>> {
         self.db
-            .read(move |conn| repo::agent_activity::list(conn, limit, now_ms()))
+            .read(move |conn| {
+                repo::agent_activity::list_without(conn, crate::rule_sync::TOOL, limit, now_ms())
+            })
             .await
     }
 
@@ -324,9 +328,12 @@ impl Core {
             .await
     }
 
+    /// Clears the log of agents. The log of the sync of rules stays.
     pub async fn clear_agent_activity(&self) -> Result<()> {
         self.db
-            .write(move |conn| repo::agent_activity::clear(conn))
+            .write(move |conn| {
+                repo::agent_activity::clear_without(conn, crate::rule_sync::TOOL, now_ms())
+            })
             .await
     }
 }

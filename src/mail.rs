@@ -3369,6 +3369,47 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
+    /// The accounts whose rules sync with Gmail or Outlook, and where their
+    /// rules are.
+    pub async fn rule_sync_view(
+        &self,
+    ) -> Result<Vec<flectar_mail_core::rule_sync::view::SyncView>, String> {
+        self.core
+            .rule_sync_view()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The newest `limit` changes that the sync of rules made, newest first.
+    pub async fn rule_sync_log(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<flectar_mail_core::rule_sync::SyncLogEntry>, String> {
+        self.core
+            .rule_sync_log(limit)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Take back the change of entry `activity_id` of the log of the sync.
+    /// False when nothing was left to undo.
+    pub async fn undo_rule_sync(&self, activity_id: i64) -> Result<bool, String> {
+        self.core
+            .undo_agent_activity(activity_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Sync the rules of `account_id`, or of each account for None, with
+    /// Gmail now, when the sync is on, so that the page shows the newest.
+    pub async fn refresh_synced_rules(&self, account_id: Option<i64>) -> Result<(), String> {
+        self.core
+            .refresh_synced_rules(account_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     /// Put account `account_id`'s rules on its server now, with the user's
     /// `answer` to what the last try asked.
     pub async fn put_rules_on_server(

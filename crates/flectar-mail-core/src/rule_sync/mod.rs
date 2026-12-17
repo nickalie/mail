@@ -17,6 +17,7 @@ pub mod gmail;
 mod merge;
 pub mod outlook;
 pub mod state;
+pub mod view;
 
 use crate::Core;
 use crate::agent_rules::RuleChange;

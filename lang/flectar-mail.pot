@@ -4189,6 +4189,45 @@ msgid "Run rule"
 msgstr ""
 
 #: ui/app.slint
+msgid "Turn off this rule?"
+msgstr ""
+
+#: ui/app.slint
+msgid ""
+"Gmail filters can't be off, so Flectar Mail deletes the filter from Gmail "
+"and from your other devices. The rule stays here, off."
+msgstr ""
+
+#: ui/app.slint
+msgid "Turning it on again puts the filter back on Gmail."
+msgstr ""
+
+#: ui/app.slint
+#: ui/auto-replies.slint
+#: ui/device-sync.slint
+msgid "Turn off"
+msgstr ""
+
+#: ui/app.slint
+msgid "Delete this rule?"
+msgstr ""
+
+#: ui/app.slint
+msgid ""
+"It's also deleted from Gmail and your other devices that sync with Gmail."
+msgstr ""
+
+#: ui/app.slint
+msgid ""
+"It's also deleted from Outlook and your other devices that sync with Outlook."
+msgstr ""
+
+#: ui/app.slint
+#: ui/components/rule-editor.slint
+msgid "Delete rule"
+msgstr ""
+
+#: ui/app.slint
 msgid "Replace changes made elsewhere?"
 msgstr ""
 
@@ -4323,11 +4362,6 @@ msgstr ""
 
 #: ui/auto-replies.slint
 msgid "Automatic replies are on"
-msgstr ""
-
-#: ui/auto-replies.slint
-#: ui/device-sync.slint
-msgid "Turn off"
 msgstr ""
 
 #: ui/components/account-calendars.slint
@@ -5147,6 +5181,7 @@ msgstr ""
 
 #: ui/components/agent-access-page.slint
 #: ui/components/notice-toast.slint
+#: ui/dialogs/settings-dialog.slint
 msgid "Undo"
 msgstr ""
 
@@ -7632,6 +7667,88 @@ msgid "Remove action {}"
 msgstr ""
 
 #: ui/components/rule-editor.slint
+msgid "Gmail matches whole words, not parts of words."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Gmail also looks at Bcc, and matches whole words."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Gmail looks for these words in the whole message."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Gmail counts attached files its own way."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Outlook counts attachments its own way."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Outlook measures size its own way."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Outlook can match a little differently."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as {} can't look for patterns."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid ""
+"Runs only on this device, as {} looks for text inside a field, not at its "
+"whole text, start or end."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as {} can't test this part of a message."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as a Gmail search can't hold a quotation mark."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as {} can't combine its conditions this way."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as {} can't file mail into one of its folders."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as {} can't keep one of its labels."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as {} can't do one of its actions."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as a Gmail filter adds only one label."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as {} measures size another way."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as another rule already does the same on {}."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as Gmail keeps at most 1,000 filters."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Runs only on this device, as {} can't do all it asks."
+msgstr ""
+
+#: ui/components/rule-editor.slint
 msgid "When new mail meets"
 msgstr ""
 
@@ -7655,6 +7772,10 @@ msgstr ""
 
 #: ui/components/rule-editor.slint
 msgid "Newsletters or Receipts"
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Gmail filters have no names, so the name stays on this device."
 msgstr ""
 
 #: ui/components/rule-editor.slint
@@ -7682,6 +7803,46 @@ msgstr ""
 msgid ""
 "Later rules leave mail this rule matched alone. Moving mail out of the Inbox "
 "always stops them."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid ""
+"Gmail runs every filter that matches, so Stop here works only in Flectar "
+"Mail."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid ""
+"Outlook can still run later rules on mail this rule moves, unless Stop here "
+"is on."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid ""
+"Synced with Gmail, so it runs on Gmail and on your other devices that sync "
+"with Gmail."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid ""
+"Synced with Outlook, so it runs on Outlook and on your other devices that "
+"sync with Outlook."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Waiting to sync with Gmail."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Waiting to sync with Outlook."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "To sync this rule with Gmail, choose a Gmail account."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "To sync this rule with Outlook, choose an Outlook account."
 msgstr ""
 
 #: ui/components/rule-editor.slint
@@ -7778,11 +7939,23 @@ msgid "Run on Inbox…"
 msgstr ""
 
 #: ui/components/rule-editor.slint
-msgid "Delete rule"
+msgid "Save rule"
 msgstr ""
 
 #: ui/components/rule-editor.slint
-msgid "Save rule"
+msgid "Gmail keeps running it. Edit or delete it in Gmail."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Outlook keeps running it. Edit or delete it in Outlook."
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Open Gmail filters"
+msgstr ""
+
+#: ui/components/rule-editor.slint
+msgid "Open Outlook on the web"
 msgstr ""
 
 #: ui/components/search-picker.slint
@@ -11798,6 +11971,31 @@ msgid "No rules yet. New mail stays where it arrives."
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
+msgid "Locked"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Runs on Gmail. Edit it in Gmail."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Runs on Outlook. Edit it in Outlook."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "{} · {}"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+#: ui/views/files-view.slint
+msgid "Details"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Details of {}"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
 msgid "A folder or label it uses is gone. Edit the rule to choose another."
 msgstr ""
 
@@ -11814,11 +12012,35 @@ msgid "{} · On this device"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
+msgid "{} · Synced with Gmail"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "{} · Synced with Outlook"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "{} · Waiting to sync"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
 msgid "On the server"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
 msgid "On some servers"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Synced with Gmail"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Synced with Outlook"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Waiting to sync"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
@@ -11831,6 +12053,18 @@ msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
 msgid "Edit {}"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Changes from Gmail and Outlook"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "{} · Undone"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Undo: {}"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
@@ -13897,6 +14131,246 @@ msgid_plural "Show {n} more receipts"
 msgstr[0] ""
 msgstr[1] ""
 
+#: ui/rules.slint
+msgid "From: {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "To: {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Subject: {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Has the words: {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Matches the Gmail search: {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Doesn't match the Gmail search: {}"
+msgstr ""
+
+#: ui/rules.slint
+#: ui/views/mail-list-pane.slint
+msgid "Has attachments"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Larger than {} KB"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Smaller than {} KB"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Another condition: {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Adds the label {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Removes the label {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Skips the Inbox"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Marks it as read"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Stars it"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Moves it to Trash"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Marks it as important"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Never marks it as important"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Never sends it to Spam"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Puts it in the category {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Forwards it to {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Moves it to a folder"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Copies it to a folder"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Deletes it for good"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Marks its importance as {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Gives it the categories {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Stops the rules after it"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Turned off in Outlook"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Another action: {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Except: {}"
+msgstr ""
+
+#: ui/rules.slint
+msgid "Flectar Mail rules can't forward mail, so this stays as it is in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"Flectar Mail rules can't delete mail for good, so this stays as it is in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"Flectar Mail rules can't give mail these categories, so this stays as it is "
+"in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"Flectar Mail rules can't mark how important mail is, so this stays as it is "
+"in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"Flectar Mail rules can't do one of the things it does, so this stays as it "
+"is in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"Flectar Mail rules can't test one of its conditions, so this stays as it is "
+"in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"It has no conditions, and a Flectar Mail rule needs one, so this stays as it "
+"is in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"Flectar Mail rules can't combine its conditions this way, so this stays as "
+"it is in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"It uses a label or folder that isn't on this device, so this stays as it is "
+"in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"It uses a Gmail search that Flectar Mail can't read, so this stays as it is "
+"in Gmail."
+msgstr ""
+
+#: ui/rules.slint
+msgid "Outlook marks it as read-only, so this stays as it is in Outlook."
+msgstr ""
+
+#: ui/rules.slint
+msgid "Outlook reports an error in it, so this stays as it is in Outlook."
+msgstr ""
+
+#: ui/rules.slint
+msgid "Flectar Mail rules can't do what it does, so this stays as it is in {}."
+msgstr ""
+
+#: ui/rules.slint
+msgid "{} changed the rule “{}”."
+msgstr ""
+
+#: ui/rules.slint
+msgid "{} deleted the rule “{}”."
+msgstr ""
+
+#: ui/rules.slint
+msgid "{} added the rule “{}”."
+msgstr ""
+
+#: ui/rules.slint
+msgid "{} had another version of “{}”. Your edit on this device was newer."
+msgstr ""
+
+#: ui/rules.slint
+msgid "{} changed the rule “{}” after your edit on this device."
+msgstr ""
+
+#: ui/rules.slint
+msgid "The rule “{}” was deleted in {}. Your edit on this device kept it."
+msgstr ""
+
+#: ui/rules.slint
+msgid "The rule “{}” was changed in {} before you deleted it."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"{} changed the rule “{}” into one that Flectar Mail can't edit. It still "
+"runs there."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"The rule “{}” was removed from {}, as it can't run it now. It runs on "
+"this device."
+msgstr ""
+
+#: ui/rules.slint
+msgid ""
+"Synced the rules with {} for {}: {} from {}, {} from this device, {} the "
+"same on both."
+msgstr ""
+
+#: ui/rules.slint
+msgid "{} changed the rules."
+msgstr ""
+
 #: ui/shared-mailboxes.slint
 msgid ""
 "Open a mailbox your organization shares with you, such as a team's address. "
@@ -14565,10 +15039,6 @@ msgid "Preview"
 msgstr ""
 
 #: ui/views/files-view.slint
-msgid "Details"
-msgstr ""
-
-#: ui/views/files-view.slint
 msgid "Select a file to preview"
 msgstr ""
 
@@ -14928,10 +15398,6 @@ msgstr ""
 
 #: ui/views/mail-list-pane.slint
 msgid "Unread"
-msgstr ""
-
-#: ui/views/mail-list-pane.slint
-msgid "Has attachments"
 msgstr ""
 
 #: ui/views/mail-list-pane.slint

@@ -40,7 +40,7 @@ export { Unsubscribe } from "unsubscribe.slint";
 export { AccountDiscovery, DavLookup } from "account-discovery.slint";
 export { BlockSender } from "block-sender.slint";
 export { ContactImport } from "contact-import.slint";
-export { MailRules, RuleActionRow, RuleConditionRow, RuleRow } from "rules.slint";
+export { MailRules, RuleActionRow, RuleConditionRow, RuleItemLine, RuleRow, RuleSyncEntry } from "rules.slint";
 import { MailRules } from "rules.slint";
 export { Invitation } from "invitation.slint";
 export { MessageEvent } from "message-event.slint";
@@ -1753,6 +1753,12 @@ export component AppWindow inherits Window {
     // they are when it's shown.
     private property <bool> agents-page-open: root.settings-pages-shown && root.settings_tab == "Agents";
     changed agents-page-open => { AgentAccess.page-shown(root.agents-page-open); }
+    private property <bool> rules-page-open: root.settings-pages-shown && root.settings_tab == "Rules";
+    changed rules-page-open => {
+        if root.rules-page-open {
+            MailRules.page-shown();
+        }
+    }
     private property <bool> storage-page-open: root.settings-pages-shown && root.settings_tab == "Data";
     changed storage-page-open => {
         if root.storage-page-open { root.load_storage_usage(); }
@@ -1984,6 +1990,8 @@ export component AppWindow inherits Window {
         || root.send-trash-open
         || root.mark-all-read-open
         || MailRules.run-open
+        || MailRules.turn-off-open
+        || MailRules.delete-open
         || AutoReplies.question-open
         || ExchangeSetup.question-open
         || AccountImport.open
@@ -3496,6 +3504,52 @@ export component AppWindow inherits Window {
         body-color: root.body-text;
         muted-color: root.muted-text;
         confirmed => { MailRules.confirm-run(); }
+    }
+
+    // Gmail filters can't be off: turning off a rule that syncs with Gmail
+    // deletes its filter.
+    if MailRules.turn-off-open : ConfirmationDialog {
+        x: root.content-x;
+        y: root.content-y;
+        width: root.content-width;
+        height: root.content-height;
+        z: 16000;
+        open <=> MailRules.turn-off-open;
+        title: @tr("Turn off this rule?");
+        subject: MailRules.question-name;
+        description: @tr("Gmail filters can't be off, so Flectar Mail deletes the filter from Gmail and from your other devices. The rule stays here, off.");
+        detail: @tr("Turning it on again puts the filter back on Gmail.");
+        confirm-label: @tr("Turn off");
+        icon: Icons.list-filter;
+        surface: root.surface;
+        dialog-border-color: root.border;
+        title-color: root.title-color;
+        body-color: root.body-text;
+        muted-color: root.muted-text;
+        confirmed => { MailRules.confirm-turn-off(); }
+        cancelled => { MailRules.cancel-turn-off(); }
+    }
+
+    if MailRules.delete-open : ConfirmationDialog {
+        x: root.content-x;
+        y: root.content-y;
+        width: root.content-width;
+        height: root.content-height;
+        z: 16000;
+        open <=> MailRules.delete-open;
+        title: @tr("Delete this rule?");
+        subject: MailRules.question-name;
+        description: MailRules.question-sync == "gmail"
+            ? @tr("It's also deleted from Gmail and your other devices that sync with Gmail.")
+            : @tr("It's also deleted from Outlook and your other devices that sync with Outlook.");
+        confirm-label: @tr("Delete rule");
+        icon: Icons.trash;
+        surface: root.surface;
+        dialog-border-color: root.border;
+        title-color: root.title-color;
+        body-color: root.body-text;
+        muted-color: root.muted-text;
+        confirmed => { MailRules.confirm-delete(); }
     }
 
     if AutoReplies.question-open : ConfirmationDialog {

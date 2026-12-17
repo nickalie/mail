@@ -720,6 +720,26 @@ pub(crate) fn current() -> Rc<DateFormats> {
     CURRENT.with(|current| Rc::clone(&current.borrow()))
 }
 
+/// When something happened, `occurred_at` in milliseconds since the epoch:
+/// the time today, or the day and time before that.
+pub(crate) fn clock_or_day(occurred_at: i64) -> String {
+    let Some(time) = chrono::DateTime::from_timestamp_millis(occurred_at)
+        .map(|time| time.with_timezone(&chrono::Local))
+    else {
+        return String::new();
+    };
+    let formats = current();
+    let clock = formats.time(time.hour(), time.minute());
+    if time.date_naive() == chrono::Local::now().date_naive() {
+        clock
+    } else {
+        format!(
+            "{} {clock}",
+            formats.date(DateStyle::ShortDayMonth, time.date_naive())
+        )
+    }
+}
+
 /// Loads the formats after the language, the time format or the first day of
 /// the week changed. When they differ, the window rebuilds its date text on
 /// the next event-loop turn, outside whatever state the caller is holding.

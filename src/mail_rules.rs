@@ -9,6 +9,9 @@ use flectar_mail_core::models::{
     MailProtocol, MailRule, Provider, RuleAction, RuleCondition, RuleField, RuleOp, ServerRules,
     ServerRulesAnswer, ServerRulesState,
 };
+use flectar_mail_core::rule_sync::SyncLogEntry;
+use flectar_mail_core::rule_sync::state::SyncProvider;
+use flectar_mail_core::rule_sync::view::{ReadOnlyItem, SyncView};
 use slint::SharedString;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,8 +51,29 @@ struct Controller {
     /// The accounts, and where their rules run, as last shown.
     accounts: RefCell<Vec<Account>>,
     servers: RefCell<Vec<ServerRules>>,
+    /// The accounts whose rules sync with Gmail or Outlook, as last shown.
+    syncs: RefCell<Vec<SyncView>>,
+    /// The server items of the locked rows, by their `id`, with the server
+    /// and the account's address.
+    locked: RefCell<Vec<Locked>>,
+    sync_log: Rc<VecModel<RuleSyncEntry>>,
+    /// The rule that the question to turn it off is about.
+    turning_off: Cell<i64>,
+    /// The server of the item that Details shows, and the account's
+    /// address.
+    details: RefCell<Option<(SyncProvider, String)>>,
     editor: RefCell<Editor>,
 }
+
+/// A server item that rules can't express, as a locked row shows it.
+struct Locked {
+    provider: SyncProvider,
+    account: String,
+    item: ReadOnlyItem,
+}
+
+/// The newest changes of the sync that the page shows.
+const SYNC_LOG_SHOWN: i64 = 20;
 
 thread_local! {
     static CONTROLLER: RefCell<Option<Rc<Controller>>> = const { RefCell::new(None) };
@@ -80,6 +104,11 @@ pub(super) fn install(
         rules: RefCell::default(),
         accounts: RefCell::default(),
         servers: RefCell::default(),
+        syncs: RefCell::default(),
+        locked: RefCell::default(),
+        sync_log: Rc::new(VecModel::default()),
+        turning_off: Cell::new(0),
+        details: RefCell::default(),
         editor: RefCell::default(),
     });
     let ui = app.global::<MailRules>();
@@ -87,6 +116,7 @@ pub(super) fn install(
     ui.set_notices(ModelRc::from(controller.notices.clone()));
     ui.set_conditions(ModelRc::from(controller.conditions.clone()));
     ui.set_actions(ModelRc::from(controller.actions.clone()));
+    ui.set_sync_log(ModelRc::from(controller.sync_log.clone()));
     CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller));
     ui.on_create(|| with_controller(|controller| controller.open(None)));
     ui.on_edit(|id| with_controller(|controller| controller.open(Some(i64::from(id)))));
@@ -109,7 +139,20 @@ pub(super) fn install(
     ui.on_add_action(|| with_controller(|controller| controller.add_action()));
     ui.on_run(|| with_controller(|controller| controller.run()));
     ui.on_confirm_run(|| with_controller(|controller| controller.confirm_run()));
-    ui.on_remove_action(|index| with_controller(|controller| remove(&controller.actions, index)));
+    ui.on_remove_action(|index| {
+        with_controller(|controller| {
+            remove(&controller.actions, index);
+            controller.actions_changed();
+        });
+    });
+    ui.on_actions_changed(|| with_controller(|controller| controller.actions_changed()));
+    ui.on_confirm_turn_off(|| with_controller(|controller| controller.confirm_turn_off()));
+    ui.on_cancel_turn_off(|| with_controller(|controller| controller.cancel_turn_off()));
+    ui.on_confirm_delete(|| with_controller(|controller| controller.delete_now()));
+    ui.on_details(|id| with_controller(|controller| controller.show_details(id)));
+    ui.on_open_server(|| with_controller(|controller| controller.open_server()));
+    ui.on_undo_sync(|id| with_controller(|controller| controller.undo_sync(i64::from(id))));
+    ui.on_page_shown(|| with_controller(|controller| controller.sync_now(None)));
     attach(&ReaderRef::main(app));
 }
 
@@ -180,6 +223,95 @@ fn remove<T: Clone + 'static>(model: &VecModel<T>, index: i32) {
     }
 }
 
+/// The line of Details for `line`.
+fn item_line(line: &flectar_mail_core::rule_sync::view::ItemLine) -> RuleItemLine {
+    RuleItemLine {
+        part: line.part.as_str().into(),
+        value: line.value.as_str().into(),
+        except: line.except,
+    }
+}
+
+/// The row of locked item `id`: Outlook names its rules, and a Gmail filter
+/// goes by its first line.
+fn locked_row(app: &AppWindow, id: usize, locked: &Locked) -> RuleRow {
+    let name = match (locked.item.name.as_str(), locked.item.lines.first()) {
+        ("", Some(first)) => app.global::<MailRules>().invoke_line_text(item_line(first)),
+        ("", None) => SharedString::from(match locked.provider {
+            SyncProvider::Gmail => "Gmail",
+            SyncProvider::Outlook => "Outlook",
+        }),
+        (name, _) => SharedString::from(name),
+    };
+    RuleRow {
+        id: i32::try_from(id).unwrap_or_default(),
+        name,
+        account: locked.account.as_str().into(),
+        enabled: true,
+        problem: false,
+        place: SharedString::new(),
+        sync: provider_name(locked.provider).into(),
+        locked: true,
+    }
+}
+
+/// The row of a change that the sync made.
+fn log_row(entry: &SyncLogEntry, accounts: &[Account]) -> RuleSyncEntry {
+    let (kind, name, [from_server, from_device, same]) = event_parts(entry.event.as_ref());
+    let count = |count: usize| i32::try_from(count).unwrap_or(i32::MAX);
+    let activity = &entry.activity;
+    RuleSyncEntry {
+        id: i32::try_from(activity.id).unwrap_or_default(),
+        kind: kind.into(),
+        provider: activity.agent.as_str().into(),
+        name: name.into(),
+        account: activity
+            .account_id
+            .and_then(|id| accounts.iter().find(|account| account.id == id))
+            .map(|account| account.email.as_str())
+            .unwrap_or_default()
+            .into(),
+        from_server: count(from_server),
+        from_device: count(from_device),
+        same: count(same),
+        time: crate::date_format::clock_or_day(activity.occurred_at).into(),
+        undoable: activity.undoable,
+        undone: activity.undone,
+    }
+}
+
+/// The page of Gmail or Outlook on the web where `account` edits its
+/// filters or rules.
+fn server_page(provider: SyncProvider, account: &str) -> String {
+    match provider {
+        SyncProvider::Gmail => {
+            let mut url =
+                url::Url::parse("https://mail.google.com/mail/").expect("a valid address");
+            url.query_pairs_mut().append_pair("authuser", account);
+            url.set_fragment(Some("settings/filters"));
+            url.to_string()
+        }
+        SyncProvider::Outlook => {
+            // Personal accounts, also in their national domains, such as
+            // hotmail.co.uk, use Outlook.com.
+            let domain = account
+                .rsplit('@')
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
+            let personal = domain == "msn.com"
+                || ["outlook.", "hotmail.", "live."]
+                    .iter()
+                    .any(|start| domain.starts_with(start));
+            if personal {
+                "https://outlook.live.com/mail/0/options/mail/rules".into()
+            } else {
+                "https://outlook.office.com/mail/options/mail/rules".into()
+            }
+        }
+    }
+}
+
 impl Controller {
     fn core(&self) -> Option<CoreMailSource> {
         self.state.borrow().core.clone()
@@ -195,29 +327,50 @@ impl Controller {
                     core.mail_rules().await?,
                     core.rule_choices().await?,
                     core.server_rules().await?,
+                    core.rule_sync_view().await?,
+                    core.rule_sync_log(SYNC_LOG_SHOWN).await?,
                 ))
             },
             |app, result| {
-                let Ok((rules, (accounts, folders, labels), servers)) = result else {
+                let Ok((rules, (accounts, folders, labels), servers, syncs, log)) = result else {
                     return;
                 };
                 with_controller(|controller| {
-                    let rows = rules
-                        .iter()
-                        .map(|rule| RuleRow {
+                    let email = |id: Option<i64>| {
+                        id.and_then(|id| accounts.iter().find(|account| account.id == id))
+                            .map(|account| account.email.clone())
+                            .unwrap_or_default()
+                    };
+                    let mut locked = Vec::new();
+                    let mut places = locked_places(&rules, &syncs).into_iter().peekable();
+                    let mut rows = Vec::new();
+                    for at in 0..=rules.len() {
+                        while let Some((_, view, item)) =
+                            places.next_if(|&(place, _, _)| place == at)
+                        {
+                            let view = &syncs[view];
+                            let found = Locked {
+                                provider: view.provider,
+                                account: email(Some(view.account_id)),
+                                item: view.read_only[item].clone(),
+                            };
+                            rows.push(locked_row(&app, locked.len(), &found));
+                            locked.push(found);
+                        }
+                        let Some(rule) = rules.get(at) else {
+                            break;
+                        };
+                        rows.push(RuleRow {
                             id: i32::try_from(rule.id).unwrap_or_default(),
                             name: rule.name.as_str().into(),
-                            account: rule
-                                .account_id
-                                .and_then(|id| accounts.iter().find(|account| account.id == id))
-                                .map(|account| account.email.as_str())
-                                .unwrap_or_default()
-                                .into(),
+                            account: email(rule.account_id).into(),
                             enabled: rule.enabled,
                             problem: !targets_exist(rule, &folders, &labels),
-                            place: place(rule, &accounts, &servers).0.into(),
-                        })
-                        .collect::<Vec<_>>();
+                            place: where_runs(rule, &accounts, &servers, &syncs).0.into(),
+                            sync: syncs_with(rule, &syncs).into(),
+                            locked: false,
+                        });
+                    }
                     controller.notices.set_vec(
                         notices(&accounts, &servers, &rules)
                             .into_iter()
@@ -230,9 +383,16 @@ impl Controller {
                             })
                             .collect::<Vec<_>>(),
                     );
+                    controller.sync_log.set_vec(
+                        log.iter()
+                            .map(|entry| log_row(entry, &accounts))
+                            .collect::<Vec<_>>(),
+                    );
                     let choices = choices_of(accounts.clone(), folders, labels);
                     *controller.accounts.borrow_mut() = accounts;
                     *controller.servers.borrow_mut() = servers;
+                    *controller.syncs.borrow_mut() = syncs;
+                    *controller.locked.borrow_mut() = locked;
                     // In place, so a switch that was just turned keeps its
                     // row.
                     if controller.rows.row_count() == rows.len() {
@@ -302,6 +462,13 @@ impl Controller {
         });
         if id.is_some() && rule.is_none() {
             return;
+        }
+        // The user edits the newest form of a rule that syncs: the editor
+        // follows the sync, as it follows an agent.
+        if let Some(rule) = &rule
+            && !syncs_with(rule, &self.syncs.borrow()).is_empty()
+        {
+            self.sync_now(rule.account_id);
         }
         self.spawn(
             async move { core.rule_choices().await },
@@ -479,13 +646,19 @@ impl Controller {
             stop: false,
         });
         ui.set_editing_id(i32::try_from(rule.id).unwrap_or_default());
-        let (place, why) = if rule.id == 0 {
-            ("", "")
+        let (place, why, sync) = if rule.id == 0 {
+            ("", "", "")
         } else {
-            place(&rule, &self.accounts.borrow(), &self.servers.borrow())
+            where_runs(
+                &rule,
+                &self.accounts.borrow(),
+                &self.servers.borrow(),
+                &self.syncs.borrow(),
+            )
         };
         ui.set_place(place.into());
         ui.set_place_why(why.into());
+        ui.set_place_sync(sync.into());
         ui.set_name(rule.name.as_str().into());
         ui.set_match(if rule.match_all { 0 } else { 1 });
         ui.set_stop(rule.stop);
@@ -520,6 +693,8 @@ impl Controller {
                 })
                 .collect::<Vec<_>>(),
         );
+        drop(editor);
+        self.actions_changed();
         ui.set_editing(true);
     }
 
@@ -545,6 +720,30 @@ impl Controller {
                 .collect::<Vec<_>>(),
         )));
         ui.set_can_copy(copies);
+        // The notes of the server that the account syncs with.
+        let provider = account.and_then(|account| {
+            self.syncs
+                .borrow()
+                .iter()
+                .find(|view| view.account_id == account.id)
+                .map(|view| view.provider)
+        });
+        ui.set_sync(provider.map_or("", provider_name).into());
+        ui.set_condition_notes(ModelRc::new(VecModel::from(
+            provider
+                .map(condition_notes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|notes| {
+                    ModelRc::new(VecModel::from(
+                        notes
+                            .into_iter()
+                            .map(SharedString::from)
+                            .collect::<Vec<_>>(),
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        )));
         let tabs = editor.choices.tabs();
         let words = app.global::<MailboxWords>();
         ui.set_tabs(ModelRc::new(VecModel::from(
@@ -605,6 +804,96 @@ impl Controller {
             kind: index_of(&KINDS, &Kind::MarkRead),
             target: 0,
         });
+        self.actions_changed();
+    }
+
+    /// Tells the editor whether an action moves mail out of the Inbox, for
+    /// the note of Outlook about the rules after it.
+    fn actions_changed(&self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let moves = self.actions.iter().any(|row| {
+            matches!(
+                KINDS.get(usize::try_from(row.kind).unwrap_or(0)),
+                Some(Kind::Move | Kind::Archive | Kind::Trash | Kind::Junk)
+            )
+        });
+        app.global::<MailRules>().set_moves(moves);
+    }
+
+    /// Syncs the rules with Gmail now, for account `account_id` or each, so
+    /// that the page and the editor show the newest. The page follows as
+    /// the rules change.
+    fn sync_now(&self, account_id: Option<i64>) {
+        let Some(core) = self.core() else {
+            return;
+        };
+        self.spawn(
+            async move { core.refresh_synced_rules(account_id).await },
+            move |_app, result| {
+                if let Err(error) = result {
+                    tracing::warn!(?account_id, %error, "rules sync failed");
+                }
+            },
+        );
+    }
+
+    /// Details of locked row `id`: what the server item does, and why only
+    /// the server changes it.
+    fn show_details(&self, id: i32) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let locked = self.locked.borrow();
+        let Some(found) = usize::try_from(id).ok().and_then(|id| locked.get(id)) else {
+            return;
+        };
+        let ui = app.global::<MailRules>();
+        let row = locked_row(&app, 0, found);
+        ui.set_details_name(row.name);
+        ui.set_details_sync(provider_name(found.provider).into());
+        ui.set_details_why(read_only_name(found.item.why).into());
+        ui.set_details_lines(ModelRc::new(VecModel::from(
+            found.item.lines.iter().map(item_line).collect::<Vec<_>>(),
+        )));
+        *self.details.borrow_mut() = Some((found.provider, found.account.clone()));
+        ui.set_details_open(true);
+    }
+
+    /// Opens Gmail or Outlook on the web where the user edits the item that
+    /// Details shows.
+    fn open_server(&self) {
+        let Some((provider, account)) = self.details.borrow().clone() else {
+            return;
+        };
+        if let Err(error) = self.opener.open_web_page(&server_page(provider, &account))
+            && let Some(app) = self.app.upgrade()
+        {
+            crate::undo::tell(&app, UiMessage::detail("Could not open link: {}", error));
+        }
+    }
+
+    /// Takes back the change of entry `id` of the log of the sync.
+    fn undo_sync(&self, id: i64) {
+        let Some(core) = self.core() else {
+            return;
+        };
+        self.spawn(
+            async move { core.undo_rule_sync(id).await },
+            |app, result| {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        crate::undo::tell(&app, UiMessage::plain("There's nothing left to undo."))
+                    }
+                    Err(error) => {
+                        crate::undo::tell(&app, UiMessage::detail("Could not undo: {}", error));
+                    }
+                }
+                with_controller(|controller| controller.refresh());
+            },
+        );
     }
 
     /// Do what the notice for account `account_id`'s server offers: run the
@@ -934,7 +1223,30 @@ impl Controller {
         );
     }
 
+    /// Delete rule in the editor: a rule that syncs asks first, as the
+    /// delete goes to the server and the user's other devices too.
     fn delete(&self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let ui = app.global::<MailRules>();
+        let Some(rule) = self.editor.borrow().opened.clone() else {
+            return;
+        };
+        if ui.get_busy() {
+            return;
+        }
+        let sync = syncs_with(&rule, &self.syncs.borrow());
+        if sync.is_empty() {
+            self.delete_now();
+            return;
+        }
+        ui.set_question_name(rule.name.as_str().into());
+        ui.set_question_sync(sync.into());
+        ui.set_delete_open(true);
+    }
+
+    fn delete_now(&self) {
         let Some(app) = self.app.upgrade() else {
             return;
         };
@@ -966,7 +1278,48 @@ impl Controller {
         );
     }
 
+    /// The switch of rule `id`. Gmail filters can't be off, so turning off
+    /// a rule that syncs with Gmail deletes its filter, and asks first.
     fn toggle(&self, id: i64, enabled: bool) {
+        let rule = self
+            .rules
+            .borrow()
+            .iter()
+            .find(|rule| rule.id == id)
+            .cloned();
+        if !enabled
+            && let Some(rule) = rule
+            && syncs_with(&rule, &self.syncs.borrow()) == "gmail"
+            && let Some(app) = self.app.upgrade()
+        {
+            let ui = app.global::<MailRules>();
+            self.turning_off.set(id);
+            ui.set_question_name(rule.name.as_str().into());
+            ui.set_question_sync("gmail".into());
+            ui.set_turn_off_open(true);
+            return;
+        }
+        self.switch(id, enabled);
+    }
+
+    /// The question's Turn off: the rule goes off, and its filter from
+    /// Gmail.
+    fn confirm_turn_off(&self) {
+        let id = self.turning_off.replace(0);
+        if id != 0 {
+            self.switch(id, false);
+        }
+    }
+
+    /// The question's Cancel: the rule stays on, and so does its switch.
+    fn cancel_turn_off(&self) {
+        self.turning_off.set(0);
+        // The switch turned itself off. Rows made again show the rules as
+        // they are.
+        self.rows.set_vec(self.rows.iter().collect::<Vec<_>>());
+    }
+
+    fn switch(&self, id: i64, enabled: bool) {
         let Some(core) = self.core() else {
             return;
         };

@@ -1,7 +1,8 @@
 // Rules that sort new mail as it arrives in an Inbox (#238): the list in
 // Settings and the editor (src/mail_rules.rs).
 
-// A rule in the list, in the order rules are tried.
+// A rule in the list, in the order rules are tried, or a Gmail filter or
+// an Outlook rule that rules can't express.
 export struct RuleRow {
     id: int,
     name: string,
@@ -13,8 +14,49 @@ export struct RuleRow {
     problem: bool,
     // Where it runs, once some server can run rules: "server", "some" for
     // the servers of some of its accounts, or "app" while Flectar Mail is
-    // open. "" when no server of its accounts runs rules.
+    // open. For a rule of an account that syncs its rules: "gmail" or
+    // "outlook" when the server has it as it is, "waiting" while a change
+    // waits to go there, or "app" when it stays on this device. "" when no
+    // server of its accounts runs rules.
     place: string,
+    // "gmail" or "outlook": the rule syncs with that server, or waits to.
+    // For a locked row, the server that keeps the item.
+    sync: string,
+    // A server item that rules can't express. The server keeps running it,
+    // and only the server can change it. `id` is its place in the items
+    // that Details shows.
+    locked: bool,
+}
+
+// A line of what a server item does, as Details shows it: the part, such as
+// "from" or "forward", and its value. An exception leaves mail alone.
+export struct RuleItemLine {
+    part: string,
+    value: string,
+    except: bool,
+}
+
+// A change that the sync with Gmail or Outlook made to the rules here.
+export struct RuleSyncEntry {
+    id: int,
+    // "changed", "deleted", "added", "local-newer", "server-newer",
+    // "kept-here", "changed-then-deleted", "now-read-only", "removed",
+    // "merged", or "" for one this version can't tell.
+    kind: string,
+    // "Gmail" or "Outlook".
+    provider: string,
+    // The rule's name.
+    name: string,
+    // The account's address.
+    account: string,
+    // For "merged": the rules from the server, from this device, and the
+    // same on both.
+    from-server: int,
+    from-device: int,
+    same: int,
+    time: string,
+    undoable: bool,
+    undone: bool,
 }
 
 // What an account's server needs before it runs the rules.
@@ -57,6 +99,8 @@ export struct RuleActionRow {
 
 export global MailRules {
     in property <[RuleRow]> rows;
+    // Settings → Rules shows, as when the user opens it.
+    callback page-shown();
     in property <[RulesNotice]> notices;
     // Do what the notice for account `account-id` offers.
     callback notice-action(int);
@@ -91,8 +135,26 @@ export global MailRules {
     // it runs in the app: "pattern", "attachments", "case", "name",
     // "folder", "label", "unsupported", "after", "text", "address",
     // "combined", "size" or "order". "" for a new rule.
+    // For a rule of an account that syncs, also "gmail", "outlook" or
+    // "waiting", and these reasons: "field", "compare", "quote", "action",
+    // "labels", "twin", "limit", and "all-gmail" or "all-outlook" for a rule
+    // of all accounts.
     in property <string> place;
     in property <string> place-why;
+    // "gmail" or "outlook" when the rule's account syncs its rules with
+    // that server, as saved.
+    in property <string> place-sync;
+    // "gmail" or "outlook" when the account chosen in the editor syncs its
+    // rules with that server.
+    in property <string> sync;
+    // What the editor tells under a condition of an account that syncs, by
+    // the condition's field and comparison: "words", "bcc",
+    // "whole-message", "attachments", "size", "differently" or "".
+    in property <[[string]]> condition-notes;
+    // An action moves mail out of the Inbox.
+    in property <bool> moves;
+    // An action's kind changed.
+    callback actions-changed();
     in property <string> error;
     in property <bool> busy;
 
@@ -119,4 +181,99 @@ export global MailRules {
     callback confirm-run();
     // The message menu: a new rule for mail like the open message.
     callback create-from-message();
+
+    // The questions before a change that also goes to Gmail or Outlook,
+    // `question-sync`: turning a Gmail rule off deletes its filter, and a
+    // delete deletes the server's item.
+    in property <string> question-name;
+    in property <string> question-sync;
+    in-out property <bool> turn-off-open;
+    callback confirm-turn-off();
+    callback cancel-turn-off();
+    in-out property <bool> delete-open;
+    callback confirm-delete();
+
+    // Details of the locked row `id`: what the server item does, and why
+    // only the server can change it ("forward", "delete-for-good",
+    // "categories", "importance", "action", "condition", "no-conditions",
+    // "combined", "missing", "search", "locked" or "error").
+    callback details(int);
+    in-out property <bool> details-open;
+    in property <string> details-name;
+    in property <string> details-sync;
+    in property <string> details-why;
+    in property <[RuleItemLine]> details-lines;
+    // Open the page of Gmail or Outlook on the web where the user edits it.
+    callback open-server();
+
+    // The changes that the sync with Gmail and Outlook made, newest first.
+    in property <[RuleSyncEntry]> sync-log;
+    callback undo-sync(int);
+
+    // A line of what a server item does, in words.
+    public pure function line-text(line: RuleItemLine) -> string {
+        let text = line.part == "from" ? @tr("From: {}", line.value)
+            : line.part == "to" ? @tr("To: {}", line.value)
+            : line.part == "subject" ? @tr("Subject: {}", line.value)
+            : line.part == "body" ? @tr("Has the words: {}", line.value)
+            : line.part == "search" ? @tr("Matches the Gmail search: {}", line.value)
+            : line.part == "not-search" ? @tr("Doesn't match the Gmail search: {}", line.value)
+            : line.part == "attachments" ? @tr("Has attachments")
+            : line.part == "larger" ? @tr("Larger than {} KB", line.value)
+            : line.part == "smaller" ? @tr("Smaller than {} KB", line.value)
+            : line.part == "condition" ? @tr("Another condition: {}", line.value)
+            : line.part == "label" ? @tr("Adds the label {}", line.value)
+            : line.part == "unlabel" ? @tr("Removes the label {}", line.value)
+            : line.part == "skip-inbox" ? @tr("Skips the Inbox")
+            : line.part == "mark-read" ? @tr("Marks it as read")
+            : line.part == "star" ? @tr("Stars it")
+            : line.part == "trash" ? @tr("Moves it to Trash")
+            : line.part == "important" ? @tr("Marks it as important")
+            : line.part == "not-important" ? @tr("Never marks it as important")
+            : line.part == "not-spam" ? @tr("Never sends it to Spam")
+            : line.part == "category" ? @tr("Puts it in the category {}", line.value)
+            : line.part == "forward" ? @tr("Forwards it to {}", line.value)
+            : line.part == "move" ? @tr("Moves it to a folder")
+            : line.part == "copy" ? @tr("Copies it to a folder")
+            : line.part == "delete-for-good" ? @tr("Deletes it for good")
+            : line.part == "importance" ? @tr("Marks its importance as {}", line.value)
+            : line.part == "categories" ? @tr("Gives it the categories {}", line.value)
+            : line.part == "stop" ? @tr("Stops the rules after it")
+            : line.part == "off" ? @tr("Turned off in Outlook")
+            : @tr("Another action: {}", line.value);
+        return line.except ? @tr("Except: {}", text) : text;
+    }
+
+    // Why only the server can change a locked item, `details-why`.
+    public pure function why-text(why: string, sync: string) -> string {
+        let server = sync == "gmail" ? "Gmail" : "Outlook";
+        return why == "forward" ? @tr("Flectar Mail rules can't forward mail, so this stays as it is in {}.", server)
+            : why == "delete-for-good" ? @tr("Flectar Mail rules can't delete mail for good, so this stays as it is in {}.", server)
+            : why == "categories" ? @tr("Flectar Mail rules can't give mail these categories, so this stays as it is in {}.", server)
+            : why == "importance" ? @tr("Flectar Mail rules can't mark how important mail is, so this stays as it is in {}.", server)
+            : why == "action" ? @tr("Flectar Mail rules can't do one of the things it does, so this stays as it is in {}.", server)
+            : why == "condition" ? @tr("Flectar Mail rules can't test one of its conditions, so this stays as it is in {}.", server)
+            : why == "no-conditions" ? @tr("It has no conditions, and a Flectar Mail rule needs one, so this stays as it is in {}.", server)
+            : why == "combined" ? @tr("Flectar Mail rules can't combine its conditions this way, so this stays as it is in {}.", server)
+            : why == "missing" ? @tr("It uses a label or folder that isn't on this device, so this stays as it is in {}.", server)
+            : why == "search" ? @tr("It uses a Gmail search that Flectar Mail can't read, so this stays as it is in Gmail.")
+            : why == "locked" ? @tr("Outlook marks it as read-only, so this stays as it is in Outlook.")
+            : why == "error" ? @tr("Outlook reports an error in it, so this stays as it is in Outlook.")
+            : @tr("Flectar Mail rules can't do what it does, so this stays as it is in {}.", server);
+    }
+
+    // What a change that the sync made says.
+    public pure function entry-text(entry: RuleSyncEntry) -> string {
+        return entry.kind == "changed" ? @tr("{} changed the rule “{}”.", entry.provider, entry.name)
+            : entry.kind == "deleted" ? @tr("{} deleted the rule “{}”.", entry.provider, entry.name)
+            : entry.kind == "added" ? @tr("{} added the rule “{}”.", entry.provider, entry.name)
+            : entry.kind == "local-newer" ? @tr("{} had another version of “{}”. Your edit on this device was newer.", entry.provider, entry.name)
+            : entry.kind == "server-newer" ? @tr("{} changed the rule “{}” after your edit on this device.", entry.provider, entry.name)
+            : entry.kind == "kept-here" ? @tr("The rule “{}” was deleted in {}. Your edit on this device kept it.", entry.name, entry.provider)
+            : entry.kind == "changed-then-deleted" ? @tr("The rule “{}” was changed in {} before you deleted it.", entry.name, entry.provider)
+            : entry.kind == "now-read-only" ? @tr("{} changed the rule “{}” into one that Flectar Mail can't edit. It still runs there.", entry.provider, entry.name)
+            : entry.kind == "removed" ? @tr("The rule “{}” was removed from {}, as it can't run it now. It runs on this device.", entry.name, entry.provider)
+            : entry.kind == "merged" ? @tr("Synced the rules with {} for {}: {} from {}, {} from this device, {} the same on both.", entry.provider, entry.account, entry.from-server, entry.provider, entry.from-device, entry.same)
+            : @tr("{} changed the rules.", entry.provider);
+    }
 }

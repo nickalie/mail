@@ -61,7 +61,7 @@ import { LocalMailUi } from "../local-mail.slint";
 import { Numbers } from "../numbers.slint";
 import { BlockSender } from "../block-sender.slint";
 import { MailRules } from "../rules.slint";
-import { RuleEditor } from "../components/rule-editor.slint";
+import { RuleDetails, RuleEditor } from "../components/rule-editor.slint";
 import { Badge } from "../components/badge.slint";
 import { EventReminderSettings } from "../components/event-reminder-settings.slint";
 import { EventReminders } from "../event-reminders.slint";
@@ -3299,7 +3299,60 @@ export component SettingsDialog inherits Rectangle {
                                     }
                                     for rule[index] in MailRules.rows : VerticalLayout {
                                         if index > 0 : Rectangle { height: SettingsMetrics.row-line-width; background: root.border-subtle; }
-                                        HorizontalLayout {
+                                        // A Gmail filter or an Outlook rule that rules can't
+                                        // express: the server runs it, and only the server
+                                        // changes it.
+                                        if rule.locked : HorizontalLayout {
+                                            padding-left: 16px;
+                                            padding-right: 10px;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 12px;
+                                            // In the column of the switches.
+                                            Rectangle {
+                                                width: 38px;
+                                                Image {
+                                                    width: LayoutMetrics.icon-size;
+                                                    height: LayoutMetrics.icon-size;
+                                                    source: Icons.lock;
+                                                    colorize: root.secondary-text;
+                                                    accessible-role: image;
+                                                    accessible-label: @tr("Locked");
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+                                                private property <string> runs: rule.sync == "gmail" ? @tr("Runs on Gmail. Edit it in Gmail.") : @tr("Runs on Outlook. Edit it in Outlook.");
+                                                Text {
+                                                    text: rule.name;
+                                                    color: root.body-text;
+                                                    font-size: TypeScale.body;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: root.compact ? rule.account : @tr("{} · {}", rule.account, parent.runs);
+                                                    color: root.faint-text;
+                                                    font-size: TypeScale.caption;
+                                                    overflow: elide;
+                                                }
+                                                if root.compact : Text {
+                                                    text: parent.runs;
+                                                    color: root.faint-text;
+                                                    font-size: TypeScale.caption;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            Button {
+                                                width: max(80px, self.content-width);
+                                                text: @tr("Details");
+                                                accessible-label: @tr("Details of {}", rule.name);
+                                                clicked => { MailRules.details(rule.id); }
+                                            }
+                                        }
+                                        if !rule.locked : HorizontalLayout {
                                             padding-left: 16px;
                                             padding-right: 10px;
                                             padding-top: 10px;
@@ -3331,6 +3384,9 @@ export component SettingsDialog inherits Rectangle {
                                                         : rule.place == "server" ? @tr("{} · On the server", self.accounts)
                                                         : rule.place == "some" ? @tr("{} · On some servers", self.accounts)
                                                         : rule.place == "app" ? @tr("{} · On this device", self.accounts)
+                                                        : rule.place == "gmail" ? @tr("{} · Synced with Gmail", self.accounts)
+                                                        : rule.place == "outlook" ? @tr("{} · Synced with Outlook", self.accounts)
+                                                        : rule.place == "waiting" ? @tr("{} · Waiting to sync", self.accounts)
                                                         : self.accounts;
                                                     color: rule.problem ? AppTheme.destructive : root.faint-text;
                                                     font-size: TypeScale.caption;
@@ -3340,6 +3396,9 @@ export component SettingsDialog inherits Rectangle {
                                                 if place-below : Text {
                                                     text: rule.place == "server" ? @tr("On the server")
                                                         : rule.place == "some" ? @tr("On some servers")
+                                                        : rule.place == "gmail" ? @tr("Synced with Gmail")
+                                                        : rule.place == "outlook" ? @tr("Synced with Outlook")
+                                                        : rule.place == "waiting" ? @tr("Waiting to sync")
                                                         : @tr("On this device");
                                                     color: root.faint-text;
                                                     font-size: TypeScale.caption;
@@ -3384,6 +3443,56 @@ export component SettingsDialog inherits Rectangle {
                                                 hover-background: root.accent-soft;
                                                 tooltip-text: @tr("Edit {}", rule.name);
                                                 clicked => { MailRules.edit(rule.id); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // What the sync with Gmail and Outlook changed here, with undo.
+                            if MailRules.sync-log.length > 0 : Text {
+                                text: @tr("Changes from Gmail and Outlook");
+                                color: root.title-color;
+                                font-size: TypeScale.subtitle;
+                                font-weight: 600;
+                            }
+                            if MailRules.sync-log.length > 0 : CardSurface {
+                                height: sync-log.preferred-height;
+                                fill: root.surface;
+                                edge: root.border-subtle;
+                                sync-log := VerticalLayout {
+                                    padding-top: 4px;
+                                    padding-bottom: 4px;
+                                    for entry[index] in MailRules.sync-log : VerticalLayout {
+                                        if index > 0 : Rectangle { height: SettingsMetrics.row-line-width; background: root.border-subtle; }
+                                        HorizontalLayout {
+                                            padding-left: 16px;
+                                            padding-right: 10px;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: MailRules.entry-text(entry);
+                                                    color: root.body-text;
+                                                    font-size: TypeScale.secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                                Text {
+                                                    text: entry.undone ? @tr("{} · Undone", entry.time) : entry.time;
+                                                    color: root.faint-text;
+                                                    font-size: TypeScale.caption;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            if entry.undoable : Button {
+                                                width: max(80px, self.content-width);
+                                                height: root.compact ? LayoutMetrics.touch-target : LayoutMetrics.medium-control-height;
+                                                text: @tr("Undo");
+                                                accessible-label: @tr("Undo: {}", MailRules.entry-text(entry));
+                                                clicked => { MailRules.undo-sync(entry.id); }
                                             }
                                         }
                                     }
@@ -6004,6 +6113,27 @@ export component SettingsDialog inherits Rectangle {
                 height: min(self.content-height, parent.height - 24px);
                 compact: root.compact;
                 close => { MailRules.close(); }
+            }
+        }
+
+        // What a Gmail filter or an Outlook rule that rules can't express
+        // does, and where the user can change it.
+        if MailRules.details-open : Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: AppTheme.scrim;
+            z: 950;
+            accessible-role: groupbox;
+            accessible-label: MailRules.details-name;
+
+            TouchArea { clicked => { MailRules.details-open = false; } }
+            RuleDetails {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: min(520px, parent.width - 24px);
+                height: min(self.content-height, parent.height - 24px);
+                compact: root.compact;
+                close => { MailRules.details-open = false; }
             }
         }
 

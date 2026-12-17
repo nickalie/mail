@@ -1,0 +1,479 @@
+//! What Settings → Rules shows of the sync of rules: where each rule of an
+//! account that syncs is, and the server items that rules can't express,
+//! in plain parts that the page puts in words.
+
+use super::state::{self, ReadOnly, State, SyncProvider};
+use super::{gmail, outlook};
+use crate::Core;
+use crate::db::repo;
+use crate::error::Result;
+use crate::models::{MailRule, ReadOnlyWhy, RuleHereWhy, ServerRules};
+use crate::server_rules::{Backend, backend};
+use rusqlite::{Connection, params};
+use serde_json::Value;
+
+/// Where a rule of an account that syncs is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncPlace {
+    /// The server has the rule as it is here.
+    Synced,
+    /// The rule can sync, but a change of it is not on the server yet.
+    Waiting,
+    /// The rule stays on this device, for this reason.
+    Here(RuleHereWhy),
+}
+
+/// A rule of an account that syncs, and where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncedRule {
+    pub rule_id: i64,
+    pub place: SyncPlace,
+}
+
+/// A part of a server item, as the page tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemPart {
+    From,
+    To,
+    Subject,
+    /// Words anywhere in the message.
+    Body,
+    /// A Gmail search.
+    Search,
+    /// A Gmail search that mail must not match.
+    NotSearch,
+    Attachments,
+    /// Larger than the value, in KB.
+    Larger,
+    /// Smaller than the value, in KB.
+    Smaller,
+    /// A condition that rules don't have, named by the server.
+    Condition,
+    /// It adds the label named in the value.
+    Label,
+    /// It removes the label named in the value.
+    Unlabel,
+    /// It keeps mail out of the Inbox.
+    SkipInbox,
+    MarkRead,
+    Star,
+    /// It moves mail to Trash.
+    Trash,
+    /// It marks mail as important.
+    Important,
+    /// It never marks mail as important.
+    NotImportant,
+    /// It never sends mail to Spam.
+    NotSpam,
+    /// It puts mail in the Gmail category in the value.
+    Category,
+    /// It sends mail to the addresses in the value.
+    Forward,
+    /// It moves mail to a folder.
+    Move,
+    /// It copies mail to a folder.
+    Copy,
+    DeleteForGood,
+    /// It marks mail with the importance in the value.
+    Importance,
+    /// It gives mail the Outlook categories in the value.
+    Categories,
+    /// It stops the rules after it.
+    Stop,
+    /// An action that rules don't have, named by the server.
+    Action,
+    /// The server has the item turned off.
+    Off,
+}
+
+impl ItemPart {
+    /// The name of the part for the page.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::From => "from",
+            Self::To => "to",
+            Self::Subject => "subject",
+            Self::Body => "body",
+            Self::Search => "search",
+            Self::NotSearch => "not-search",
+            Self::Attachments => "attachments",
+            Self::Larger => "larger",
+            Self::Smaller => "smaller",
+            Self::Condition => "condition",
+            Self::Label => "label",
+            Self::Unlabel => "unlabel",
+            Self::SkipInbox => "skip-inbox",
+            Self::MarkRead => "mark-read",
+            Self::Star => "star",
+            Self::Trash => "trash",
+            Self::Important => "important",
+            Self::NotImportant => "not-important",
+            Self::NotSpam => "not-spam",
+            Self::Category => "category",
+            Self::Forward => "forward",
+            Self::Move => "move",
+            Self::Copy => "copy",
+            Self::DeleteForGood => "delete-for-good",
+            Self::Importance => "importance",
+            Self::Categories => "categories",
+            Self::Stop => "stop",
+            Self::Action => "action",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// One line of the summary of a server item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemLine {
+    pub part: ItemPart,
+    pub value: String,
+    /// The line tells an exception: mail that meets it is left alone.
+    pub except: bool,
+}
+
+/// A server item that rules can't express, as the page shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOnlyItem {
+    pub server_id: String,
+    /// Outlook's name of the item. Empty for a Gmail filter, which has none.
+    pub name: String,
+    pub why: ReadOnlyWhy,
+    /// Its place among the server's items, from 0.
+    pub place: usize,
+    /// What it tests, then what it does.
+    pub lines: Vec<ItemLine>,
+}
+
+/// An account whose rules sync, as Settings → Rules shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncView {
+    pub account_id: i64,
+    pub provider: SyncProvider,
+    /// The account's own rules, in order.
+    pub rules: Vec<SyncedRule>,
+    /// In the server's order.
+    pub read_only: Vec<ReadOnlyItem>,
+}
+
+impl Core {
+    /// The accounts whose rules sync with Gmail or Outlook, as Settings →
+    /// Rules shows them.
+    pub async fn rule_sync_view(&self) -> Result<Vec<SyncView>> {
+        self.db.read(|conn| views(conn)).await
+    }
+}
+
+/// The accounts whose rules sync, as the page shows them.
+pub(crate) fn views(conn: &Connection) -> Result<Vec<SyncView>> {
+    let settings = repo::settings::get(conn)?;
+    let rules = repo::rules::list(conn)?;
+    let servers = repo::server_rules::all(conn)?;
+    let mut views = Vec::new();
+    for config in repo::accounts::list_configs(conn)? {
+        let provider = match backend(&config) {
+            Some(Backend::Gmail) if settings.rules_sync_gmail => SyncProvider::Gmail,
+            Some(Backend::Outlook) if settings.rules_sync_outlook => SyncProvider::Outlook,
+            _ => continue,
+        };
+        let state = state::read(conn, config.id, provider, &config.email)?;
+        let server = servers.iter().find(|server| server.account_id == config.id);
+        let own = rules
+            .iter()
+            .filter(|rule| rule.account_id == Some(config.id))
+            .collect::<Vec<_>>();
+        let gmail = match provider {
+            SyncProvider::Gmail => Some(gmail::Context::load(conn, config.id)?),
+            SyncProvider::Outlook => None,
+        };
+        let rules = own
+            .into_iter()
+            .map(|rule| SyncedRule {
+                rule_id: rule.id,
+                place: place(rule, provider, state.as_ref(), server, gmail.as_ref()),
+            })
+            .collect();
+        let names = match provider {
+            SyncProvider::Gmail => label_names(conn, config.id)?,
+            SyncProvider::Outlook => Vec::new(),
+        };
+        let mut read_only = state
+            .as_ref()
+            .map(|state| {
+                state
+                    .read_only
+                    .iter()
+                    .map(|item| summary(item, provider, &names))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        read_only.sort_by_key(|item| item.place);
+        views.push(SyncView {
+            account_id: config.id,
+            provider,
+            rules,
+            read_only,
+        });
+    }
+    Ok(views)
+}
+
+/// Where `rule` is, as it syncs with `provider`. The reason that the last
+/// pass gave comes first, as Gmail can refuse a filter that the rule
+/// renders.
+fn place(
+    rule: &MailRule,
+    provider: SyncProvider,
+    state: Option<&State>,
+    server: Option<&ServerRules>,
+    gmail: Option<&gmail::Context>,
+) -> SyncPlace {
+    if let Some(here) =
+        server.and_then(|server| server.here.iter().find(|here| here.rule_id == rule.id))
+    {
+        return SyncPlace::Here(here.why);
+    }
+    let link = state.and_then(|state| state.links.iter().find(|link| link.rule_id == rule.id));
+    let digest = match provider {
+        SyncProvider::Gmail => gmail::digest(rule),
+        SyncProvider::Outlook => outlook::digest(rule),
+    };
+    match link {
+        Some(link) if link.rule == digest => SyncPlace::Synced,
+        Some(_) => SyncPlace::Waiting,
+        // A Gmail rule that can't render stays here. The Outlook render
+        // needs the folders that Graph knows, and the next pass tells.
+        None => match gmail.map(|context| gmail::render(rule, context)) {
+            Some(Err(why)) => SyncPlace::Here(why),
+            _ => SyncPlace::Waiting,
+        },
+    }
+}
+
+/// The names of account `account_id`'s Gmail labels, by Gmail's id.
+fn label_names(conn: &Connection, account_id: i64) -> Result<Vec<(String, String)>> {
+    let mut statement = conn.prepare(
+        "SELECT provider_id, name FROM gmail_labels WHERE account_id = ?1 AND kind = 'user'",
+    )?;
+    let names = statement
+        .query_map(params![account_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names)
+}
+
+/// `item` in plain parts.
+fn summary(item: &ReadOnly, provider: SyncProvider, names: &[(String, String)]) -> ReadOnlyItem {
+    let (name, lines) = match provider {
+        SyncProvider::Gmail => (String::new(), gmail_lines(&item.item, names)),
+        SyncProvider::Outlook => (
+            item.item["displayName"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            outlook_lines(&item.item),
+        ),
+    };
+    ReadOnlyItem {
+        server_id: item.server_id.clone(),
+        name,
+        why: item.why,
+        place: item.place,
+        lines,
+    }
+}
+
+fn line(part: ItemPart, value: impl Into<String>) -> ItemLine {
+    ItemLine {
+        part,
+        value: value.into(),
+        except: false,
+    }
+}
+
+/// A size in bytes as whole KB, rounded up.
+fn kb(bytes: i64) -> String {
+    ((bytes.max(0) + 1023) / 1024).to_string()
+}
+
+/// The parts of Gmail filter `filter`. `names` gives the names of the
+/// user's labels.
+fn gmail_lines(filter: &Value, names: &[(String, String)]) -> Vec<ItemLine> {
+    let criteria = &filter["criteria"];
+    let text = |key: &str| {
+        criteria[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let mut lines = Vec::new();
+    for (key, part) in [
+        ("from", ItemPart::From),
+        ("to", ItemPart::To),
+        ("subject", ItemPart::Subject),
+        ("query", ItemPart::Search),
+        ("negatedQuery", ItemPart::NotSearch),
+    ] {
+        if let Some(value) = text(key) {
+            lines.push(line(part, value));
+        }
+    }
+    if criteria["hasAttachment"].as_bool() == Some(true) {
+        lines.push(line(ItemPart::Attachments, ""));
+    }
+    if let Some(size) = criteria["size"].as_i64() {
+        let part = match criteria["sizeComparison"].as_str() {
+            Some("smaller") => ItemPart::Smaller,
+            _ => ItemPart::Larger,
+        };
+        lines.push(line(part, kb(size)));
+    }
+    let action = &filter["action"];
+    let ids = |key: &str| {
+        action[key]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let named = |id: &str| {
+        names
+            .iter()
+            .find(|(known, _)| known == id)
+            .map_or_else(|| id.to_owned(), |(_, name)| name.clone())
+    };
+    for id in ids("addLabelIds") {
+        lines.push(match id {
+            "STARRED" => line(ItemPart::Star, ""),
+            "TRASH" => line(ItemPart::Trash, ""),
+            "IMPORTANT" => line(ItemPart::Important, ""),
+            category if category.starts_with("CATEGORY_") => {
+                let name = category.trim_start_matches("CATEGORY_").to_lowercase();
+                line(ItemPart::Category, name)
+            }
+            label => line(ItemPart::Label, named(label)),
+        });
+    }
+    for id in ids("removeLabelIds") {
+        lines.push(match id {
+            "INBOX" => line(ItemPart::SkipInbox, ""),
+            "UNREAD" => line(ItemPart::MarkRead, ""),
+            "SPAM" => line(ItemPart::NotSpam, ""),
+            "IMPORTANT" => line(ItemPart::NotImportant, ""),
+            label => line(ItemPart::Unlabel, named(label)),
+        });
+    }
+    if let Some(to) = action["forward"]
+        .as_str()
+        .filter(|to| !to.trim().is_empty())
+    {
+        lines.push(line(ItemPart::Forward, to.trim()));
+    }
+    lines
+}
+
+/// The texts or addresses of Graph list `value`, joined.
+fn joined(value: &Value) -> String {
+    value
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| value["emailAddress"]["address"].as_str().map(str::to_owned))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+/// The parts of Graph predicates `predicates`, the conditions or the
+/// exceptions of an inbox rule.
+fn predicate_lines(predicates: &Value, except: bool) -> Vec<ItemLine> {
+    let Some(predicates) = predicates.as_object() else {
+        return Vec::new();
+    };
+    let mut keys = predicates.keys().collect::<Vec<_>>();
+    // The order of the editor: who, then what, then the rest.
+    let rank = |key: &str| match key {
+        "fromAddresses" | "senderContains" => 0,
+        "sentToAddresses" | "recipientContains" => 1,
+        "subjectContains" => 2,
+        "bodyContains" => 3,
+        "hasAttachments" => 4,
+        "withinSizeRange" => 5,
+        _ => 6,
+    };
+    keys.sort_by_key(|key| (rank(key), (*key).clone()));
+    let mut lines = Vec::new();
+    for key in keys {
+        let value = &predicates[key];
+        let found = match key.as_str() {
+            "fromAddresses" | "senderContains" => Some(line(ItemPart::From, joined(value))),
+            "sentToAddresses" | "recipientContains" => Some(line(ItemPart::To, joined(value))),
+            "subjectContains" => Some(line(ItemPart::Subject, joined(value))),
+            "bodyContains" => Some(line(ItemPart::Body, joined(value))),
+            "hasAttachments" if value.as_bool() == Some(true) => {
+                Some(line(ItemPart::Attachments, ""))
+            }
+            "hasAttachments" => None,
+            "withinSizeRange" => {
+                let least = value["minimumSize"].as_i64().unwrap_or(0);
+                let most = value["maximumSize"].as_i64().unwrap_or(i64::from(i32::MAX));
+                Some(if least > 0 {
+                    line(ItemPart::Larger, (least - 1).to_string())
+                } else {
+                    line(ItemPart::Smaller, (most + 1).to_string())
+                })
+            }
+            other => Some(line(ItemPart::Condition, other)),
+        };
+        lines.extend(found.map(|found| ItemLine { except, ..found }));
+    }
+    lines
+}
+
+/// The parts of Outlook inbox rule `rule`.
+fn outlook_lines(rule: &Value) -> Vec<ItemLine> {
+    let mut lines = predicate_lines(&rule["conditions"], false);
+    lines.extend(predicate_lines(&rule["exceptions"], true));
+    if let Some(actions) = rule["actions"].as_object() {
+        let mut keys = actions.keys().collect::<Vec<_>>();
+        keys.sort();
+        // Stop here comes last, as it does in the editor.
+        keys.sort_by_key(|key| *key == "stopProcessingRules");
+        for key in keys {
+            let value = &actions[key];
+            let on = value.as_bool() == Some(true);
+            lines.extend(match key.as_str() {
+                "moveToFolder" => Some(line(ItemPart::Move, "")),
+                "copyToFolder" => Some(line(ItemPart::Copy, "")),
+                "delete" if on => Some(line(ItemPart::Trash, "")),
+                "permanentDelete" if on => Some(line(ItemPart::DeleteForGood, "")),
+                "markAsRead" if on => Some(line(ItemPart::MarkRead, "")),
+                "stopProcessingRules" if on => Some(line(ItemPart::Stop, "")),
+                "delete" | "permanentDelete" | "markAsRead" | "stopProcessingRules" => None,
+                "markImportance" => Some(line(
+                    ItemPart::Importance,
+                    value.as_str().unwrap_or_default(),
+                )),
+                "assignCategories" => Some(line(ItemPart::Categories, joined(value))),
+                "forwardTo" | "forwardAsAttachmentTo" | "redirectTo" => {
+                    Some(line(ItemPart::Forward, joined(value)))
+                }
+                other => Some(line(ItemPart::Action, other)),
+            });
+        }
+    }
+    if rule["isEnabled"].as_bool() == Some(false) {
+        lines.push(line(ItemPart::Off, ""));
+    }
+    lines
+}
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

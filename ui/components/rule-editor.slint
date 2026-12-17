@@ -125,6 +125,8 @@ component RuleCondition inherits Rectangle {
     in property <int> index;
     in property <bool> compact;
     in property <bool> removable;
+    // How the server that the rule syncs with matches a little differently.
+    in property <string> note;
     // Bound both ways to the condition's row.
     in-out property <int> field;
     in-out property <string> header;
@@ -222,6 +224,12 @@ component RuleCondition inherits Rectangle {
             pattern: root.pattern;
             value <=> root.value;
         }
+        if root.note != "" : Text {
+            text: root.note;
+            color: AppTheme.secondary;
+            font-size: TypeScale.caption;
+            wrap: word-wrap;
+        }
     }
 }
 
@@ -255,7 +263,10 @@ component RuleAction inherits Rectangle {
                 model: MailRules.can-copy ? RuleChoices.actions-with-copy : RuleChoices.actions;
                 current-index <=> root.kind;
                 accessible-label: @tr("Action {}", root.index + 1);
-                selected => { root.target = 0; }
+                selected => {
+                    root.target = 0;
+                    MailRules.actions-changed();
+                }
             }
             if !root.compact && root.has-target && root.targets.length > 0 : RuleSelect {
                 horizontal-stretch: 1;
@@ -295,6 +306,37 @@ component RuleAction inherits Rectangle {
 export component RuleEditor inherits Rectangle {
     in property <bool> compact;
     callback close;
+
+    // What the editor tells under a condition, by its kind in
+    // `MailRules.condition-notes`.
+    pure function note-text(note: string) -> string {
+        return note == "words" ? @tr("Gmail matches whole words, not parts of words.")
+            : note == "bcc" ? @tr("Gmail also looks at Bcc, and matches whole words.")
+            : note == "whole-message" ? @tr("Gmail looks for these words in the whole message.")
+            : note == "attachments" && MailRules.sync == "gmail" ? @tr("Gmail counts attached files its own way.")
+            : note == "attachments" ? @tr("Outlook counts attachments its own way.")
+            : note == "size" ? @tr("Outlook measures size its own way.")
+            : note == "differently" ? @tr("Outlook can match a little differently.")
+            : "";
+    }
+
+    // Why a rule of an account that syncs stays on this device, as
+    // `MailRules.place-why` tells, with the name of the server.
+    pure function here-text(why: string, server: string) -> string {
+        return why == "pattern" ? @tr("Runs only on this device, as {} can't look for patterns.", server)
+            : why == "compare" ? @tr("Runs only on this device, as {} looks for text inside a field, not at its whole text, start or end.", server)
+            : why == "field" ? @tr("Runs only on this device, as {} can't test this part of a message.", server)
+            : why == "quote" ? @tr("Runs only on this device, as a Gmail search can't hold a quotation mark.")
+            : why == "combined" ? @tr("Runs only on this device, as {} can't combine its conditions this way.", server)
+            : why == "folder" ? @tr("Runs only on this device, as {} can't file mail into one of its folders.", server)
+            : why == "label" ? @tr("Runs only on this device, as {} can't keep one of its labels.", server)
+            : why == "action" ? @tr("Runs only on this device, as {} can't do one of its actions.", server)
+            : why == "labels" ? @tr("Runs only on this device, as a Gmail filter adds only one label.")
+            : why == "size" ? @tr("Runs only on this device, as {} measures size another way.", server)
+            : why == "twin" ? @tr("Runs only on this device, as another rule already does the same on {}.", server)
+            : why == "limit" ? @tr("Runs only on this device, as Gmail keeps at most 1,000 filters.")
+            : @tr("Runs only on this device, as {} can't do all it asks.", server);
+    }
     // A phone, or a window too narrow for a condition on one line.
     private property <bool> narrow: root.compact || root.width < 520px;
     private property <string> meets: @tr("When new mail meets");
@@ -350,11 +392,20 @@ export component RuleEditor inherits Rectangle {
                         clicked => { root.close(); }
                     }
                 }
-                name-field := FormField {
-                    label: @tr("Name");
-                    value <=> MailRules.name;
-                    placeholder: @tr("Newsletters or Receipts");
-                    label-color: AppTheme.secondary;
+                VerticalLayout {
+                    spacing: 5px;
+                    name-field := FormField {
+                        label: @tr("Name");
+                        value <=> MailRules.name;
+                        placeholder: @tr("Newsletters or Receipts");
+                        label-color: AppTheme.secondary;
+                    }
+                    if MailRules.sync == "gmail" : Text {
+                        text: @tr("Gmail filters have no names, so the name stays on this device.");
+                        color: AppTheme.secondary;
+                        font-size: TypeScale.caption;
+                        wrap: word-wrap;
+                    }
                 }
                 VerticalLayout {
                     spacing: 5px;
@@ -400,6 +451,7 @@ export component RuleEditor inherits Rectangle {
                     }
                     for row[index] in MailRules.conditions : RuleCondition {
                         index: index;
+                        note: root.note-text(MailRules.condition-notes[row.field][row.op]);
                         field <=> row.field;
                         header <=> row.header;
                         op <=> row.op;
@@ -462,6 +514,18 @@ export component RuleEditor inherits Rectangle {
                             font-size: TypeScale.caption;
                             wrap: word-wrap;
                         }
+                        if MailRules.sync == "gmail" && MailRules.stop : Text {
+                            text: @tr("Gmail runs every filter that matches, so Stop here works only in Flectar Mail.");
+                            color: AppTheme.secondary;
+                            font-size: TypeScale.caption;
+                            wrap: word-wrap;
+                        }
+                        if MailRules.sync == "outlook" && MailRules.moves && !MailRules.stop : Text {
+                            text: @tr("Outlook can still run later rules on mail this rule moves, unless Stop here is on.");
+                            color: AppTheme.secondary;
+                            font-size: TypeScale.caption;
+                            wrap: word-wrap;
+                        }
                     }
                     Switch {
                         checked <=> MailRules.stop;
@@ -470,7 +534,14 @@ export component RuleEditor inherits Rectangle {
                 }
                 // Where the rule runs, as saved.
                 if MailRules.place != "" : Text {
-                    text: MailRules.place == "server" ? @tr("Runs on the server, so it works while Flectar Mail is closed.")
+                    text: MailRules.place == "gmail" ? @tr("Synced with Gmail, so it runs on Gmail and on your other devices that sync with Gmail.")
+                        : MailRules.place == "outlook" ? @tr("Synced with Outlook, so it runs on Outlook and on your other devices that sync with Outlook.")
+                        : MailRules.place == "waiting" && MailRules.place-sync == "gmail" ? @tr("Waiting to sync with Gmail.")
+                        : MailRules.place == "waiting" ? @tr("Waiting to sync with Outlook.")
+                        : MailRules.place-why == "all-gmail" ? @tr("To sync this rule with Gmail, choose a Gmail account.")
+                        : MailRules.place-why == "all-outlook" ? @tr("To sync this rule with Outlook, choose an Outlook account.")
+                        : MailRules.place-sync != "" ? root.here-text(MailRules.place-why, MailRules.place-sync == "gmail" ? "Gmail" : "Outlook")
+                        : MailRules.place == "server" ? @tr("Runs on the server, so it works while Flectar Mail is closed.")
                         : MailRules.place == "some" ? @tr("Runs on the server for some of its accounts, and while Flectar Mail is open for the others.")
                         : MailRules.place-why == "pattern" ? @tr("Runs while Flectar Mail is open, as the server can't look for patterns the way Flectar Mail does.")
                         : MailRules.place-why == "attachments" ? @tr("Runs while Flectar Mail is open, as the server can't tell attachments the way Flectar Mail does.")
@@ -528,6 +599,116 @@ export component RuleEditor inherits Rectangle {
                         primary: true;
                         enabled: !MailRules.busy && MailRules.name != "";
                         clicked => { MailRules.save(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// What a Gmail filter or an Outlook rule that rules can't express does, and
+// why only the server can change it (MailRules.details-*).
+export component RuleDetails inherits Rectangle {
+    in property <bool> compact;
+    callback close;
+    out property <length> content-height: content.preferred-height;
+
+    background: AppTheme.surface;
+    border-radius: LayoutMetrics.corner-base * 1.2;
+    border-width: 1px;
+    border-color: AppTheme.border-subtle;
+    drop-shadow-blur: 24px;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-color: #00000055;
+    clip: true;
+
+    FocusScope {
+        forward-focus: close-button;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            reject
+        }
+        ScrollView {
+            width: parent.width;
+            height: parent.height;
+            content-width: self.visible-width;
+            mouse-drag-pan-enabled: root.compact;
+            content := VerticalLayout {
+                width: root.width;
+                padding: 20px;
+                padding-bottom: 18px;
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Image {
+                        width: LayoutMetrics.icon-size;
+                        height: LayoutMetrics.icon-size;
+                        source: Icons.lock;
+                        colorize: AppTheme.secondary;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: MailRules.details-name;
+                        color: AppTheme.heading;
+                        font-size: TypeScale.heading;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    IconButton {
+                        width: LayoutMetrics.desktop-icon-button-size;
+                        height: LayoutMetrics.desktop-icon-button-size;
+                        icon: Icons.x;
+                        icon-color: AppTheme.secondary;
+                        ghost: true;
+                        tooltip-text: @tr("Close");
+                        clicked => { root.close(); }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 6px;
+                    for line in MailRules.details-lines : Text {
+                        text: MailRules.line-text(line);
+                        color: AppTheme.heading;
+                        font-size: TypeScale.secondary;
+                        wrap: word-wrap;
+                    }
+                }
+                Text {
+                    text: MailRules.why-text(MailRules.details-why, MailRules.details-sync);
+                    color: AppTheme.secondary;
+                    font-size: TypeScale.secondary;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: MailRules.details-sync == "gmail"
+                        ? @tr("Gmail keeps running it. Edit or delete it in Gmail.")
+                        : @tr("Outlook keeps running it. Edit or delete it in Outlook.");
+                    color: AppTheme.secondary;
+                    font-size: TypeScale.caption;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    padding-top: 2px;
+                    alignment: end;
+                    Button {
+                        height: root.compact ? LayoutMetrics.touch-target : LayoutMetrics.medium-control-height;
+                        width: self.content-width;
+                        text: MailRules.details-sync == "gmail" ? @tr("Open Gmail filters") : @tr("Open Outlook on the web");
+                        icon: Icons.external-link;
+                        has-icon: true;
+                        clicked => { MailRules.open-server(); }
+                    }
+                    close-button := Button {
+                        height: root.compact ? LayoutMetrics.touch-target : LayoutMetrics.medium-control-height;
+                        width: self.content-width;
+                        text: @tr("Close");
+                        primary: true;
+                        clicked => { root.close(); }
                     }
                 }
             }

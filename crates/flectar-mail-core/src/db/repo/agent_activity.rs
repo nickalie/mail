@@ -162,7 +162,18 @@ pub fn record_noted(
 
 /// The newest `limit` entries, newest first, as of `now`.
 pub fn list(conn: &Connection, limit: i64, now: i64) -> Result<Vec<AgentActivity>> {
-    list_where(conn, None, limit, now)
+    list_where(conn, Tool::Any, limit, now)
+}
+
+/// The newest `limit` entries of tools other than `tool`, newest first, as
+/// of `now`.
+pub fn list_without(
+    conn: &Connection,
+    tool: &str,
+    limit: i64,
+    now: i64,
+) -> Result<Vec<AgentActivity>> {
+    list_where(conn, Tool::Not(tool), limit, now)
 }
 
 /// The newest `limit` entries of tool `tool`, newest first, as of `now`.
@@ -172,7 +183,15 @@ pub fn list_tool(
     limit: i64,
     now: i64,
 ) -> Result<Vec<AgentActivity>> {
-    list_where(conn, Some(tool), limit, now)
+    list_where(conn, Tool::Only(tool), limit, now)
+}
+
+/// The entries that a list takes, by their tool.
+#[derive(Clone, Copy)]
+enum Tool<'a> {
+    Any,
+    Only(&'a str),
+    Not(&'a str),
 }
 
 /// The note of entry `activity_id`, if it has one.
@@ -189,7 +208,7 @@ pub fn note(conn: &Connection, activity_id: i64) -> Result<Option<serde_json::Va
 
 fn list_where(
     conn: &Connection,
-    tool: Option<&str>,
+    tool: Tool<'_>,
     limit: i64,
     now: i64,
 ) -> Result<Vec<AgentActivity>> {
@@ -205,10 +224,16 @@ fn list_where(
                                    WHERE c.activity_id = a.id)
                            OR EXISTS (SELECT 1 FROM app_settings s
                                       WHERE s.key = '{RULE_CHANGE_KEY}' || a.id))))
-         FROM agent_activity a WHERE ?3 IS NULL OR a.tool = ?3
+         FROM agent_activity a
+         WHERE (?3 IS NULL OR a.tool = ?3) AND (?4 IS NULL OR a.tool != ?4)
          ORDER BY a.occurred_at DESC, a.id DESC LIMIT ?1"
     ))?;
-    let rows = stmt.query_map(params![limit, now, tool], |r| {
+    let (only, not) = match tool {
+        Tool::Any => (None, None),
+        Tool::Only(tool) => (Some(tool), None),
+        Tool::Not(tool) => (None, Some(tool)),
+    };
+    let rows = stmt.query_map(params![limit, now, only, not], |r| {
         Ok(AgentActivity {
             id: r.get(0)?,
             occurred_at: r.get(1)?,
@@ -300,9 +325,11 @@ pub fn release_undo(conn: &Connection, activity_id: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn clear(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM agent_activity", [])?;
-    forget_rule_changes(conn, 0)
+/// Deletes the entries of tools other than `tool`, as of `now`. The entries
+/// of `tool` keep their notes and, while they can be undone, their changes.
+pub fn clear_without(conn: &Connection, tool: &str, now: i64) -> Result<()> {
+    conn.execute("DELETE FROM agent_activity WHERE tool != ?1", params![tool])?;
+    forget_rule_changes(conn, now)
 }
 
 #[cfg(test)]
@@ -337,7 +364,7 @@ mod tests {
         assert_eq!(entries.last().unwrap().occurred_at, 5);
         assert_eq!(entries[0].items, 3);
         assert_eq!(entries[0].outcome, AgentOutcome::Done);
-        clear(&conn).unwrap();
+        clear_without(&conn, "rules-sync", 10).unwrap();
         assert!(list(&conn, 10, 10).unwrap().is_empty());
     }
 
@@ -437,8 +464,43 @@ mod tests {
         noted(300);
         // Entry 100 and entry 300 keep theirs.
         assert_eq!(key_count(), 2);
-        clear(&conn).unwrap();
+        clear_without(&conn, "rules-sync", 300).unwrap();
         assert_eq!(key_count(), 0);
+    }
+
+    #[test]
+    fn the_agents_log_leaves_out_one_tool() {
+        let conn = testutil::conn();
+        let note = serde_json::json!({ "kind": "deleted", "name": "Bills" });
+        let mut synced = entry(1, None);
+        synced.tool = "rules-sync".into();
+        synced.rule_change = Some(RuleChange::Reordered {
+            before: vec![1, 2],
+            after: vec![2, 1],
+        });
+        record_noted(&conn, &synced, Some(&note)).unwrap();
+        record(&conn, &entry(2, None)).unwrap();
+        let tools = |entries: Vec<AgentActivity>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.tool)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tools(list_without(&conn, "rules-sync", 10, 3).unwrap()),
+            ["search_messages"]
+        );
+        assert_eq!(
+            tools(list(&conn, 10, 3).unwrap()),
+            ["search_messages", "rules-sync"]
+        );
+        // A clear of the other entries keeps the entry, its note and its
+        // undo.
+        clear_without(&conn, "rules-sync", 3).unwrap();
+        let kept = list(&conn, 10, 3).unwrap();
+        assert_eq!(tools(kept.clone()), ["rules-sync"]);
+        assert!(kept[0].undoable);
+        assert_eq!(super::note(&conn, kept[0].id).unwrap(), Some(note));
     }
 
     #[test]
