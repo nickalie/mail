@@ -2561,6 +2561,74 @@ async fn a_history_changed_during_a_pass_is_synced_by_the_next_one() {
     }
 }
 
+/// A worker whose copy of the settings is older than the store syncs with the
+/// stored mail history. Its first pass then gets the older mail and stores the
+/// Email state, and the next one reads only the changes.
+#[tokio::test]
+async fn a_worker_syncs_with_the_stored_mail_history() {
+    let now = chrono::Utc::now();
+    let (_dir, ctx, mut config) = fixture().await;
+    let mock = MockJmap {
+        emails: vec![
+            received(email("recent", "t1"), now - chrono::Duration::days(1)),
+            received(email("old", "t2"), now - chrono::Duration::days(60)),
+        ],
+        mailboxes: vec![json!({"id": "inbox-remote", "name": "Inbox", "role": "inbox"})],
+        changes: Some(json!({"created": [], "updated": [], "destroyed": []})),
+        max_objects_in_get: 10,
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    credentials::store_async(
+        ctx.credentials.clone(),
+        config.id,
+        Slot::Password,
+        "example-password".into(),
+    )
+    .await
+    .unwrap();
+    config.username = "reader@mail.example".into();
+    config.jmap_url = mock.connected.base_url.clone();
+    // The store has the whole history (see `fixture`).
+    config.settings.mail_history = MailHistory::OneMonth;
+
+    let (commands, rx) = mpsc::channel(4);
+    let (_bodies, body_rx) = mpsc::channel(1);
+    let (_settings, settings_rx) = watch::channel(config.settings.clone());
+    let (_contacts, contacts_rx) = mpsc::channel(1);
+    let workers = spawn(
+        ctx.clone(),
+        config,
+        rx,
+        body_rx,
+        settings_rx,
+        FolderChecks::default(),
+        contacts_rx,
+    );
+    for _ in 0..2 {
+        let (complete, done) = oneshot::channel();
+        commands
+            .send(SyncCmd::SyncNow {
+                complete: Some(complete),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("the worker didn't finish its pass")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_mail(&ctx).await, ["old", "recent"]);
+        assert!(saved_email_state(&ctx, 1).await.unwrap().is_some());
+    }
+    assert_eq!(mock.calls("Email/changes").len(), 1);
+    for worker in workers {
+        worker.abort();
+    }
+    mock.task.abort();
+}
+
 /// A full sync that lists mail older than its history, to match what an earlier
 /// server left here, doesn't record that mail as stored. If the history becomes
 /// longer during the pass, the next pass still gets it.

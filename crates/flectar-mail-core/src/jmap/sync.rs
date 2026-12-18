@@ -179,6 +179,31 @@ async fn connect(ctx: &SyncCtx, config: &AccountConfig) -> Result<ConnectedClien
     client::connect(config, &secret).await
 }
 
+/// The settings for a pass, from the store. `finish_email_sync` compares the
+/// mail history of the pass with the stored one, and the settings sent to the
+/// worker can be older than those: two changes can be sent in the opposite
+/// order, and a change during a restart of the worker isn't sent to it. Those
+/// sent wake the worker, and serve only if the store can't be read.
+async fn pass_settings(
+    ctx: &SyncCtx,
+    account_id: i64,
+    settings: &mut watch::Receiver<crate::models::AccountSettings>,
+) -> crate::models::AccountSettings {
+    // Seen before the read, so that a later change wakes the worker again.
+    let sent = settings.borrow_and_update().clone();
+    match ctx
+        .db
+        .read(move |conn| repo::accounts::get_config(conn, account_id))
+        .await
+    {
+        Ok(stored) => stored.map_or(sent, |config| config.settings),
+        Err(error) => {
+            tracing::warn!(account_id, %error, "could not read the account's settings");
+            sent
+        }
+    }
+}
+
 async fn actor(
     ctx: SyncCtx,
     mut config: AccountConfig,
@@ -223,9 +248,7 @@ async fn actor(
                 _ => {}
             }
         }
-        // The account's settings as they are now. A change that woke the
-        // worker is marked seen already, so `has_changed` can't tell of it.
-        config.settings = settings.borrow_and_update().clone();
+        config.settings = pass_settings(&ctx, config.id, &mut settings).await;
         let reused = session.take();
         let outcome = async {
             let connected = match reused {
