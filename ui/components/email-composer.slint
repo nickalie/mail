@@ -391,6 +391,8 @@ export component EmailComposer inherits Rectangle {
     public function step-back() {
         if root.confirm-discard {
             root.confirm-discard = false;
+        } else if root.open-confirmation {
+            root.open-confirmation = false;
         } else if root.templates-open {
             templates-dialog.step-back();
         } else if root.link-editor-open {

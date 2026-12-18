@@ -42,6 +42,7 @@ slint::slint! {
         in-out property <bool> send-check-open;
         out property <string> send-check-answer;
         in-out property <bool> translate-open;
+        in-out property <bool> open-confirmation;
         out property <int> closings;
 
         composer := EmailComposer {
@@ -59,6 +60,9 @@ slint::slint! {
             send-check-open <=> root.send-check-open;
             answer-send-check(answer) => { root.send-check-answer = answer; }
             translate-open <=> root.translate-open;
+            open-confirmation <=> root.open-confirmation;
+            open-name: "install.sh";
+            open-type: ".sh";
             close => { root.closings += 1; }
         }
 
@@ -363,6 +367,21 @@ fn back_cancels_the_check_before_sending() {
     );
     assert!(!ui.get_send_check_open());
     assert_eq!(ui.get_send_check_answer(), "cancel", "as its Cancel does");
+    assert_eq!(ui.get_closings(), 0);
+}
+
+/// Back closes the question about a file that can run code, as Cancel does,
+/// and leaves the message as it was.
+#[test]
+fn back_closes_the_question_before_a_file_opens() {
+    let (ui, draw) = composer();
+    ui.set_open_confirmation(true);
+    draw();
+
+    ui.invoke_back();
+    draw();
+    assert!(!ui.get_open_confirmation(), "Back closes the question");
+    assert!(shown(&ui, ASKED).is_none(), "Back leaves the message alone");
     assert_eq!(ui.get_closings(), 0);
 }
 
