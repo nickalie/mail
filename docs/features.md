@@ -1396,6 +1396,11 @@ When you turn a switch off, the sync stops with no call to the server. The rules
 stay on this device, and the filters or Outlook rules stay on the server, as
 they are. For these accounts, Flectar Mail does not put copies of the rules on
 the server one way. To sync again, turn the switch on and allow it again.
+The switch-off forgets which rule goes with which filter or Outlook rule, so
+the sync on merges the two sides again, as the first time. If you changed a
+rule while the sync was off, its old version comes back from the server as a
+second rule, and you can delete the one that you do not want. A rule that you
+deleted here or on the server while the sync was off comes back too.
 
 A device with the switch off can show that its rules on the server "were
 changed elsewhere", because another device syncs them. The notice then tells
