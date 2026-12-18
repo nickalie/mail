@@ -622,6 +622,52 @@ async fn the_mail_history_skips_old_mail_without_retrieving_it() {
     assert_eq!(fixture.inbox().await, ["New", "Old"]);
 }
 
+/// The first session after a change of the mail history gets the older mail,
+/// also when the worker starts it before it sees that the settings changed.
+#[tokio::test]
+async fn a_session_uses_the_settings_as_they_are_when_it_starts() {
+    let mut fixture = fixture(vec![
+        message("old", "Old", "Mon, 06 Jan 2020 10:00:00 +0000"),
+        recent("new", "New"),
+    ])
+    .await;
+    fixture.config.settings.mail_history = MailHistory::OneMonth;
+    let (_commands, commands) = mpsc::channel(1);
+    let (_reads, reads) = mpsc::channel(1);
+    let (_restores, restores) = mpsc::channel(1);
+    let (settings, settings_rx) = watch::channel(fixture.config.settings.clone());
+    settings.send_modify(|settings| settings.mail_history = MailHistory::All);
+    let mut events = fixture.ctx.bus.subscribe();
+    let worker = tokio::spawn(run(
+        fixture.ctx.clone(),
+        fixture.config.clone(),
+        Inputs {
+            commands,
+            reads,
+            restores,
+            settings: settings_rx,
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let CoreEvent::AccountState { sync_state, .. } = events.recv().await.unwrap()
+                && sync_state == "idle"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the first session didn't end");
+    worker.abort();
+    let first = fixture.server.lock().unwrap().sessions[0].clone();
+    let retrieved = first
+        .iter()
+        .filter(|command| command.starts_with("RETR"))
+        .collect::<Vec<_>>();
+    assert_eq!(retrieved, ["RETR 2", "RETR 1"]);
+}
+
 #[tokio::test]
 async fn without_top_the_mail_history_cannot_apply() {
     let old = message("old", "Old", "Mon, 01 Jan 2018 10:00:00 +0000");

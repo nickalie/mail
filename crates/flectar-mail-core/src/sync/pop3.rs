@@ -82,6 +82,10 @@ pub(crate) async fn run(ctx: SyncCtx, mut config: AccountConfig, mut inputs: Inp
             tracing::warn!(account_id, %error, "completing local POP3 actions failed");
         }
         if next_sync.is_some_and(|at| at <= Instant::now()) {
+            // A change of the settings also asks for a check, which the wait
+            // below can take first. The session must not use the old ones: a
+            // server can make the next session wait (LOGIN-DELAY).
+            config.settings = inputs.settings.borrow_and_update().clone();
             let started = now_ms();
             // The next check as the account's settings say, varied a little
             // so accounts don't check together.
