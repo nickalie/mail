@@ -558,3 +558,281 @@ fn gmail_and_outlook_open_where_their_users_edit_rules() {
         "https://outlook.office.com/mail/options/mail/rules"
     );
 }
+
+/// A core on the data of `dir`, as the app starts it.
+fn start_core(runtime: &tokio::runtime::Runtime, dir: &tempfile::TempDir) -> CoreMailSource {
+    runtime
+        .block_on(CoreMailSource::start(
+            flectar_mail_core::config::Paths::for_tests(dir.path()),
+            Arc::new(
+                flectar_mail_core::accounts::credentials::DevelopmentFileCredentialStore::new(
+                    dir.path().join("credentials.json"),
+                ),
+            ),
+            Arc::new(flectar_mail_core::oauth::redirect::LoopbackRedirectBroker::default()),
+        ))
+        .unwrap()
+}
+
+/// The shown element with accessible label `label` and `role`.
+fn shown(
+    app: &AppWindow,
+    label: &str,
+    role: AccessibleRole,
+) -> Option<i_slint_core::item_tree::ItemRc> {
+    let window = i_slint_core::window::WindowInner::from_pub(app.window());
+    let mut found = None;
+    let _ = i_slint_core::item_tree::ItemRc::new_root(window.component()).visit_descendants(
+        |item| -> std::ops::ControlFlow<()> {
+            if item.is_visible()
+                && item.accessible_role() == role
+                && item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .as_deref()
+                    == Some(label)
+            {
+                found = Some(item.clone());
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        },
+    );
+    found
+}
+
+/// Whether the switch `label` of the sync shows, and whether it is on.
+fn sync_switch(app: &AppWindow, label: &str) -> Option<bool> {
+    shown(app, label, AccessibleRole::Switch).map(|item| {
+        item.accessible_string_property(AccessibleStringProperty::Checked)
+            .as_deref()
+            == Some("true")
+    })
+}
+
+/// Clicks the middle of the switch `label` with the pointer.
+fn click_switch(app: &AppWindow, label: &str) {
+    let item = shown(app, label, AccessibleRole::Switch).unwrap();
+    let size = item.geometry().size;
+    let at = item.map_to_window(item.geometry().origin);
+    let position = slint::LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
+    for event in [
+        slint::platform::WindowEvent::PointerPressed {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        },
+        slint::platform::WindowEvent::PointerReleased {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        },
+    ] {
+        app.window().dispatch_event(event);
+    }
+}
+
+/// The kinds of the notices of the page.
+fn notice_kinds(app: &AppWindow) -> Vec<String> {
+    app.global::<MailRules>()
+        .get_notices()
+        .iter()
+        .map(|notice| format!("{} {}", notice.account, notice.kind))
+        .collect()
+}
+
+const ALLOW_GMAIL: &str = "To sync rules with Gmail for ana@example.com, Google asks you to let \
+     Flectar Mail change Gmail settings.";
+
+/// Tells the window about the first `count` accounts of the test, as the
+/// app does when an account is added.
+fn connected(app: &AppWindow, count: usize) {
+    let accounts = ["me@mail.example", "ana@example.com", "sam@example.com"]
+        .into_iter()
+        .zip(1..)
+        .take(count)
+        .map(|(email, id)| crate::AccountRow {
+            id,
+            email: email.into(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    app.set_connected_accounts(ModelRc::new(VecModel::from(accounts)));
+}
+
+#[test]
+fn the_switches_of_the_sync_turn_the_core_and_keep_after_a_restart() {
+    let (sender, tasks) = std::sync::mpsc::channel();
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Headless {
+        window: Some(window.clone()),
+        tasks: Some(sender),
+        ..Default::default()
+    }))
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = start_core(&runtime, &dir);
+    let add = |core: &CoreMailSource, sql: &'static str| {
+        runtime
+            .block_on(core.file_core().db.write(move |conn| {
+                conn.execute_batch(sql)?;
+                Ok(())
+            }))
+            .unwrap();
+    };
+    // An IMAP account with one rule.
+    add(
+        &core,
+        "INSERT INTO accounts (id,email,provider,auth_kind,username,incoming_host,incoming_port,smtp_host,smtp_port,created_at,mail_protocol,settings_json)
+         VALUES (1,'me@mail.example','generic','password','me','imap.example.com',993,'smtp.example.com',465,0,'imap','{\"connection\":{\"incomingSecurity\":\"tls\",\"smtpSecurity\":\"tls\"}}');",
+    );
+    let save = |core: &CoreMailSource, account: i64, name: &str| {
+        let rule = MailRule {
+            id: 0,
+            account_id: Some(account),
+            ..rule(name)
+        };
+        runtime
+            .block_on(
+                core.file_core()
+                    .db
+                    .write(move |conn| repo::rules::save(conn, &rule, 1)),
+            )
+            .unwrap()
+    };
+    save(&core, 1, "Club");
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1320, 1000));
+    app.global::<crate::MotionSettings>().set_enabled(false);
+    app.set_startup_ready(true);
+    app.set_startup_hydrated(true);
+    install_on(&app, &runtime, &dir, Some(core.clone()));
+    connected(&app, 1);
+    app.show().unwrap();
+    app.set_settings_tab("Rules".into());
+    app.invoke_open_settings();
+    let ui_loop = Loop { tasks, window };
+    let ui = app.global::<MailRules>();
+    let switches = |core: &CoreMailSource| {
+        runtime
+            .block_on(core.file_core().rules_sync_switches())
+            .unwrap()
+    };
+    let rule_names = |core: &CoreMailSource| {
+        runtime
+            .block_on(core.mail_rules())
+            .unwrap()
+            .into_iter()
+            .map(|rule| rule.name)
+            .collect::<Vec<_>>()
+    };
+
+    // No Gmail and no Outlook account: no switch.
+    with_controller(|controller| controller.refresh());
+    ui_loop.until("the rows", || ui.get_rows().row_count() > 0);
+    let rows = ui
+        .get_rows()
+        .iter()
+        .map(|row| row.name.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(rows, ["Club"]);
+    ui_loop.until("the rule of the IMAP account", || {
+        shows_on(&app, "Club").is_some()
+    });
+    assert_eq!(sync_switch(&app, "Sync with Gmail"), None);
+    assert_eq!(sync_switch(&app, "Sync with Outlook"), None);
+
+    // A Gmail account: only the Gmail switch, off.
+    add(
+        &core,
+        "INSERT INTO accounts (id,email,provider,auth_kind,username,incoming_host,incoming_port,smtp_host,smtp_port,created_at,mail_protocol,settings_json)
+         VALUES (2,'ana@example.com','gmail','oauth2','ana','imap.example.com',993,'smtp.example.com',465,0,'gmail','{\"connection\":{\"incomingSecurity\":\"tls\",\"smtpSecurity\":\"tls\"}}');",
+    );
+    save(&core, 2, "Shop");
+    connected(&app, 2);
+    with_controller(|controller| controller.refresh());
+    ui_loop.until("the Gmail switch", || {
+        sync_switch(&app, "Sync with Gmail").is_some()
+    });
+    assert_eq!(sync_switch(&app, "Sync with Gmail"), Some(false));
+    assert_eq!(sync_switch(&app, "Sync with Outlook"), None);
+    assert_eq!(ui.get_gmail_accounts(), "ana@example.com");
+
+    // An Outlook account too: both switches, off.
+    add(
+        &core,
+        "INSERT INTO accounts (id,email,provider,auth_kind,username,incoming_host,incoming_port,smtp_host,smtp_port,created_at,mail_protocol,settings_json)
+         VALUES (3,'sam@example.com','microsoft','oauth2','sam','outlook.office365.com',993,'smtp.office365.com',587,0,'imap','{\"connection\":{\"incomingSecurity\":\"tls\",\"smtpSecurity\":\"starttls\"}}');",
+    );
+    connected(&app, 3);
+    with_controller(|controller| controller.refresh());
+    ui_loop.until("the Outlook switch", || {
+        sync_switch(&app, "Sync with Outlook").is_some()
+    });
+    assert_eq!(sync_switch(&app, "Sync with Gmail"), Some(false));
+    assert_eq!(sync_switch(&app, "Sync with Outlook"), Some(false));
+    assert_eq!(ui.get_outlook_accounts(), "sam@example.com");
+    let off = switches(&core);
+    assert!(!off.gmail && !off.outlook);
+    assert!(notice_kinds(&app).is_empty(), "{:?}", notice_kinds(&app));
+    let names = rule_names(&core);
+
+    // The user clicks the Gmail switch: the core turns the sync on, and
+    // the account asks for the permission. The Outlook switch stays off.
+    click_switch(&app, "Sync with Gmail");
+    ui_loop.until("the sync on in the core", || switches(&core).gmail);
+    ui_loop.until("the Allow notice", || {
+        shown(&app, ALLOW_GMAIL, AccessibleRole::Text).is_some()
+    });
+    assert_eq!(notice_kinds(&app), ["ana@example.com sync-allow"]);
+    assert!(shown(&app, "Allow", AccessibleRole::Button).is_some());
+    assert_eq!(sync_switch(&app, "Sync with Gmail"), Some(true));
+    assert_eq!(sync_switch(&app, "Sync with Outlook"), Some(false));
+    assert!(!switches(&core).outlook);
+    assert_eq!(rule_names(&core), names);
+
+    // Off: no Allow notice, of the sync or of the one-way push, and the
+    // rules stay.
+    click_switch(&app, "Sync with Gmail");
+    ui_loop.until("the sync off in the core", || !switches(&core).gmail);
+    ui_loop.until("no notice", || notice_kinds(&app).is_empty());
+    assert_eq!(sync_switch(&app, "Sync with Gmail"), Some(false));
+    assert!(shown(&app, ALLOW_GMAIL, AccessibleRole::Text).is_none());
+    assert_eq!(rule_names(&core), names);
+    ui_loop.until("the row of the Gmail rule", || {
+        shows_on(&app, "Shop") == Some(true)
+    });
+
+    // On again: it asks for the permission again.
+    click_switch(&app, "Sync with Gmail");
+    ui_loop.until("the sync on again", || switches(&core).gmail);
+    ui_loop.until("the Allow notice again", || {
+        notice_kinds(&app) == ["ana@example.com sync-allow"]
+    });
+
+    // A restart of the app: the switches show as they were, and the
+    // account still asks.
+    app.hide().unwrap();
+    drop(core);
+    let core = start_core(&runtime, &dir);
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1320, 1000));
+    app.global::<crate::MotionSettings>().set_enabled(false);
+    app.set_startup_ready(true);
+    app.set_startup_hydrated(true);
+    install_on(&app, &runtime, &dir, Some(core.clone()));
+    connected(&app, 3);
+    app.show().unwrap();
+    app.set_settings_tab("Rules".into());
+    app.invoke_open_settings();
+    with_controller(|controller| controller.refresh());
+    ui_loop.until("the switches after the restart", || {
+        sync_switch(&app, "Sync with Gmail") == Some(true)
+    });
+    assert_eq!(sync_switch(&app, "Sync with Outlook"), Some(false));
+    assert_eq!(notice_kinds(&app), ["ana@example.com sync-allow"]);
+    assert_eq!(rule_names(&core), names);
+    app.hide().unwrap();
+}

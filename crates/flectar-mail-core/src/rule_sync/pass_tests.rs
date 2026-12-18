@@ -2129,3 +2129,754 @@ async fn the_gmail_switch_on_again_forgets_the_mark() {
     let off = core.db.read(|conn| state::is_off(conn, 1)).await.unwrap();
     assert!(!off);
 }
+
+// The flows of the switches as a user meets them, from the switch-on to a
+// restart (QA of the switches). The steps of the page that call these
+// functions have their tests in the app: `src/mail_rules/editor_tests.rs`.
+
+/// Lets the app change the Gmail settings of account `account_id`, as the
+/// end of the consent in the browser does, and runs the pass after it, as
+/// `Core::allow_rules_on_server` does. The browser step has no stand-in.
+async fn consent(core: &Core, account_id: i64) -> ServerRules {
+    core.db
+        .write(move |conn| {
+            let mirror = repo::server_rules::mirror(conn, account_id)?;
+            repo::server_rules::set_mirror(
+                conn,
+                account_id,
+                &Mirror {
+                    allowed: true,
+                    refused: false,
+                    ..mirror
+                },
+            )
+        })
+        .await
+        .unwrap();
+    core.put_rules_on_server(account_id, None)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The filter of Invoice in the subject, as the user made it in Gmail.
+fn c_filter() -> Value {
+    filter(
+        "theirsC",
+        json!({ "subject": "Invoice" }),
+        json!({ "removeLabelIds": ["UNREAD"] }),
+    )
+}
+
+/// The filter that forwards, which no rule can express.
+fn forward_filter() -> Value {
+    filter(
+        "forward",
+        json!({ "from": "boss@work.example" }),
+        json!({ "forward": "sam@work.example" }),
+    )
+}
+
+/// Each filter that Gmail has twice, by what it does.
+fn copies(gmail: &Gmail) -> Vec<Value> {
+    let forms = gmail
+        .filters()
+        .iter()
+        .map(gmail::canonical)
+        .collect::<Vec<_>>();
+    forms
+        .iter()
+        .enumerate()
+        .filter(|(at, form)| forms[at + 1..].contains(form))
+        .map(|(_, form)| form.clone())
+        .collect()
+}
+
+/// The names of the rules, in their order.
+async fn names(core: &Core) -> Vec<String> {
+    rules(core)
+        .await
+        .into_iter()
+        .map(|rule| rule.name)
+        .collect()
+}
+
+/// Where Settings → Rules shows each rule of account 1, and the server ids
+/// of its locked rows, as the page reads them.
+async fn page(core: &Core) -> (Vec<(i64, view::SyncPlace)>, Vec<String>) {
+    let views = core.rule_sync_view().await.unwrap();
+    let Some(view) = views.iter().find(|view| view.account_id == 1) else {
+        return (Vec::new(), Vec::new());
+    };
+    (
+        view.rules
+            .iter()
+            .map(|rule| (rule.rule_id, rule.place))
+            .collect(),
+        view.read_only
+            .iter()
+            .map(|item| item.server_id.clone())
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn qa_the_switch_asks_first_and_the_merge_after_the_consent_keeps_each_rule_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let core = core(&directory, &gmail, false).await;
+    core.db
+        .write(|conn| repo::server_rules::set_mirror(conn, 1, &Mirror::default()))
+        .await
+        .unwrap();
+    let (a, b) = a_and_b();
+    let (a, b) = (put(&core, a).await, put(&core, b).await);
+    gmail.add(b_filter("theirsB"));
+    gmail.add(c_filter());
+    gmail.add(forward_filter());
+    let (filters, before) = (gmail.filters(), rules(&core).await);
+
+    // The switch goes on, and the account asks for the permission. Gmail
+    // hears nothing, also when the page asks for a sync.
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0].state, ServerRulesState::Allow);
+    let asked = core.refresh_synced_rules(None).await.unwrap();
+    assert_eq!(asked[0].state, ServerRulesState::Allow);
+    assert_eq!(gmail.count(), 0, "no call before the consent");
+    assert_eq!(gmail.filters(), filters);
+    assert_eq!(rules(&core).await, before);
+    assert_eq!(page(&core).await.1, Vec::<String>::new());
+
+    // After the consent, the first merge: each rule and each filter is
+    // there once, and B and its filter are one rule.
+    assert_eq!(consent(&core, 1).await.state, ServerRulesState::Runs);
+    assert_eq!(names(&core).await, ["A", "Bills", "Subject “Invoice”"]);
+    assert_eq!(get(&core, a.id).await.unwrap(), a);
+    assert_eq!(get(&core, b.id).await.unwrap(), b);
+    assert_eq!(gmail.filters().len(), 4, "A's new filter and the three");
+    assert!(copies(&gmail).is_empty(), "{:?}", gmail.filters());
+    for kept in &filters {
+        assert!(gmail.filters().contains(kept), "{kept} is gone");
+    }
+    // The filter that forwards is a locked row, and stays on Gmail.
+    let (rows, locked) = page(&core).await;
+    assert_eq!(locked, ["forward"]);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|(_, place)| *place == view::SyncPlace::Synced),
+        "{rows:?}"
+    );
+    assert!(matches!(
+        log(&core).await[0].event,
+        Some(SyncEvent::Merged {
+            from_server: 1,
+            from_device: 1,
+            same: 1,
+            ..
+        })
+    ));
+    // A next pass writes nothing.
+    let calls = gmail.count();
+    sync(&core).await;
+    assert!(
+        gmail
+            .requests_since(calls)
+            .iter()
+            .all(|(method, _)| method == "GET")
+    );
+}
+
+/// Waits until the pass that a change in Settings starts has made the
+/// filters `done`, and then until a pass on demand has nothing to write.
+async fn followed(core: &Core, gmail: &Gmail, what: &str, done: impl Fn(&Gmail) -> bool) {
+    until(what, || done(gmail)).await;
+    for _ in 0..100 {
+        let calls = gmail.count();
+        sync(core).await;
+        if gmail
+            .requests_since(calls)
+            .iter()
+            .all(|(method, _)| method == "GET")
+        {
+            return;
+        }
+    }
+    panic!("{what}: the passes never ended");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_changes_in_settings_reach_gmail_and_changes_in_gmail_show_in_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, b) = merged(&directory, &gmail).await;
+    let archive = json!({ "removeLabelIds": ["INBOX"] });
+    let like = |gmail: &Gmail, from: &str, action: &Value| {
+        gmail
+            .like(&json!({ "criteria": { "from": from }, "action": action }))
+            .is_some()
+    };
+
+    // The user edits A in Settings: its filter follows.
+    let a = core
+        .save_mail_rule(MailRule {
+            conditions: vec![from("updates.example")],
+            ..a
+        })
+        .await
+        .unwrap();
+    followed(&core, &gmail, "the edit of A", |gmail| {
+        like(gmail, "updates.example", &archive) && !like(gmail, "news.example", &archive)
+    })
+    .await;
+
+    // The user adds D: Gmail gets a filter for it.
+    let d = core
+        .save_mail_rule(rule(
+            "Deals",
+            vec![from("deals.example")],
+            vec![RuleAction::MarkRead],
+        ))
+        .await
+        .unwrap();
+    let read = json!({ "removeLabelIds": ["UNREAD"] });
+    followed(&core, &gmail, "the new rule", |gmail| {
+        like(gmail, "deals.example", &read)
+    })
+    .await;
+    assert!(link_of(&core, d.id).await.is_some());
+
+    // The user turns D off: its filter goes, and the rule stays, off.
+    core.set_mail_rule_enabled(d.id, false).await.unwrap();
+    followed(&core, &gmail, "the rule off", |gmail| {
+        !like(gmail, "deals.example", &read)
+    })
+    .await;
+    assert!(!get(&core, d.id).await.unwrap().enabled);
+
+    // The user deletes B: its filter goes from Gmail.
+    core.delete_mail_rule(b.id).await.unwrap();
+    followed(&core, &gmail, "the delete of B", |gmail| {
+        !gmail.ids().contains(&"theirsB".to_owned())
+    })
+    .await;
+    assert_eq!(names(&core).await, ["A", "Subject “Invoice”", "Deals"]);
+
+    // In Gmail, the user edits A's filter and deletes the Invoice filter.
+    // When the page opens, it asks for a pass, and shows both changes.
+    let a_filter = gmail.like(&json!({
+        "criteria": { "from": "updates.example" },
+        "action": archive,
+    }));
+    gmail.remove(a_filter.unwrap()["id"].as_str().unwrap());
+    gmail.add(filter(
+        "editedA",
+        json!({ "from": "letters.example" }),
+        archive.clone(),
+    ));
+    gmail.remove("theirsC");
+    core.refresh_synced_rules(None).await.unwrap();
+    assert_eq!(names(&core).await, ["A", "Deals"]);
+    assert_eq!(
+        get(&core, a.id).await.unwrap().conditions,
+        [from("letters.example")]
+    );
+    let logged = log(&core).await;
+    let events = logged
+        .iter()
+        .take(2)
+        .filter_map(|entry| entry.event.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        events.contains(&SyncEvent::Changed { name: "A".into() }),
+        "{events:?}"
+    );
+    let deleted = SyncEvent::Deleted {
+        name: "Subject “Invoice”".into(),
+    };
+    assert!(events.contains(&deleted), "{events:?}");
+    let (rows, locked) = page(&core).await;
+    assert_eq!(locked, ["forward"]);
+    assert!(rows.iter().any(|(id, _)| *id == a.id));
+
+    // Undo in the list brings the deleted rule back, and Gmail too.
+    let entry = logged
+        .iter()
+        .find(|entry| entry.event.as_ref() == Some(&deleted))
+        .unwrap();
+    assert!(entry.activity.undoable);
+    assert!(core.undo_agent_activity(entry.activity.id).await.unwrap());
+    assert_eq!(names(&core).await, ["A", "Subject “Invoice”", "Deals"]);
+    followed(&core, &gmail, "the Invoice filter back", |gmail| {
+        gmail.like(&c_filter()).is_some()
+    })
+    .await;
+    // The filter that forwards never changed.
+    assert!(gmail.filters().contains(&forward_filter()));
+    assert!(copies(&gmail).is_empty(), "{:?}", gmail.filters());
+}
+
+#[tokio::test]
+async fn qa_off_and_on_again_makes_no_second_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, _, _) = merged(&directory, &gmail).await;
+    let (filters, before) = (gmail.filters(), rules(&core).await);
+    assert_eq!(before.len(), 3);
+
+    // Off: no call, all rules stay on both sides, and no Allow notice.
+    let calls = gmail.count();
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, false)
+        .await
+        .unwrap();
+    assert_ne!(checked[0].state, ServerRulesState::Allow);
+    assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
+    assert_eq!(
+        core.refresh_synced_rules(None).await.unwrap(),
+        Vec::<ServerRules>::new()
+    );
+    assert_eq!(gmail.count(), calls, "no call while off");
+    assert_eq!(gmail.filters(), filters);
+    assert_eq!(rules(&core).await, before);
+    assert_eq!(page(&core).await, (Vec::new(), Vec::new()));
+
+    // On again: it asks for the permission again, with no call.
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(checked[0].state, ServerRulesState::Allow);
+    assert_eq!(gmail.count(), calls);
+
+    // The merge after the consent makes no second copy.
+    assert_eq!(consent(&core, 1).await.state, ServerRulesState::Runs);
+    assert_eq!(rules(&core).await, before);
+    assert_eq!(gmail.filters(), filters);
+    let (rows, locked) = page(&core).await;
+    assert_eq!(locked, ["forward"]);
+    assert_eq!(rows.len(), 3);
+    assert!(matches!(
+        log(&core).await[0].event,
+        Some(SyncEvent::Merged {
+            from_server: 0,
+            from_device: 0,
+            same: 3,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn qa_off_and_on_again_after_changes_on_both_sides_loses_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    core.set_rules_sync(SyncProvider::Gmail, false)
+        .await
+        .unwrap();
+    let calls = gmail.count();
+
+    // While off, the user adds a rule here and a filter in Gmail.
+    let e = core
+        .save_mail_rule(rule(
+            "Events",
+            vec![from("events.example")],
+            vec![RuleAction::MarkRead],
+        ))
+        .await
+        .unwrap();
+    gmail.add(filter(
+        "theirsF",
+        json!({ "from": "friends.example" }),
+        json!({ "removeLabelIds": ["UNREAD"] }),
+    ));
+    sync(&core).await;
+    assert_eq!(gmail.count(), calls, "no call while off");
+
+    core.set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(consent(&core, 1).await.state, ServerRulesState::Runs);
+    // Each of them is on both sides once.
+    assert_eq!(
+        names(&core).await,
+        [
+            "A",
+            "Bills",
+            "Subject “Invoice”",
+            "Events",
+            "From friends.example"
+        ],
+    );
+    assert!(link_of(&core, e.id).await.is_some());
+    assert!(link_of(&core, a.id).await.is_some());
+    assert_eq!(gmail.filters().len(), 6);
+    assert!(copies(&gmail).is_empty(), "{:?}", gmail.filters());
+}
+
+/// A Gmail stand-in for several accounts, which keeps the filters of each
+/// access token apart, and fails each request of a token in `failing`.
+struct Gmails {
+    origin: String,
+    filters: Arc<Mutex<std::collections::HashMap<String, Vec<Value>>>>,
+    failing: Arc<Mutex<Vec<String>>>,
+}
+
+impl Gmails {
+    async fn start() -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let filters = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let failing = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (kept, fails) = (Arc::clone(&filters), Arc::clone(&failing));
+        let made = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (kept, fails, made) =
+                    (Arc::clone(&kept), Arc::clone(&fails), Arc::clone(&made));
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let target = parts.next().unwrap_or_default().to_owned();
+                    let (mut length, mut token) = (0, String::new());
+                    loop {
+                        let mut header = String::new();
+                        stream.read_line(&mut header).await.unwrap();
+                        if header.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap();
+                            }
+                            if name.eq_ignore_ascii_case("authorization") {
+                                token = value.trim().trim_start_matches("Bearer ").to_owned();
+                            }
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    let (status, answer) = if fails.lock().unwrap().contains(&token) {
+                        (503, json!({ "error": { "message": "Backend Error" } }))
+                    } else {
+                        let mut all = kept.lock().unwrap();
+                        let filters: &mut Vec<Value> = all.entry(token).or_default();
+                        let path = "/gmail/v1/users/me/settings/filters";
+                        match method.as_str() {
+                            "GET" => (200, json!({ "filter": *filters })),
+                            "POST" => {
+                                let mut filter: Value = serde_json::from_slice(&body).unwrap();
+                                filter["id"] =
+                                    json!(format!("G{}", made.fetch_add(1, Ordering::SeqCst)));
+                                filters.push(filter.clone());
+                                (200, filter)
+                            }
+                            "DELETE" => {
+                                let id = target.strip_prefix(&format!("{path}/")).unwrap();
+                                filters.retain(|filter| filter["id"] != id);
+                                (200, json!({}))
+                            }
+                            other => panic!("unexpected {other}"),
+                        }
+                    };
+                    let answer = answer.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    stream
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        Self {
+            origin,
+            filters,
+            failing,
+        }
+    }
+
+    /// The filters of the account with access token `token`.
+    fn of(&self, token: &str) -> Vec<Value> {
+        self.filters
+            .lock()
+            .unwrap()
+            .get(token)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn add(&self, token: &str, filter: Value) {
+        self.filters
+            .lock()
+            .unwrap()
+            .entry(token.to_owned())
+            .or_default()
+            .push(filter);
+    }
+}
+
+/// A core with Gmail accounts 1, ana@example.com, with access token
+/// "access", and 2, team@example.com, with "access2". Both may change
+/// their Gmail settings, and the sync with Gmail is off.
+async fn two_accounts(directory: &tempfile::TempDir, gmails: &Gmails) -> Core {
+    let stand_in = Gmail {
+        origin: gmails.origin.clone(),
+        filters: Arc::default(),
+        requests: Arc::default(),
+        mode: Arc::default(),
+    };
+    let core = core(directory, &stand_in, false).await;
+    core.db
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, auth_kind, username,
+                   incoming_host, incoming_port, smtp_host, smtp_port, created_at,
+                   mail_protocol, settings_json)
+                 VALUES (2, 'team@example.com', 'gmail', 'oauth2', 'team', 'h', 993, 'h',
+                   587, 0, 'gmail',
+                   '{\"connection\":{\"incomingSecurity\":\"tls\",\"smtpSecurity\":\"tls\"}}')",
+                [],
+            )?;
+            repo::server_rules::set_mirror(
+                conn,
+                2,
+                &Mirror {
+                    allowed: true,
+                    ..Mirror::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    core.sync_ctx()
+        .tokens
+        .store_initial(
+            2,
+            "access2".into(),
+            Some(3600),
+            Some("refresh".into()),
+            "client".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    core
+}
+
+#[tokio::test]
+async fn qa_two_gmail_accounts_sync_their_own_rules_and_one_failure_stops_not_the_other() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmails = Gmails::start().await;
+    let core = two_accounts(&directory, &gmails).await;
+    let (a, _) = a_and_b();
+    let a = put(&core, a).await;
+    let team = put(
+        &core,
+        MailRule {
+            account_id: Some(2),
+            ..rule(
+                "Team",
+                vec![from("team.example")],
+                vec![RuleAction::MarkRead],
+            )
+        },
+    )
+    .await;
+    gmails.add("access2", c_filter());
+
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(checked.len(), 2);
+    assert!(
+        checked
+            .iter()
+            .all(|checked| checked.state == ServerRulesState::Runs)
+    );
+    // Each account has its own rules on its own Gmail.
+    let ana = gmails.of("access");
+    assert_eq!(ana.len(), 1);
+    assert_eq!(ana[0]["criteria"], json!({ "from": "news.example" }));
+    let team_filters = gmails.of("access2");
+    assert_eq!(team_filters.len(), 2, "{team_filters:?}");
+    assert!(team_filters.contains(&c_filter()));
+    let all = rules(&core).await;
+    let invoice = all
+        .iter()
+        .find(|rule| rule.name == "Subject “Invoice”")
+        .unwrap();
+    assert_eq!(invoice.account_id, Some(2));
+    assert_eq!(all.len(), 3);
+
+    // Gmail fails for ana@example.com. The rules of team@example.com still
+    // sync, and nothing of ana's is lost.
+    gmails.failing.lock().unwrap().push("access".into());
+    put(
+        &core,
+        MailRule {
+            name: "A2".into(),
+            conditions: vec![from("weekly.example")],
+            ..a.clone()
+        },
+    )
+    .await;
+    put(
+        &core,
+        MailRule {
+            conditions: vec![from("crew.example")],
+            ..team.clone()
+        },
+    )
+    .await;
+    core.refresh_synced_rules(None).await.unwrap();
+    let team_filters = gmails.of("access2");
+    assert!(
+        team_filters
+            .iter()
+            .any(|filter| filter["criteria"] == json!({ "from": "crew.example" })),
+        "{team_filters:?}"
+    );
+    assert!(
+        !team_filters
+            .iter()
+            .any(|filter| filter["criteria"] == json!({ "from": "team.example" }))
+    );
+    assert_eq!(gmails.of("access"), ana, "the failed Gmail kept its filter");
+    assert_eq!(rules(&core).await.len(), 3);
+
+    // Gmail works again, and the edit of A goes there.
+    gmails.failing.lock().unwrap().clear();
+    core.refresh_synced_rules(None).await.unwrap();
+    let ana = gmails.of("access");
+    assert_eq!(ana.len(), 1);
+    assert_eq!(ana[0]["criteria"], json!({ "from": "weekly.example" }));
+    assert_eq!(gmails.of("access2").len(), 2);
+}
+
+/// Starts the core again on the data of `directory`, as after a restart of
+/// the app. The access token stays only in memory, so the core gets a new
+/// one, as from Google's token server, which has no stand-in here.
+async fn restarted(directory: &tempfile::TempDir, core: Core) -> Core {
+    drop(core);
+    let core = Core::start_mail_ui_with_credentials(
+        Paths::for_tests(directory.path()),
+        Arc::new(DevelopmentFileCredentialStore::new(
+            directory.path().join("credentials.json"),
+        )),
+    )
+    .await
+    .unwrap();
+    core.sync_ctx()
+        .tokens
+        .store_initial(
+            1,
+            "access".into(),
+            Some(3600),
+            Some("refresh".into()),
+            "client".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    core
+}
+
+#[tokio::test]
+async fn qa_a_restart_keeps_the_switches_and_the_links() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, b) = merged(&directory, &gmail).await;
+    // On through the switch, as Settings does.
+    core.set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    let (links, filters, before) = (
+        state(&core).await.unwrap(),
+        gmail.filters(),
+        rules(&core).await,
+    );
+
+    let core = restarted(&directory, core).await;
+    assert!(core.rules_sync_switches().await.unwrap().gmail);
+    assert_eq!(state(&core).await.unwrap(), links);
+    let calls = gmail.count();
+    assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
+    assert!(
+        gmail
+            .requests_since(calls)
+            .iter()
+            .all(|(method, _)| method == "GET"),
+        "the links still pair the rules and the filters"
+    );
+    assert_eq!(rules(&core).await, before);
+    assert_eq!(gmail.filters(), filters);
+    assert_eq!(link_of(&core, a.id).await.unwrap().server_id, "F0");
+    assert_eq!(link_of(&core, b.id).await.unwrap().server_id, "theirsB");
+
+    // Off, and a restart: still off, and still no call.
+    core.set_rules_sync(SyncProvider::Gmail, false)
+        .await
+        .unwrap();
+    let core = restarted(&directory, core).await;
+    let switches = core.rules_sync_switches().await.unwrap();
+    assert!(!switches.gmail);
+    assert_eq!(switches.gmail_accounts, ["ana@example.com"]);
+    let calls = gmail.count();
+    assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
+    assert_eq!(gmail.count(), calls);
+    assert_eq!(rules(&core).await, before);
+    // On again after the restart: it asks for the permission again.
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(checked[0].state, ServerRulesState::Allow);
+    assert_eq!(gmail.count(), calls);
+}
+
+#[tokio::test]
+#[ignore = "issue Q1 of QA 146 round 1: the old version comes back as a second rule"]
+async fn qa_an_edit_here_while_off_comes_back_as_one_rule() {
+    // The user edits A while the sync is off, and turns it on again. Its
+    // old filter is still on Gmail.
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    core.set_rules_sync(SyncProvider::Gmail, false)
+        .await
+        .unwrap();
+    core.save_mail_rule(MailRule {
+        conditions: vec![from("updates.example")],
+        ..a.clone()
+    })
+    .await
+    .unwrap();
+    core.set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(consent(&core, 1).await.state, ServerRulesState::Runs);
+    let names = names(&core).await;
+    let filters = gmail.filters();
+    assert_eq!(
+        names.len(),
+        3,
+        "rules {names:?}, filters {filters:#?}, log {:#?}",
+        log(&core).await
+    );
+    assert_eq!(filters.len(), 4, "{filters:#?}");
+}
