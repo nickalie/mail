@@ -156,15 +156,20 @@ fn coverage(
                 }
                 waits
             }
-            MailProtocol::Jmap => conn
-                .query_row(
-                    "SELECT email_state FROM jmap_sync_state WHERE account_id = ?1",
-                    params![account_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten()
-                .is_none(),
+            // A folder that syncs again has no complete history until a pass
+            // listed it.
+            MailProtocol::Jmap => {
+                synced.iter().any(|folder| !folder.backfill_done)
+                    || conn
+                        .query_row(
+                            "SELECT email_state FROM jmap_sync_state WHERE account_id = ?1",
+                            params![account_id],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .optional()?
+                        .flatten()
+                        .is_none()
+            }
             MailProtocol::Exchange => repo::ews::synced_folders(conn, account_id)?
                 .iter()
                 .filter(|state| synced.iter().any(|folder| folder.id == state.id))
@@ -286,6 +291,12 @@ mod tests {
                 "UPDATE folders SET jmap_id = 'inbox';
                  INSERT INTO jmap_sync_state (account_id) VALUES (1)",
                 "UPDATE jmap_sync_state SET email_state = 's1'",
+            ),
+            (
+                "jmap",
+                "UPDATE folders SET jmap_id = 'inbox', backfill_done = 0;
+                 INSERT INTO jmap_sync_state (account_id, email_state) VALUES (1, 's1')",
+                "UPDATE folders SET backfill_done = 1",
             ),
             (
                 "exchange",
