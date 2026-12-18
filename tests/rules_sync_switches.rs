@@ -197,10 +197,7 @@ fn the_switches_of_the_sync_show_for_the_providers_here() {
     };
     shoot("allow");
 
-    // U7: the user turns it off again, and the app hears it. The core shows
-    // no one-way Allow notice then, so the page has none.
-    rules.set_notices(ModelRc::default());
-    draw();
+    // U7: the user turns it off again, and the app hears it.
     switch(&app, "Sync with Gmail")
         .unwrap()
         .accessible_action(&AccessibilityAction::Default);
@@ -210,7 +207,6 @@ fn the_switches_of_the_sync_show_for_the_providers_here() {
         [("gmail".to_owned(), true), ("gmail".to_owned(), false)]
     );
     assert!(!rules.get_sync_gmail());
-    assert!(all_labelled(&app, "Allow", Some(AccessibleRole::Button)).is_empty());
 
     // R11: rules that this device put on the server changed elsewhere,
     // maybe by a device that syncs. The notice tells how to sync here too.

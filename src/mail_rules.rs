@@ -153,7 +153,13 @@ pub(super) fn install(
     ui.on_details(|id| with_controller(|controller| controller.show_details(id)));
     ui.on_open_server(|| with_controller(|controller| controller.open_server()));
     ui.on_undo_sync(|id| with_controller(|controller| controller.undo_sync(i64::from(id))));
-    ui.on_page_shown(|| with_controller(|controller| controller.sync_now(None)));
+    // The switches follow the accounts that were added or removed.
+    ui.on_page_shown(|| {
+        with_controller(|controller| {
+            controller.refresh();
+            controller.sync_now(None);
+        });
+    });
     ui.on_turn_sync(|provider, on| {
         with_controller(|controller| controller.turn_sync(&provider, on));
     });

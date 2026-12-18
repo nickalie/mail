@@ -704,6 +704,12 @@ async fn put_remote(
             ))
         })
         .await?;
+    // The user turned the sync off here: the push does not call the
+    // server, also if a permission came after the switch-off.
+    let mirror = Mirror {
+        allowed: mirror.allowed && !sync_off,
+        ..mirror
+    };
     let mut checked = if mirror.refused {
         // Asking again would only loop through the same refusal.
         ServerRules {
@@ -760,7 +766,13 @@ async fn put_remote(
 
 /// Keeps whether the provider refused the app right after the user allowed
 /// it, and whether the app may change account `account_id`'s settings.
-async fn set_refused(ctx: &SyncCtx, account_id: i64, refused: bool, allowed: bool) -> Result<()> {
+/// None keeps the permission as it is.
+async fn set_refused(
+    ctx: &SyncCtx,
+    account_id: i64,
+    refused: bool,
+    allowed: Option<bool>,
+) -> Result<()> {
     ctx.db
         .write(move |conn| {
             let mirror = repo::server_rules::mirror(conn, account_id)?;
@@ -768,7 +780,7 @@ async fn set_refused(ctx: &SyncCtx, account_id: i64, refused: bool, allowed: boo
                 conn,
                 account_id,
                 &Mirror {
-                    allowed,
+                    allowed: allowed.unwrap_or(mirror.allowed),
                     refused,
                     ..mirror
                 },
@@ -815,7 +827,7 @@ impl Core {
                 ));
             }
         }
-        set_refused(&self.sync_ctx(), account_id, false, true).await?;
+        set_refused(&self.sync_ctx(), account_id, false, Some(true)).await?;
         let ctx = self.sync_ctx();
         let checked = mirror_now(&ctx, &config, None).await?;
         // Refused right after the user allowed it, the provider won't take
@@ -824,7 +836,7 @@ impl Core {
         if let Some(checked) = &checked
             && checked.state == ServerRulesState::Allow
         {
-            set_refused(&ctx, account_id, true, true).await?;
+            set_refused(&ctx, account_id, true, Some(true)).await?;
             let failed = ServerRulesState::Failed(REFUSED.into());
             store_state(&ctx, account_id, failed.clone()).await?;
             return Ok(Some(ServerRules {
@@ -862,11 +874,7 @@ impl Core {
         let ctx = self.sync_ctx();
         // Trying again tries what a provider refused, too.
         if matches!(backend(&config), Some(Backend::Gmail | Backend::Outlook)) {
-            let allowed = ctx
-                .db
-                .read(move |conn| repo::server_rules::allowed(conn, account_id))
-                .await?;
-            set_refused(&ctx, account_id, false, allowed).await?;
+            set_refused(&ctx, account_id, false, None).await?;
         }
         mirror_now(&ctx, &config, answer.as_ref()).await
     }

@@ -1319,8 +1319,9 @@ can do what each one asks just as Flectar Mail does. A rule that looks for a
 pattern or for attachments stays in the app, and so do the rules after it,
 since the server sorts mail first.
 
-Gmail and Outlook keep filters and inbox rules of their own. While the sync
-below is off, and once you allow it in Settings → Rules, Flectar Mail adds one
+Gmail and Outlook keep filters and inbox rules of their own. While you have
+never turned on the sync below, and once you allow it in Settings → Rules,
+Flectar Mail adds one
 there for each rule the server runs just as the app does, and never changes or
 deletes yours. Google and Microsoft document only some of their conditions
 precisely, so Gmail runs rules on the size of a message, and Outlook runs rules on a whole sender address, or a whole
@@ -1335,12 +1336,12 @@ own filters or inbox rules move some mail out of the Inbox and let these run on
 it too, Gmail or Outlook would sort mail Flectar Mail never sees, so it asks
 before it puts its rules there.
 
-Each rule says where it runs, and its editor says why. Each device keeps its
-own rules. When the server already runs rules another device put there, or the
+Each rule says where it runs, and its editor says why. While the sync below is
+off, each device keeps its own rules. When the server already runs rules another device put there, or the
 ones Flectar Mail put there were changed elsewhere, Flectar Mail leaves them
-until you choose to replace them. Gmail filters have no names, so there
-Flectar Mail knows only the filters this device made, and those another device
-made keep running beside them.
+until you choose to replace them. Gmail filters have no names, so there,
+with the sync off, Flectar Mail knows only the filters this device made, and
+those another device made keep running beside them.
 
 **Sync with Gmail and Outlook.** Settings → Rules has a **Sync with Gmail**
 switch and a **Sync with Outlook** switch. A switch shows only when this device

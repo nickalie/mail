@@ -99,26 +99,44 @@ impl Core {
         provider: SyncProvider,
         on: bool,
     ) -> Result<Vec<ServerRules>> {
-        self.update_settings(move |settings| match provider {
-            SyncProvider::Gmail => settings.rules_sync_gmail = on,
-            SyncProvider::Outlook => settings.rules_sync_outlook = on,
-        })
-        .await?;
+        // The switch and the mark of each account change in one
+        // transaction, so that no pass sees the one without the other.
+        let configs = self
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let mut settings = repo::settings::get(&tx)?;
+                match provider {
+                    SyncProvider::Gmail => settings.rules_sync_gmail = on,
+                    SyncProvider::Outlook => settings.rules_sync_outlook = on,
+                }
+                repo::settings::set(&tx, &settings)?;
+                let configs = covered(&tx, provider)?;
+                for config in &configs {
+                    if on {
+                        state::set_off(&tx, config.id, false)?;
+                    } else {
+                        stop(&tx, config.id)?;
+                    }
+                }
+                tx.commit()?;
+                Ok(configs)
+            })
+            .await?;
+        self.bus.emit(crate::events::CoreEvent::MailRulesChanged);
         let ctx = self.sync_ctx();
-        let configs = self.db.read(move |conn| covered(conn, provider)).await?;
         let mut checked = Vec::new();
         for config in configs {
             let account_id = config.id;
-            if on {
-                ctx.db
-                    .write(move |conn| state::set_off(conn, account_id, false))
-                    .await?;
-            } else {
-                // A pass that runs now ends first, so that it does not
-                // write the state again after the stop.
+            if !on {
+                // A pass that started before the switch-off ends first. It
+                // can write the state again, so the stop runs again.
                 let writer = writer(account_id);
                 let _writing = writer.lock().await;
-                ctx.db.write(move |conn| stop(conn, account_id)).await?;
+                if let Err(error) = ctx.db.write(move |conn| stop(conn, account_id)).await {
+                    tracing::warn!(account_id, %error, "rules sync switch: the account failed");
+                    continue;
+                }
             }
             // Off, this is the push without the permission: it reads only
             // this device.

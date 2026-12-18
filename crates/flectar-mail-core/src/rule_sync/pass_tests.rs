@@ -1979,6 +1979,22 @@ async fn the_gmail_switch_off_calls_nothing_and_keeps_the_rules() {
     // A later pass of the push still calls nothing and asks nothing.
     assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
     assert_eq!(gmail.count(), calls);
+    // Also when a permission comes after the switch-off.
+    let late = Mirror {
+        allowed: true,
+        ..mirror.clone()
+    };
+    core.db
+        .write(move |conn| repo::server_rules::set_mirror(conn, 1, &late))
+        .await
+        .unwrap();
+    assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
+    assert_eq!(gmail.count(), calls);
+    assert_eq!(gmail.filters(), filters);
+    core.db
+        .write(move |conn| repo::server_rules::set_mirror(conn, 1, &mirror))
+        .await
+        .unwrap();
     // Without the mark, the push would ask to put the size rule there.
     core.db
         .write(|conn| state::set_off(conn, 1, false))
