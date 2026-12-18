@@ -1,5 +1,6 @@
-//! An agent attaches files to a Gmail draft, and the list and the reader show
-//! them after sync, against a local Gmail server. This file keeps to one test,
+//! The user attaches files to a Gmail draft in the composer and closes it.
+//! After sync, the list, the reader and the search show the files, against a
+//! local Gmail server. This file keeps to one test,
 //! as `support/gmail.rs` explains.
 #![cfg(all(desktop, unix, not(target_vendor = "apple")))]
 
@@ -8,7 +9,6 @@ use flectar_mail_core::{Core, MessagePageRequest};
 use gmail_support::{Gmail, start_core, start_gmail, subjects, sync, trust_server};
 use std::sync::{Arc, Mutex};
 
-#[allow(dead_code)]
 #[path = "support/gmail.rs"]
 mod gmail_support;
 
@@ -43,7 +43,7 @@ async fn listed(core: &Core) -> (Vec<(bool, i64)>, Vec<bool>) {
 }
 
 #[test]
-fn the_files_of_an_agent_gmail_draft_show_after_sync() {
+fn the_files_of_a_gmail_draft_show_after_sync() {
     trust_server();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let gmail = Arc::new(Mutex::new(Gmail::default()));
@@ -77,10 +77,7 @@ fn the_files_of_an_agent_gmail_draft_show_after_sync() {
             request_read_receipt: false,
             importance: Default::default(),
         };
-        let draft_id = core
-            .save_agent_draft(args, "Test agent".into())
-            .await
-            .unwrap();
+        let draft_id = core.save_draft(args).await.unwrap();
         // Upload the draft, and get it back from Gmail.
         sync(&core).await;
         sync(&core).await;

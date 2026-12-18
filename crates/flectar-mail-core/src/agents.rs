@@ -77,7 +77,8 @@ impl Core {
     /// its HTML. A body that isn't downloaded yet starts downloading.
     ///
     /// A draft with files from the composer or an agent lists these files in
-    /// place of its synced attachments, as the reader shows them.
+    /// place of its synced attachments, with the `id` that the reader gives
+    /// them.
     pub async fn stored_message(&self, message_id: i64) -> Result<MessageDetail> {
         let mut message = self
             .db
@@ -103,19 +104,26 @@ impl Core {
     }
 
     /// Give each draft the files that the composer or an agent attached to
-    /// it, as the composer shows them. The paths of the files stay out: an
-    /// agent gets the name, the type and the size.
+    /// it, as the composer shows them. These files replace the attachments
+    /// that sync stored for the draft, as in `get_draft`. The paths of the
+    /// files stay out: an agent gets the name, the type and the size.
     async fn show_staged_attachments(&self, messages: &mut [MessageDetail]) -> Result<()> {
-        self.show_draft_files(messages).await?;
         for message in messages.iter_mut().filter(|message| message.is_draft) {
-            // The synced files without a name get the names that `get_draft`
-            // gives them. Thus the draft tools find them.
-            for file in message.attachments.iter_mut() {
-                let synced = crate::draft_files::staged_row_id(file.id).is_none();
-                if synced && !file.is_inline && file.filename.as_deref().is_none_or(str::is_empty) {
-                    file.filename = Some(crate::mime::unnamed_attachment_name(file.id));
+            let staged = self.staged_files(message.id).await?;
+            if staged.is_empty() {
+                // The synced files without a name get the names that
+                // `get_draft` gives them. Thus the draft tools find them.
+                for file in message.attachments.iter_mut() {
+                    if !file.is_inline && file.filename.as_deref().is_none_or(str::is_empty) {
+                        file.filename = Some(crate::mime::unnamed_attachment_name(file.id));
+                    }
                 }
+                continue;
             }
+            message
+                .attachments
+                .retain(|attachment| attachment.is_inline);
+            message.attachments.extend(staged);
         }
         Ok(())
     }

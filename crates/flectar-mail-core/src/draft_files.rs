@@ -1,5 +1,5 @@
-//! The files that the composer or an agent attached to a draft, as the reader
-//! shows them. These files are in the app's staging area until the draft is
+//! The files that the composer attached to a draft, as the reader shows
+//! them. These files are in the app's staging area until the draft is
 //! sent, not in the `attachments` table. They replace the attachments that
 //! sync stored for the draft, as in `get_draft`.
 
@@ -22,41 +22,48 @@ pub(crate) fn staged_row_id(attachment_id: i64) -> Option<i64> {
 }
 
 impl Core {
-    /// Give each draft in `messages` the files that the composer or an agent
-    /// attached to it. These files replace the files that sync stored for
-    /// the draft. Pictures in the text stay.
+    /// The files that the composer or an agent attached to draft `draft_id`.
+    /// The app and the agent view show them with the same `id`.
+    pub(crate) async fn staged_files(&self, draft_id: i64) -> Result<Vec<AttachmentMeta>> {
+        let staged = self
+            .db
+            .read(move |conn| repo::messages::staged_attachments(conn, draft_id))
+            .await?;
+        let mut files = Vec::with_capacity(staged.len());
+        for file in staged {
+            let size = tokio::fs::metadata(&file.file_path)
+                .await
+                .ok()
+                .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX));
+            files.push(AttachmentMeta {
+                id: staged_file_id(file.id),
+                mime_type: Some(
+                    file.mime_type
+                        .unwrap_or_else(|| crate::queue::mime_guess_from_name(&file.filename)),
+                ),
+                filename: Some(crate::mime::shown_attachment_name(&file.filename)),
+                size,
+                is_inline: false,
+                in_body: false,
+                holds_files: false,
+                inside_message: false,
+            });
+        }
+        Ok(files)
+    }
+
+    /// Give each draft in `messages` the files that the composer attached to
+    /// it. These files replace the files that sync stored for the draft. The
+    /// parts that the body shows stay, thus call this after
+    /// `mark_shown_attachments`.
     pub(crate) async fn show_draft_files(&self, messages: &mut [MessageDetail]) -> Result<()> {
         for message in messages.iter_mut().filter(|message| message.is_draft) {
-            let draft_id = message.id;
-            let staged = self
-                .db
-                .read(move |conn| repo::messages::staged_attachments(conn, draft_id))
-                .await?;
+            let staged = self.staged_files(message.id).await?;
             if staged.is_empty() {
                 continue;
             }
-            message
-                .attachments
-                .retain(|attachment| attachment.is_inline);
-            for file in staged {
-                let size = tokio::fs::metadata(&file.file_path)
-                    .await
-                    .ok()
-                    .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX));
-                message.attachments.push(AttachmentMeta {
-                    id: staged_file_id(file.id),
-                    mime_type: Some(
-                        file.mime_type
-                            .unwrap_or_else(|| crate::queue::mime_guess_from_name(&file.filename)),
-                    ),
-                    filename: Some(crate::mime::shown_attachment_name(&file.filename)),
-                    size,
-                    is_inline: false,
-                    in_body: false,
-                    holds_files: false,
-                    inside_message: false,
-                });
-            }
+            message.attachments.retain(|attachment| attachment.in_body);
+            message.attachments.extend(staged);
         }
         Ok(())
     }
@@ -130,7 +137,7 @@ mod tests {
         }
     }
 
-    /// Two files on the computer, as the composer or an agent attaches them.
+    /// Two files on the computer, as the composer attaches them.
     fn two_files(dir: &Path) -> Vec<DraftAttachmentIn> {
         ["offer.pdf", "plan.txt"]
             .into_iter()
@@ -146,13 +153,8 @@ mod tests {
             .collect()
     }
 
-    async fn save(core: &Core, args: SaveDraftArgs, by_agent: bool) -> i64 {
-        let saved = if by_agent {
-            core.save_agent_draft(args, "Test agent".into()).await
-        } else {
-            core.save_draft(args).await
-        };
-        saved.unwrap()
+    async fn save(core: &Core, args: SaveDraftArgs) -> i64 {
+        core.save_draft(args).await.unwrap()
     }
 
     /// The paperclip, the name and the type of the first file, and the count
@@ -219,7 +221,6 @@ mod tests {
         let mut files = Vec::new();
         for (id, name) in names(&message.attachments) {
             let path = core.get_attachment(id).await.unwrap();
-            assert_eq!(core.original_attachment(id).await.unwrap(), path);
             files.push((name, std::fs::read_to_string(path).unwrap()));
         }
         files
@@ -229,10 +230,11 @@ mod tests {
         core.search(query.into(), None, 10).await.unwrap().len()
     }
 
-    async fn the_files_of_a_draft_show_before_the_composer_opens(by_agent: bool) {
+    #[tokio::test]
+    async fn the_files_of_a_draft_show_before_the_composer_opens() {
         let temp = tempfile::tempdir().unwrap();
         let core = start(temp.path()).await;
-        let draft_id = save(&core, draft(None, two_files(temp.path())), by_agent).await;
+        let draft_id = save(&core, draft(None, two_files(temp.path()))).await;
 
         let first = Some("offer.pdf application/pdf".to_owned());
         assert_eq!(
@@ -250,65 +252,67 @@ mod tests {
         assert_eq!(found(&core, "filename:plan").await, 1);
     }
 
+    /// The list, the reader and the agent view give a file of a draft the same
+    /// `id`, also when a synced attachment has the `id` of its row.
     #[tokio::test]
-    async fn the_files_of_an_agent_draft_show_before_the_composer_opens() {
-        the_files_of_a_draft_show_before_the_composer_opens(true).await;
-    }
-
-    #[tokio::test]
-    async fn the_files_of_a_composer_draft_show_before_the_composer_opens() {
-        the_files_of_a_draft_show_before_the_composer_opens(false).await;
-    }
-
-    /// Gmail sync sets the flag of a draft from the parts that Gmail lists,
-    /// and Gmail lists no parts for the metadata of a message.
-    #[tokio::test]
-    async fn has_attachment_finds_a_draft_after_sync_clears_its_flag() {
+    async fn a_file_of_a_draft_has_one_id_in_the_app_and_the_agent_view() {
         let temp = tempfile::tempdir().unwrap();
         let core = start(temp.path()).await;
-        let draft_id = save(&core, draft(None, two_files(temp.path())), true).await;
-        core.db
+        let draft_id = save(&core, draft(None, two_files(temp.path()))).await;
+        let rows = core
+            .db
             .write(move |conn| {
+                let rows = repo::messages::staged_attachments(conn, draft_id)?
+                    .into_iter()
+                    .map(|file| file.id)
+                    .collect::<Vec<_>>();
+                let (_, received) =
+                    testutil::seed_message(conn, "dana@partner.example", "Other", false);
                 conn.execute(
-                    "UPDATE messages SET has_attachments = 0 WHERE id = ?1",
-                    [draft_id],
+                    "INSERT INTO attachments (id, message_id, filename, is_inline)
+                     VALUES (?1, ?2, 'other.pdf', 0)",
+                    [rows[0], received],
                 )?;
-                let thread_id = repo::messages::get_row(conn, draft_id)?
-                    .and_then(|row| row.thread_id)
-                    .unwrap();
-                repo::threads::recompute(conn, thread_id)
+                Ok(rows)
             })
             .await
             .unwrap();
+        let expected = rows.into_iter().map(staged_file_id).collect::<Vec<_>>();
 
-        assert_eq!(found(&core, "has:attachment").await, 1);
-        let [message, thread] = listed(&core).await;
-        assert!(message.0 && thread.0);
-
-        // A conversation that was stored before the files of drafts counted.
-        core.db
-            .write(|conn| {
-                conn.execute("UPDATE threads SET attachment_count = 0", [])?;
-                Ok(())
-            })
+        let ids = |message: &MessageDetail| {
+            let files = message.attachments.iter();
+            files.map(|file| file.id).collect::<Vec<_>>()
+        };
+        let read = core.get_body(draft_id).await.unwrap();
+        assert_eq!(ids(&read), expected);
+        assert_eq!(ids(&core.stored_message(draft_id).await.unwrap()), expected);
+        let thread = core.stored_thread_messages(read.thread_id).await.unwrap();
+        let in_thread = thread.iter().find(|m| m.id == draft_id).unwrap();
+        assert_eq!(ids(in_thread), expected);
+        let listed = core
+            .db
+            .read(move |conn| repo::threads::get_message_summaries(conn, &[draft_id]))
             .await
             .unwrap();
-        let [_, thread] = listed(&core).await;
-        assert!(thread.0);
+        let first = listed[0].first_attachment.as_ref().unwrap();
+        assert_eq!(first.id, expected[0]);
+
+        let path = core.get_attachment(expected[0]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "The offer.pdf file");
     }
 
     #[tokio::test]
     async fn a_file_removed_in_the_composer_goes_from_the_list() {
         let temp = tempfile::tempdir().unwrap();
         let core = start(temp.path()).await;
-        let draft_id = save(&core, draft(None, two_files(temp.path())), true).await;
+        let draft_id = save(&core, draft(None, two_files(temp.path()))).await;
 
         // The composer opens the draft, and the user removes the offer.
         let mut opened = core.get_draft(draft_id).await.unwrap();
         opened
             .attachments
             .retain(|file| file.filename == "plan.txt");
-        save(&core, opened, false).await;
+        save(&core, opened).await;
         let plan = Some("plan.txt text/plain".to_owned());
         assert_eq!(
             listed(&core).await,
@@ -323,10 +327,153 @@ mod tests {
         // Then the user removes the plan too.
         let mut opened = core.get_draft(draft_id).await.unwrap();
         opened.attachments.clear();
-        save(&core, opened, false).await;
+        save(&core, opened).await;
         assert_eq!(listed(&core).await, [(false, None, 0), (false, None, 0)]);
         assert!(shown(&core, draft_id).await.is_empty());
         assert_eq!(found(&core, "has:attachment").await, 0);
+    }
+
+    /// A draft from another device has only files that sync stored. The user
+    /// removes all of them in the composer, and none comes back.
+    #[tokio::test]
+    async fn the_synced_files_of_a_draft_stay_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = start(temp.path()).await;
+        let draft_id = save(&core, draft(None, Vec::new())).await;
+        let folder = temp.path().to_path_buf();
+        core.db
+            .write(move |conn| {
+                for (part, name) in ["offer.pdf", "plan.txt"].into_iter().enumerate() {
+                    let path = folder.join(name);
+                    std::fs::write(&path, format!("The {name} file"))?;
+                    conn.execute(
+                        "INSERT INTO attachments (message_id, part_id, filename, mime_type,
+                             is_inline, file_path)
+                         VALUES (?1, ?2, ?3, 'application/octet-stream', 0, ?4)",
+                        rusqlite::params![
+                            draft_id,
+                            (part + 1).to_string(),
+                            name,
+                            path.to_string_lossy()
+                        ],
+                    )?;
+                }
+                conn.execute(
+                    "UPDATE messages SET has_attachments = 1 WHERE id = ?1",
+                    [draft_id],
+                )?;
+                let thread_id = repo::messages::get_row(conn, draft_id)?
+                    .and_then(|row| row.thread_id)
+                    .unwrap();
+                repo::threads::recompute(conn, thread_id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(shown(&core, draft_id).await.len(), 2);
+
+        let mut opened = core.get_draft(draft_id).await.unwrap();
+        assert_eq!(opened.attachments.len(), 2);
+        opened.attachments.clear();
+        save(&core, opened).await;
+
+        assert_eq!(listed(&core).await, [(false, None, 0), (false, None, 0)]);
+        assert!(shown(&core, draft_id).await.is_empty());
+        assert_eq!(found(&core, "has:attachment").await, 0);
+        assert_eq!(found(&core, "filename:offer").await, 0);
+        let opened = core.get_draft(draft_id).await.unwrap();
+        assert!(opened.attachments.is_empty());
+    }
+
+    /// A picture that the body of a draft shows stays in the reader. A file
+    /// that sync stored for the draft gives way to the files of the composer.
+    #[tokio::test]
+    async fn a_picture_in_the_body_of_a_draft_stays() {
+        const PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00,
+            0x00, 0x3a, 0x7e, 0x9b, 0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x48, 0xaf, 0xa4, 0x71, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let core = start(temp.path()).await;
+        let draft_id = save(&core, draft(None, two_files(temp.path()))).await;
+        let picture = temp.path().join("logo.png");
+        std::fs::write(&picture, PNG).unwrap();
+        let picture = picture.to_string_lossy().into_owned();
+        core.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE message_bodies
+                     SET html_body = '<p>The offer.</p><img src=\"cid:logo@test.example\">'
+                     WHERE message_id = ?1",
+                    [draft_id],
+                )?;
+                assert_eq!(changed, 1);
+                conn.execute(
+                    "INSERT INTO attachments (message_id, part_id, filename, mime_type, size,
+                         content_id, is_inline, file_path)
+                     VALUES (?1, '2', 'logo.png', 'image/png', ?2, 'logo@test.example', 1, ?3),
+                            (?1, '3', 'old.pdf', 'application/pdf', 4, NULL, 0, NULL)",
+                    rusqlite::params![draft_id, PNG.len() as i64, picture],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let message = core.get_body(draft_id).await.unwrap();
+        let thread = core.get_thread(message.thread_id).await.unwrap();
+        let in_thread = thread.messages.iter().find(|m| m.id == draft_id).unwrap();
+        for files in [&message.attachments, &in_thread.attachments] {
+            let files: Vec<_> = files
+                .iter()
+                .map(|file| (file.filename.clone().unwrap(), file.in_body))
+                .collect();
+            assert_eq!(
+                files,
+                [
+                    ("logo.png".to_owned(), true),
+                    ("offer.pdf".to_owned(), false),
+                    ("plan.txt".to_owned(), false),
+                ]
+            );
+        }
+
+        // The list and the search agree with the reader.
+        let first = Some("offer.pdf application/pdf".to_owned());
+        assert_eq!(
+            listed(&core).await,
+            [(true, first.clone(), 2), (true, first, 2)]
+        );
+        assert_eq!(found(&core, "filename:offer").await, 1);
+        assert_eq!(found(&core, "filename:old").await, 0);
+
+        // Another mail app sends the draft. The staged files stay until the
+        // next start, but the message shows its synced files.
+        core.db
+            .write(move |conn| {
+                conn.execute("UPDATE messages SET is_draft = 0 WHERE id = ?1", [draft_id])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(found(&core, "filename:offer").await, 0);
+        let threads = core.search("filename:old".into(), None, 10).await.unwrap();
+        let [thread] = &threads[..] else {
+            panic!("{} conversations", threads.len())
+        };
+        let first = thread.first_attachment.as_ref().unwrap();
+        assert_eq!(first.filename.as_deref(), Some("old.pdf"));
+        assert_eq!(thread.attachment_total, 1);
+        let rows = core
+            .db
+            .read(move |conn| repo::threads::get_message_summaries(conn, &[draft_id]))
+            .await
+            .unwrap();
+        let first = rows[0].first_attachment.as_ref().unwrap();
+        assert_eq!(first.filename.as_deref(), Some("old.pdf"));
+        assert_eq!(rows[0].attachment_total, 1);
     }
 
     /// A row of `draft_attachments` cannot make the reader open a file that is
@@ -335,7 +482,7 @@ mod tests {
     async fn the_reader_opens_only_files_in_the_staging_area() {
         let temp = tempfile::tempdir().unwrap();
         let core = start(temp.path()).await;
-        let draft_id = save(&core, draft(None, Vec::new()), false).await;
+        let draft_id = save(&core, draft(None, Vec::new())).await;
         let outside = temp.path().join("secret.txt");
         std::fs::write(&outside, "Secret").unwrap();
         let path = outside.to_string_lossy().into_owned();

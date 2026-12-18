@@ -1,7 +1,8 @@
-//! An agent attaches two files to a Gmail draft. The user removes one file
-//! in the composer and saves. After the upload and the next sync, the list,
-//! the reader and the search show only the file that stays, against a local
-//! Gmail server. This file keeps to one test, as `support/gmail.rs` explains.
+//! The user attaches two files to a Gmail draft in the composer. Later the
+//! user opens the draft again, removes one file and saves, then removes the
+//! other file too. After each upload and the next sync, the list, the reader
+//! and the search show only the files that stay, against a local Gmail server.
+//! This file keeps to one test, as `support/gmail.rs` explains.
 #![cfg(all(desktop, unix, not(target_vendor = "apple")))]
 
 use flectar_mail_core::models::{
@@ -11,7 +12,6 @@ use flectar_mail_core::{Core, MessagePageRequest};
 use gmail_support::{Gmail, start_core, start_gmail, subjects, sync, trust_server};
 use std::sync::{Arc, Mutex};
 
-#[allow(dead_code)]
 #[path = "support/gmail.rs"]
 mod gmail_support;
 
@@ -123,11 +123,7 @@ fn a_file_removed_from_a_gmail_draft_goes_from_the_list_after_sync() {
             request_read_receipt: false,
             importance: Default::default(),
         };
-        // The call that the create_draft tool of the agents makes.
-        let draft_id = core
-            .save_agent_draft(args, "Test agent".into())
-            .await
-            .unwrap();
+        let draft_id = core.save_draft(args).await.unwrap();
         sync(&core).await;
         sync(&core).await;
         let offer = Some("offer.pdf application/pdf".to_owned());
@@ -169,7 +165,20 @@ fn a_file_removed_from_a_gmail_draft_goes_from_the_list_after_sync() {
         assert_eq!(found(&core, "filename:plan").await, 1);
         assert_eq!(found(&core, "filename:offer").await, 0);
         // The composer opens the same draft again: only the plan is left.
-        let opened = core.get_draft(draft_id).await.unwrap();
+        let mut opened = core.get_draft(draft_id).await.unwrap();
         assert_eq!(names(&opened), ["plan.txt"]);
+
+        // The user removes the plan too. No file comes back with the sync.
+        opened.attachments.clear();
+        assert_eq!(core.save_draft(opened).await.unwrap(), draft_id);
+        sync(&core).await;
+        sync(&core).await;
+        let mime = gmail.lock().unwrap().drafts["offer"].mime.clone();
+        assert!(!mime.contains("plan.txt"), "{mime}");
+        assert_eq!(listed(&core).await, [(false, None, 0), (false, None, 0)]);
+        assert!(shown(&core, draft_id).await.is_empty());
+        assert_eq!(found(&core, "has:attachment").await, 0);
+        let opened = core.get_draft(draft_id).await.unwrap();
+        assert!(opened.attachments.is_empty());
     });
 }

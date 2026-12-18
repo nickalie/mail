@@ -7,13 +7,23 @@
 //! Omarchy's look shows the colors of the theme the system shows and
 //! follows it as it changes, with square corners and sidebar icons of one
 //! color (`omarchy`).
+//!
+//! The look a build is drawn with (docs/design-system.md, Looks) is the
+//! interface's own business. Two ask something of this code, each on the
+//! system it is made for: the Apple-style one's icons are the system's
+//! symbols (`apple`), and the Windows-style one's ground is the material
+//! Windows draws behind the window (`windows`).
 
 use crate::{AppWindow, LookSettings};
 use flectar_mail_core::models::Look;
 use slint::ComponentHandle;
 
+#[cfg(system_symbols)]
+pub(crate) mod apple;
 #[cfg(linux_desktop)]
 mod omarchy;
+#[cfg(system_material)]
+pub(crate) mod windows;
 
 /// Omarchy on this system.
 #[cfg(linux_desktop)]
@@ -99,6 +109,22 @@ fn offer_omarchy(
         shown: None,
     }));
     app.global::<LookSettings>().set_omarchy_available(true);
+}
+
+/// Offer the look of an Omarchy that keeps its theme in use in `current`,
+/// for the screenshots of it, which the build in Flectar Mail's own look
+/// takes. False without a theme there.
+#[cfg(all(test, linux_desktop, look_flectar))]
+pub(crate) fn offer_omarchy_in(
+    app: &AppWindow,
+    runtime: &tokio::runtime::Handle,
+    current: &std::path::Path,
+) -> bool {
+    let Some(palette) = omarchy::read(current) else {
+        return false;
+    };
+    offer_omarchy(app, runtime, current.to_path_buf(), palette);
+    true
 }
 
 /// Show the system's theme and follow it from now on. False on a system
