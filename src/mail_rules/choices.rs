@@ -518,11 +518,13 @@ pub(super) struct Notice {
 }
 
 /// The notices for the servers that need the user before they run the
-/// rules, in the order of `accounts`.
+/// rules, in the order of `accounts`. An account in `syncs` syncs its rules
+/// with Gmail or Outlook, and asks for the permission of the sync.
 pub(super) fn notices(
     accounts: &[Account],
     servers: &[ServerRules],
     rules: &[MailRule],
+    syncs: &[SyncView],
 ) -> Vec<Notice> {
     accounts
         .iter()
@@ -530,29 +532,25 @@ pub(super) fn notices(
             let server = servers
                 .iter()
                 .find(|server| server.account_id == account.id)?;
+            // Who asks for the permission, and whose filters or rules
+            // they are.
+            let who = match account.provider {
+                Provider::Gmail => "google",
+                _ => "microsoft",
+            }
+            .to_owned();
+            let syncs = syncs.iter().any(|view| view.account_id == account.id);
             let (kind, detail) = match &server.state {
                 ServerRulesState::RunBefore(theirs) => ("run-before", theirs.clone()),
                 ServerRulesState::Others => ("others", String::new()),
                 ServerRulesState::Edited => ("edited", String::new()),
-                // Who asks for the permission.
-                ServerRulesState::Allow => (
-                    "allow",
-                    match account.provider {
-                        Provider::Gmail => "google",
-                        _ => "microsoft",
-                    }
-                    .to_owned(),
-                ),
-                ServerRulesState::Changed => ("changed", String::new()),
+                ServerRulesState::Allow if syncs => ("sync-allow", who),
+                ServerRulesState::Allow => ("allow", who),
+                // Another device can sync these rules, and change what this
+                // device put there.
+                ServerRulesState::Changed => ("changed", who),
                 // Whose filters file mail away.
-                ServerRulesState::Alongside => (
-                    "alongside",
-                    match account.provider {
-                        Provider::Gmail => "google",
-                        _ => "microsoft",
-                    }
-                    .to_owned(),
-                ),
+                ServerRulesState::Alongside => ("alongside", who),
                 // As the notice's second sentence.
                 ServerRulesState::Failed(why) if why.ends_with(['.', '!', '?']) => {
                     ("failed", why.clone())
@@ -702,7 +700,7 @@ mod tests {
         ];
         let rules = [mail_rule(10, Some(2))];
         assert_eq!(
-            notices(&accounts, &servers, &rules),
+            notices(&accounts, &servers, &rules, &[]),
             [
                 Notice {
                     account_id: 1,
@@ -721,14 +719,17 @@ mod tests {
             ]
         );
         let fine = [server(1, ServerRulesState::Runs, &[], &[])];
-        assert!(notices(&accounts, &fine, &rules).is_empty());
+        assert!(notices(&accounts, &fine, &rules, &[]).is_empty());
         let failed = [server(
             1,
             ServerRulesState::Failed("No room".into()),
             &[],
             &[],
         )];
-        assert_eq!(notices(&accounts, &failed, &rules)[0].detail, "No room.");
+        assert_eq!(
+            notices(&accounts, &failed, &rules, &[])[0].detail,
+            "No room."
+        );
     }
 
     #[test]
@@ -748,7 +749,7 @@ mod tests {
             server(2, ServerRulesState::Allow, &[], &[]),
         ];
         let rules = [mail_rule(10, Some(1))];
-        let asked = notices(&accounts, &servers, &rules)
+        let asked = notices(&accounts, &servers, &rules, &[])
             .into_iter()
             .map(|notice| (notice.kind, notice.detail, notice.has_rules))
             .collect::<Vec<_>>();
@@ -765,9 +766,15 @@ mod tests {
             ("app", "")
         );
         let changed = [server(2, ServerRulesState::Changed, &[], &[])];
-        assert_eq!(notices(&accounts, &changed, &rules)[0].kind, "changed");
+        assert_eq!(notices(&accounts, &changed, &rules, &[])[0].kind, "changed");
+        // The notice tells the provider, for the sentence about another
+        // device that syncs.
+        assert_eq!(
+            notices(&accounts, &changed, &rules, &[])[0].detail,
+            "microsoft"
+        );
         let alongside = [server(1, ServerRulesState::Alongside, &[], &[])];
-        let asked = &notices(&accounts, &alongside, &rules)[0];
+        let asked = &notices(&accounts, &alongside, &rules, &[])[0];
         assert_eq!((asked.kind, asked.detail.as_str()), ("alongside", "google"));
         // Each reason has a name the editor tells.
         let reasons = [
@@ -784,6 +791,42 @@ mod tests {
                 ("app", name)
             );
         }
+    }
+
+    #[test]
+    fn an_account_that_syncs_asks_for_the_permission_of_the_sync() {
+        let gmail = Account {
+            provider: flectar_mail_core::models::Provider::Gmail,
+            mail_protocol: MailProtocol::Gmail,
+            ..account(1, MailProtocol::Gmail)
+        };
+        let outlook = Account {
+            provider: flectar_mail_core::models::Provider::Microsoft,
+            ..account(2, MailProtocol::Imap)
+        };
+        let accounts = [gmail, outlook];
+        let servers = [
+            server(1, ServerRulesState::Allow, &[], &[]),
+            server(2, ServerRulesState::Allow, &[], &[]),
+        ];
+        let syncs = [SyncView {
+            account_id: 2,
+            provider: SyncProvider::Outlook,
+            personal_microsoft: false,
+            rules: Vec::new(),
+            read_only: Vec::new(),
+        }];
+        let asked = notices(&accounts, &servers, &[], &syncs)
+            .into_iter()
+            .map(|notice| (notice.kind, notice.detail))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            asked,
+            [
+                ("allow", "google".to_owned()),
+                ("sync-allow", "microsoft".to_owned()),
+            ]
+        );
     }
 
     #[test]

@@ -1417,3 +1417,75 @@ async fn when_both_orders_change_the_order_here_wins_also_after_a_stop() {
     );
     assert_eq!(order(&core).await, vec![b, c, a]);
 }
+
+#[tokio::test]
+async fn the_outlook_switch_with_consent_runs_the_first_merge() {
+    // U6: the switch turns the sync on, and the first merge runs at once.
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    core.db
+        .write(|conn| {
+            let mut settings = repo::settings::get(conn)?;
+            settings.rules_sync_outlook = false;
+            repo::settings::set(conn, &settings)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        core.rules_sync_switches().await.unwrap().outlook_accounts,
+        ["sam@work.example"]
+    );
+    let news = put(
+        &core,
+        rule(
+            "News",
+            vec![from("news@shop.example")],
+            vec![RuleAction::MarkRead],
+        ),
+    )
+    .await;
+    outlook.add(forward(1));
+    let checked = core
+        .set_rules_sync(SyncProvider::Outlook, true)
+        .await
+        .unwrap();
+    assert_eq!(checked[0].state, ServerRulesState::Runs);
+    assert!(link_of(&core, news.id).await.is_some());
+    assert_eq!(
+        outlook.rules().len(),
+        2,
+        "News went there, the forward stays"
+    );
+    assert_eq!(state(&core).await.unwrap().read_only.len(), 1);
+}
+
+#[tokio::test]
+async fn the_outlook_switch_off_calls_nothing_and_keeps_the_rules() {
+    // U7: no call to Graph. The rules stay on both sides, and the one-way
+    // push does not ask to put copies of them there.
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let (core, news) = synced(&directory, &outlook).await;
+    let (items, before, calls) = (outlook.rules(), rules(&core).await, outlook.count());
+    let checked = core
+        .set_rules_sync(SyncProvider::Outlook, false)
+        .await
+        .unwrap();
+    assert_eq!(outlook.count(), calls, "no call to Graph");
+    assert_eq!(outlook.rules(), items);
+    assert_eq!(rules(&core).await, before);
+    assert!(before.iter().any(|rule| rule.id == news.id));
+    // A rule on a whole address could go to Outlook one way, but nothing
+    // asks for it.
+    assert_eq!(checked[0].state, ServerRulesState::Runs);
+    assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
+    assert_eq!(outlook.count(), calls);
+    assert_eq!(state(&core).await, None);
+    let mirror = core
+        .db
+        .read(|conn| repo::server_rules::mirror(conn, 1))
+        .await
+        .unwrap();
+    assert!(!mirror.allowed);
+}

@@ -1183,6 +1183,10 @@ msgid "Could not run the rules on the server: {}"
 msgstr ""
 
 #: ui/app.slint
+msgid "Could not change the sync of rules: {}"
+msgstr ""
+
+#: ui/app.slint
 msgid "Notification preferences are active for this session."
 msgstr ""
 
@@ -11245,7 +11249,7 @@ msgstr ""
 #: ui/dialogs/settings-dialog.slint
 msgid ""
 "rules filters sort incoming new mail automatically move folder label mark "
-"read star archive trash spam junk conditions actions"
+"read star archive trash spam junk conditions actions sync gmail outlook"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
@@ -11858,6 +11862,27 @@ msgid ""
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
+msgid "Sync with Gmail"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid ""
+"Your Gmail filters show here, and a change on either side goes to the other. "
+"Gmail can match text a little differently. A Gmail filter cannot change, so "
+"your other devices can see an edit as a delete and a new rule. For {}."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "Sync with Outlook"
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid ""
+"Your Outlook rules show here, and a change on either side goes to the other. "
+"Outlook can match text a little differently. For {}."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
 msgid ""
 "The server for {} runs your filter script “{}”. Flectar Mail can run its "
 "rules there too, before that script, so they work while Flectar Mail is "
@@ -11878,6 +11903,18 @@ msgstr ""
 msgid ""
 "The script Flectar Mail keeps on the server for {} was changed elsewhere, so "
 "the rules here run while Flectar Mail is open."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid ""
+"To sync rules with Gmail for {}, Google asks you to let Flectar Mail change "
+"Gmail settings."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid ""
+"To sync rules with Outlook for {}, Microsoft asks you to let Flectar Mail "
+"change Outlook settings and see your folders."
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
@@ -11908,11 +11945,29 @@ msgstr ""
 #: ui/dialogs/settings-dialog.slint
 msgid ""
 "The rules Flectar Mail put on the server for {} were changed elsewhere, so "
-"the rules here run while Flectar Mail is open."
+"the rules here run while Flectar Mail is open. If another device syncs these "
+"rules with Gmail, turn on Sync with Gmail here too."
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
-msgid "The rules Flectar Mail put on the server for {} were changed elsewhere."
+msgid ""
+"The rules Flectar Mail put on the server for {} were changed elsewhere, so "
+"the rules here run while Flectar Mail is open. If another device syncs these "
+"rules with Outlook, turn on Sync with Outlook here too."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid ""
+"The rules Flectar Mail put on the server for {} were changed elsewhere. If "
+"another device syncs these rules with Gmail, turn on Sync with Gmail here "
+"too."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid ""
+"The rules Flectar Mail put on the server for {} were changed elsewhere. If "
+"another device syncs these rules with Outlook, turn on Sync with Outlook "
+"here too."
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint

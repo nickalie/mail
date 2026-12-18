@@ -72,8 +72,11 @@ export struct RulesNotice {
     // `detail`. "others": it runs rules saved on another device. "edited":
     // Flectar Mail's script there was changed elsewhere. "allow": Gmail or
     // Outlook can run some once the user lets Flectar Mail, which "google"
-    // or "microsoft" in `detail` asks. "changed": the filters or inbox rules
-    // Flectar Mail put there were changed elsewhere, and replacing them
+    // or "microsoft" in `detail` asks. "sync-allow": the account syncs its
+    // rules with Gmail or Outlook once the user lets Flectar Mail, which
+    // "google" or "microsoft" in `detail` asks. "changed": the filters or
+    // inbox rules Flectar Mail put there, on Gmail ("google" in `detail`) or
+    // Outlook ("microsoft"), were changed elsewhere, and replacing them
     // removes them when this device has no rules for the account.
     // "alongside": the user's own filters there, "google" or "microsoft" in
     // `detail`, file mail away and would leave the rules to run on it too.
@@ -106,6 +109,16 @@ export global MailRules {
     in property <[RuleRow]> rows;
     // Settings → Rules shows, as when the user opens it.
     callback page-shown();
+    // The switches of the sync with Gmail and Outlook on this device, off
+    // by default. Each covers all accounts of its provider: their
+    // addresses, or "" when this device has none, and then the switch does
+    // not show.
+    in-out property <bool> sync-gmail;
+    in-out property <bool> sync-outlook;
+    in property <string> gmail-accounts;
+    in property <string> outlook-accounts;
+    // Turn the sync with "gmail" or "outlook" on or off.
+    callback turn-sync(string, bool);
     in property <[RulesNotice]> notices;
     // Do what the notice for account `account-id` offers.
     callback notice-action(int);

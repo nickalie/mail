@@ -1848,3 +1848,163 @@ fn a_gone_filter_pairs_with_a_new_one_when_only_one_fits() {
         vec![(0, 1)]
     );
 }
+
+/// A rule on mail over 5,120 KB, which the one-way push puts on Gmail.
+fn big() -> MailRule {
+    rule(
+        "Big",
+        vec![condition(RuleField::Size, RuleOp::Over, "5120")],
+        vec![RuleAction::MarkRead],
+    )
+}
+
+#[tokio::test]
+async fn the_switches_are_off_and_cover_the_accounts_of_their_provider() {
+    // U5: off by default. The Gmail switch covers the Gmail account, and
+    // no account has the Outlook switch.
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let core = core(&directory, &gmail, false).await;
+    let fresh = core
+        .db
+        .read(|conn| repo::settings::get(conn))
+        .await
+        .unwrap();
+    assert!(!fresh.rules_sync_gmail && !fresh.rules_sync_outlook);
+    assert_eq!(
+        core.rules_sync_switches().await.unwrap(),
+        switch::RulesSyncSwitches {
+            gmail: false,
+            outlook: false,
+            gmail_accounts: vec!["ana@example.com".into()],
+            outlook_accounts: Vec::new(),
+        }
+    );
+    assert_eq!(gmail.count(), 0);
+}
+
+#[tokio::test]
+async fn the_gmail_switch_without_consent_asks_and_calls_nothing() {
+    // U6: no permission yet, so the Allow notice shows and Gmail hears
+    // nothing.
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let core = core(&directory, &gmail, false).await;
+    core.db
+        .write(|conn| repo::server_rules::set_mirror(conn, 1, &Mirror::default()))
+        .await
+        .unwrap();
+    let (a, _) = a_and_b();
+    put(&core, a).await;
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0].state, ServerRulesState::Allow);
+    assert!(core.rules_sync_switches().await.unwrap().gmail);
+    assert_eq!(gmail.count(), 0);
+    assert_eq!(state(&core).await, None);
+}
+
+#[tokio::test]
+async fn the_gmail_switch_with_consent_runs_the_first_merge() {
+    // U6: the permission is there, so the first merge runs at once.
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let core = core(&directory, &gmail, false).await;
+    let (a, b) = a_and_b();
+    let (a, b) = (put(&core, a).await, put(&core, b).await);
+    gmail.add(b_filter("theirsB"));
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(checked[0].state, ServerRulesState::Runs);
+    assert_eq!(gmail.filters().len(), 2, "A went to Gmail, B was there");
+    assert_eq!(link_of(&core, b.id).await.unwrap().server_id, "theirsB");
+    assert!(link_of(&core, a.id).await.is_some());
+    assert!(matches!(
+        log(&core).await[0].event,
+        Some(SyncEvent::Merged { same: 1, .. })
+    ));
+}
+
+#[tokio::test]
+async fn the_gmail_switch_off_calls_nothing_and_keeps_the_rules() {
+    // U7: the sync stops with no call to Gmail. The rules and the filters
+    // stay, and the one-way push does not ask to put copies there.
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, b) = merged(&directory, &gmail).await;
+    // First, so that the one-way push could put it on Gmail.
+    let big = put(&core, big()).await;
+    let first = vec![big.id];
+    core.db
+        .write(move |conn| repo::rules::reorder(conn, &first))
+        .await
+        .unwrap();
+    sync(&core).await;
+    let (filters, before, calls) = (gmail.filters(), rules(&core).await, gmail.count());
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, false)
+        .await
+        .unwrap();
+    assert_eq!(gmail.count(), calls, "no call to Gmail");
+    assert_eq!(gmail.filters(), filters);
+    assert_eq!(rules(&core).await, before);
+    assert!(before.iter().any(|rule| rule.id == a.id));
+    assert!(before.iter().any(|rule| rule.id == b.id));
+    // The size rule could go to Gmail one way, but nothing asks for it.
+    assert_eq!(checked[0].state, ServerRulesState::Runs);
+    assert!(checked[0].on_server.is_empty());
+    let (mirror, off, kept) = core
+        .db
+        .read(|conn| {
+            Ok((
+                repo::server_rules::mirror(conn, 1)?,
+                state::is_off(conn, 1)?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = 'rules-sync:1'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(!mirror.allowed && off);
+    assert_eq!(kept, 0, "the state of the sync is gone");
+    assert!(!core.rules_sync_switches().await.unwrap().gmail);
+    // A later pass of the push still calls nothing and asks nothing.
+    assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
+    assert_eq!(gmail.count(), calls);
+    // Without the mark, the push would ask to put the size rule there.
+    core.db
+        .write(|conn| state::set_off(conn, 1, false))
+        .await
+        .unwrap();
+    assert_eq!(sync(&core).await.state, ServerRulesState::Allow);
+    assert_eq!(gmail.count(), calls);
+    assert!(rules(&core).await.iter().any(|rule| rule.id == big.id));
+}
+
+#[tokio::test]
+async fn the_gmail_switch_on_again_forgets_the_mark() {
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, _, _) = merged(&directory, &gmail).await;
+    core.set_rules_sync(SyncProvider::Gmail, false)
+        .await
+        .unwrap();
+    let calls = gmail.count();
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    // The permission went with the switch, so the user allows it again.
+    assert_eq!(checked[0].state, ServerRulesState::Allow);
+    assert_eq!(gmail.count(), calls);
+    let off = core.db.read(|conn| state::is_off(conn, 1)).await.unwrap();
+    assert!(!off);
+}

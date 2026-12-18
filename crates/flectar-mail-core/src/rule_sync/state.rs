@@ -10,6 +10,10 @@ use serde_json::Value;
 
 /// The key of an account's state is this and the account's id.
 pub const KEY: &str = "rules-sync:";
+/// The key of the mark that the user turned the sync of an account off on
+/// this device is this and the account's id. While the mark is there, the
+/// one-way push does not ask to put rules on the server.
+pub const OFF_KEY: &str = "rules-sync-off:";
 /// The form of the state this code writes and reads.
 pub const VERSION: u32 = 1;
 
@@ -203,6 +207,35 @@ pub fn delete(conn: &Connection, account_id: i64) -> Result<()> {
         "DELETE FROM app_settings WHERE key = ?1",
         params![key(account_id)],
     )?;
+    Ok(())
+}
+
+/// Whether the user turned the sync of account `account_id` off on this
+/// device, and did not turn it on again.
+pub fn is_off(conn: &Connection, account_id: i64) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM app_settings WHERE key = ?1",
+            params![format!("{OFF_KEY}{account_id}")],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Keeps or forgets the mark that the user turned the sync of account
+/// `account_id` off on this device.
+pub fn set_off(conn: &Connection, account_id: i64, off: bool) -> Result<()> {
+    let key = format!("{OFF_KEY}{account_id}");
+    if off {
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key],
+        )?;
+    } else {
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+    }
     Ok(())
 }
 

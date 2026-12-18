@@ -1319,11 +1319,11 @@ can do what each one asks just as Flectar Mail does. A rule that looks for a
 pattern or for attachments stays in the app, and so do the rules after it,
 since the server sorts mail first.
 
-Gmail and Outlook keep filters and inbox rules of their own. Once you allow it
-in Settings → Rules, Flectar Mail adds one there for each rule the server runs
-just as the app does, and never changes or deletes yours. Google and Microsoft
-document only some of their conditions precisely, so Gmail runs rules on the
-size of a message, and Outlook runs rules on a whole sender address, or a whole
+Gmail and Outlook keep filters and inbox rules of their own. While the sync
+below is off, and once you allow it in Settings → Rules, Flectar Mail adds one
+there for each rule the server runs just as the app does, and never changes or
+deletes yours. Google and Microsoft document only some of their conditions
+precisely, so Gmail runs rules on the size of a message, and Outlook runs rules on a whole sender address, or a whole
 address in To or Cc, with one such condition or several of which any will do.
 Outlook runs them after your own rules, in Flectar Mail's order, each named
 "Flectar Mail:" and the rule's name. Microsoft also asks to let Flectar Mail
@@ -1341,6 +1341,63 @@ ones Flectar Mail put there were changed elsewhere, Flectar Mail leaves them
 until you choose to replace them. Gmail filters have no names, so there
 Flectar Mail knows only the filters this device made, and those another device
 made keep running beside them.
+
+**Sync with Gmail and Outlook.** Settings → Rules has a **Sync with Gmail**
+switch and a **Sync with Outlook** switch. A switch shows only when this device
+has an account of that provider, and it covers all accounts of that provider.
+Both switches are off by default, and each device has its own switches.
+
+When you turn a switch on, your Gmail filters or Outlook rules show in the list
+as rules, and a change on either side goes to the other. The first sync merges
+the two sides. Rules that do the same thing become one rule, and no rule or
+filter is lost. If Flectar Mail may not change the settings of an account yet,
+a notice asks for it. **Allow** opens the consent page of Google or Microsoft in
+your browser, and the first sync runs after you allow it. Rules that agents
+change through MCP sync too.
+
+- **Delete.** A delete on one side deletes the rule or filter on the other side.
+- **Conflict.** When both sides change one rule, the newest change wins.
+  "Changes from Gmail and Outlook", below the rules, shows the other change,
+  with **Undo** for a week.
+- **Filters that rules cannot express.** A filter that forwards mail, for
+  example, shows as a locked row. It keeps running on the server, and only
+  Gmail or Outlook can change it. **Details** tells what it does.
+- **Rules that stay on this device.** A rule for all accounts, or a rule that
+  the server cannot run, stays on this device. The row says "On this device",
+  and the editor tells why.
+
+Know these limits before you turn a switch on:
+
+- **Matching.** Gmail and Outlook can match text a little differently from
+  Flectar Mail. For example, Gmail matches whole words, and a rule on "shop"
+  does not match "shopping" there. Flectar Mail uses the meaning of the server
+  when it puts a rule there. The editor shows a note under each condition that
+  can match differently. While Flectar Mail is open, it also runs the rule on
+  new mail with its own meaning.
+- **Gmail filters cannot change.** Gmail has no edit for a filter, so an edit is
+  a delete of the old filter and a new filter. Another device that syncs can
+  see that edit as a delete and a new rule. On that device, the rule then loses
+  the parts that Gmail does not keep.
+- **What Gmail does not keep.** Gmail filters have no name, no order, no
+  "off" and no Stop here. These parts stay on the device that set them. Another
+  device shows a name made from the first condition and action. Gmail runs
+  every filter that matches. To turn off a Gmail rule, Flectar Mail deletes its
+  filter, and the rule stays here, off.
+- **What Outlook does not keep.** Outlook keeps the name, the order, on or off
+  and Stop here. Only the categories of Show in stay on the device.
+- **No change time.** Gmail and Outlook do not tell when an item changed. Thus
+  "newest" is the time when a device saw the change. An edit made while a
+  device was offline can win against a later edit. The other edit stays in the
+  log, with Undo.
+
+When you turn a switch off, the sync stops with no call to the server. The rules
+stay on this device, and the filters or Outlook rules stay on the server, as
+they are. Flectar Mail does not put copies of the rules on the server one way.
+To sync again, turn the switch on and allow it again.
+
+A device with the switch off can show that its rules on the server "were
+changed elsewhere", because another device syncs them. The notice then tells
+you to turn on the sync on that device too.
 
 Below the rules, **Clean up** empties Trash and Junk of mail that has been
 there for a week up to three months, as you choose. The time counts from when a

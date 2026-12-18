@@ -164,3 +164,19 @@ fn removing_the_account_deletes_its_state() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+#[test]
+fn the_off_mark_stays_until_the_sync_is_on_or_the_account_goes() {
+    let conn = testutil::conn();
+    testutil::seed_account(&conn);
+    assert!(!is_off(&conn, 1).unwrap());
+    set_off(&conn, 1, true).unwrap();
+    set_off(&conn, 1, true).unwrap();
+    assert!(is_off(&conn, 1).unwrap());
+    assert!(!is_off(&conn, 2).unwrap());
+    set_off(&conn, 1, false).unwrap();
+    assert!(!is_off(&conn, 1).unwrap());
+    set_off(&conn, 1, true).unwrap();
+    repo::accounts::delete(&conn, 1).unwrap();
+    assert!(!is_off(&conn, 1).unwrap());
+}

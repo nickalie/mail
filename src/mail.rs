@@ -3397,6 +3397,30 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
+    /// The switches of the sync of rules with Gmail and Outlook, and the
+    /// accounts that each covers.
+    pub async fn rules_sync_switches(
+        &self,
+    ) -> Result<flectar_mail_core::rule_sync::switch::RulesSyncSwitches, String> {
+        self.core
+            .rules_sync_switches()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Turn the sync of rules with `provider` on or off on this device.
+    pub async fn set_rules_sync(
+        &self,
+        provider: flectar_mail_core::rule_sync::state::SyncProvider,
+        on: bool,
+    ) -> Result<(), String> {
+        self.core
+            .set_rules_sync(provider, on)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     /// Put account `account_id`'s rules on its server now, with the user's
     /// `answer` to what the last try asked.
     pub async fn put_rules_on_server(

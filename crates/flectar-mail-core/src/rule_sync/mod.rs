@@ -17,6 +17,7 @@ pub mod gmail;
 mod merge;
 pub mod outlook;
 pub mod state;
+pub mod switch;
 pub mod view;
 
 use crate::Core;

@@ -11,6 +11,7 @@ use flectar_mail_core::models::{
 };
 use flectar_mail_core::rule_sync::SyncLogEntry;
 use flectar_mail_core::rule_sync::state::SyncProvider;
+use flectar_mail_core::rule_sync::switch::RulesSyncSwitches;
 use flectar_mail_core::rule_sync::view::{ReadOnlyItem, SyncView};
 use slint::SharedString;
 use std::future::Future;
@@ -153,6 +154,9 @@ pub(super) fn install(
     ui.on_open_server(|| with_controller(|controller| controller.open_server()));
     ui.on_undo_sync(|id| with_controller(|controller| controller.undo_sync(i64::from(id))));
     ui.on_page_shown(|| with_controller(|controller| controller.sync_now(None)));
+    ui.on_turn_sync(|provider, on| {
+        with_controller(|controller| controller.turn_sync(&provider, on));
+    });
     attach(&ReaderRef::main(app));
 }
 
@@ -164,6 +168,16 @@ pub(super) fn attach(reader: &ReaderRef) {
         .on_create_from_message(move || {
             with_controller(|controller| controller.create_from_message(key));
         });
+}
+
+/// Shows the switches of the sync with Gmail and Outlook, and the accounts
+/// that each covers. A switch without accounts does not show.
+fn show_switches(app: &AppWindow, switches: &RulesSyncSwitches) {
+    let ui = app.global::<MailRules>();
+    ui.set_sync_gmail(switches.gmail);
+    ui.set_sync_outlook(switches.outlook);
+    ui.set_gmail_accounts(switches.gmail_accounts.join(", ").into());
+    ui.set_outlook_accounts(switches.outlook_accounts.join(", ").into());
 }
 
 /// Show the rules in Settings, once the core is there.
@@ -316,12 +330,16 @@ impl Controller {
                     core.server_rules().await?,
                     core.rule_sync_view().await?,
                     core.rule_sync_log(SYNC_LOG_SHOWN).await?,
+                    core.rules_sync_switches().await?,
                 ))
             },
             |app, result| {
-                let Ok((rules, (accounts, folders, labels), servers, syncs, log)) = result else {
+                let Ok((rules, (accounts, folders, labels), servers, syncs, log, switches)) =
+                    result
+                else {
                     return;
                 };
+                show_switches(&app, &switches);
                 with_controller(|controller| {
                     let email = |id: Option<i64>| {
                         id.and_then(|id| accounts.iter().find(|account| account.id == id))
@@ -361,7 +379,7 @@ impl Controller {
                         });
                     }
                     controller.notices.set_vec(
-                        notices(&accounts, &servers, &rules)
+                        notices(&accounts, &servers, &rules, &syncs)
                             .into_iter()
                             .map(|notice| RulesNotice {
                                 account_id: i32::try_from(notice.account_id).unwrap_or_default(),
@@ -842,6 +860,34 @@ impl Controller {
                 if let Err(error) = result {
                     tracing::warn!(?account_id, %error, "rules sync failed");
                 }
+            },
+        );
+    }
+
+    /// Turns the sync of the rules with `provider`, "gmail" or "outlook",
+    /// on or off. On, the first merge runs for each account that allows
+    /// it, and the others show the Allow notice. Off, the rules stay as
+    /// they are, here and on the server.
+    fn turn_sync(&self, provider: &str, on: bool) {
+        let provider = match provider {
+            "gmail" => SyncProvider::Gmail,
+            "outlook" => SyncProvider::Outlook,
+            _ => return,
+        };
+        let Some(core) = self.core() else {
+            return;
+        };
+        self.spawn(
+            async move { core.set_rules_sync(provider, on).await },
+            move |app, result| {
+                if let Err(error) = result {
+                    tracing::warn!(?provider, on, %error, "rules sync switch failed");
+                    crate::undo::tell(
+                        &app,
+                        UiMessage::detail("Could not change the sync of rules: {}", error),
+                    );
+                }
+                with_controller(|controller| controller.refresh());
             },
         );
     }

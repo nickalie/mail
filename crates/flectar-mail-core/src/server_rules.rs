@@ -695,11 +695,16 @@ async fn put_remote(
         replace: answer == Some(&ServerRulesAnswer::ReplaceOthers),
         alongside: answer == Some(&ServerRulesAnswer::RunAlongside),
     };
-    let mirror = ctx
+    let (mirror, sync_off) = ctx
         .db
-        .read(move |conn| repo::server_rules::mirror(conn, account_id))
+        .read(move |conn| {
+            Ok((
+                repo::server_rules::mirror(conn, account_id)?,
+                crate::rule_sync::state::is_off(conn, account_id)?,
+            ))
+        })
         .await?;
-    let checked = if mirror.refused {
+    let mut checked = if mirror.refused {
         // Asking again would only loop through the same refusal.
         ServerRules {
             account_id,
@@ -744,6 +749,11 @@ async fn put_remote(
             Backend::Sieve => unreachable!("Sieve servers keep a script"),
         }
     };
+    // The user turned the sync off here, and the rules stay where they are.
+    // The push does not ask to put copies of them on the server.
+    if sync_off && checked.state == ServerRulesState::Allow {
+        checked.state = ServerRulesState::Runs;
+    }
     store(ctx, &checked, None).await?;
     Ok(checked)
 }
