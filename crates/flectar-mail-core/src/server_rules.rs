@@ -489,10 +489,18 @@ trait Remote {
     async fn add(&mut self, item: &Value, index: usize) -> Result<(String, bool)>;
 }
 
-async fn save_mirror(ctx: &SyncCtx, account_id: i64, mirror: &Mirror) -> Result<()> {
+/// Keeps `mirror`, unless the user turned the sync off here. False then:
+/// the push stops, and keeps no permission for the account.
+async fn save_mirror(ctx: &SyncCtx, account_id: i64, mirror: &Mirror) -> Result<bool> {
     let mirror = mirror.clone();
     ctx.db
-        .write(move |conn| repo::server_rules::set_mirror(conn, account_id, &mirror))
+        .write(move |conn| {
+            if crate::rule_sync::state::is_off(conn, account_id)? {
+                return Ok(false);
+            }
+            repo::server_rules::set_mirror(conn, account_id, &mirror)?;
+            Ok(true)
+        })
         .await
 }
 
@@ -578,8 +586,10 @@ async fn write(
         pending: None,
         ..mirror.clone()
     };
-    save_mirror(ctx, account_id, &written).await?;
     for id in &held.ids {
+        if !save_mirror(ctx, account_id, &written).await? {
+            return Ok(());
+        }
         if !mirror.shared.contains(id) {
             remote.remove(id).await?;
         }
@@ -589,7 +599,9 @@ async fn write(
     for (index, item) in wanted.items.iter().enumerate() {
         // Should the answer get lost, the next write knows what this made.
         written.pending = Some(canonical(item).to_string());
-        save_mirror(ctx, account_id, &written).await?;
+        if !save_mirror(ctx, account_id, &written).await? {
+            return Ok(());
+        }
         let (id, made) = remote.add(item, index).await?;
         if !written.ids.contains(&id) {
             if !made {
@@ -598,7 +610,9 @@ async fn write(
             written.ids.push(id);
         }
         written.pending = None;
-        save_mirror(ctx, account_id, &written).await?;
+        if !save_mirror(ctx, account_id, &written).await? {
+            return Ok(());
+        }
     }
     let held = remote.held(&written.ids, None).await?;
     let shared = written
@@ -621,7 +635,8 @@ async fn write(
             pending: None,
         },
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Where the rules run while the app may not change the account's mail

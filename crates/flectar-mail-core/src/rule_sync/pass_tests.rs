@@ -25,7 +25,8 @@ const FAILS_DELETE: u8 = 3;
 const RACES: u8 = 4;
 /// It refuses the next filter, as one that it can't keep.
 const REFUSES: u8 = 5;
-/// It holds the next list, as `HELD`, until the test sets another mode.
+/// It holds the next list, as `HELD`, until the test sets another mode,
+/// for at most 30 seconds.
 const HOLDS_LIST: u8 = 6;
 /// It holds the next new filter in the same way.
 const HOLDS_CREATE: u8 = 7;
@@ -53,7 +54,11 @@ impl Gmail {
             };
             if answer_mode.load(Ordering::SeqCst) == held {
                 answer_mode.store(HELD, Ordering::SeqCst);
-                while answer_mode.load(Ordering::SeqCst) == HELD {
+                // A test that fails while it holds a request must not hang.
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while answer_mode.load(Ordering::SeqCst) == HELD
+                    && std::time::Instant::now() < deadline
+                {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -2018,7 +2023,8 @@ async fn the_gmail_switch_off_calls_nothing_and_keeps_the_rules() {
 }
 
 /// Runs a pass, and turns the switch off while Gmail holds a request of it,
-/// as `mode` tells. Gives what the pass found.
+/// as `mode` tells. A consent ends after the switch-off, before Gmail
+/// answers. Gives what the pass found.
 async fn off_during_a_pass(core: &Core, gmail: &Gmail, mode: u8) -> ServerRules {
     gmail.set(mode);
     let (passed, off) = tokio::join!(sync(core), async {
@@ -2027,6 +2033,17 @@ async fn off_during_a_pass(core: &Core, gmail: &Gmail, mode: u8) -> ServerRules 
             while core.rules_sync_switches().await.unwrap().gmail {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            core.db
+                .write(|conn| {
+                    let late = repo::server_rules::mirror(conn, 1)?;
+                    let allowed = Mirror {
+                        allowed: true,
+                        ..late
+                    };
+                    repo::server_rules::set_mirror(conn, 1, &allowed)
+                })
+                .await
+                .unwrap();
             gmail.set(WORKS);
         })
         .0

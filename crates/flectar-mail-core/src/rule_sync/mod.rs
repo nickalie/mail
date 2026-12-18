@@ -541,7 +541,9 @@ async fn pass(ctx: &SyncCtx, config: &AccountConfig, server: Server<'_>) -> Resu
                 None => Side::Gmail(gmail::Context::load(conn, account_id)?),
             };
             let tx = conn.transaction()?;
-            if !repo::server_rules::allowed(&tx, account_id)? {
+            // A consent that ends after the switch-off gives the permission
+            // back, but not the switch.
+            if !repo::server_rules::allowed(&tx, account_id)? || state::is_off(&tx, account_id)? {
                 return Ok(None);
             }
             let plan = merge::plan(&tx, &side, account_id, &email, &listed, now_ms())?;
