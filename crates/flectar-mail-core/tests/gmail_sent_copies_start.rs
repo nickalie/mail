@@ -170,10 +170,15 @@ fn through(port: u16) -> proxy::AccountOverride {
     proxy::AccountOverride::Own(proxy::Manual::new(&server, None))
 }
 
-/// A port where nothing answers: Gmail cannot be reached.
-fn closed_port() -> u16 {
+/// A port where nothing answers: Gmail cannot be reached. A connection to
+/// the port holds it while the second value lives, so that no server of
+/// another test can listen on it.
+fn closed_port() -> (u16, impl Sized) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    let address = listener.local_addr().unwrap();
+    let client = std::net::TcpStream::connect(address).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (address.port(), (client, server))
 }
 
 /// Start the app again on the profile in `dir`, with each Gmail account on
@@ -615,7 +620,9 @@ fn the_start_removes_old_plaintext_copies_of_gmail_messages() {
     keyring.import(&rotated_secret);
     keyring.import(&lost_secret);
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let core = restart(dir.path(), [closed_port(), closed_port()]).await;
+        let (first, _first) = closed_port();
+        let (second, _second) = closed_port();
+        let core = restart(dir.path(), [first, second]).await;
         until_gone(&kept_copies, Duration::from_secs(60)).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(done(&core).await);
@@ -627,25 +634,19 @@ fn the_start_removes_old_plaintext_copies_of_gmail_messages() {
             std::slice::from_ref(&imap_file)
         );
 
-        // What the user sees of these messages while Gmail does not answer.
+        // What the user sees of these messages while Gmail does not answer:
+        // the text of the draft, no files, and no OpenPGP view until the app
+        // reads the message from Gmail.
         tokio::time::sleep(Duration::from_secs(5)).await;
         for sent in [&rotation, &away] {
             let thread = sent_thread(&core, sent.subject).await;
             let messages = core.get_thread(thread).await.unwrap().messages;
             let message = messages.iter().find(|message| message.is_outgoing).unwrap();
+            assert_ne!(message.body_state, "cached", "{}", sent.subject);
+            assert_eq!(message.text_body.as_deref(), Some(sent.text));
+            assert_eq!(names(message), Vec::<&str>::new(), "{}", sent.subject);
             let opened = core.open_openpgp_message(message.id).await;
-            eprintln!(
-                "offline, {}: body_state={:?} text_body={:?} html_body={:?} snippet={:?} \
-                 files={:?} send_state={:?} openpgp={:?}",
-                sent.subject,
-                message.body_state,
-                message.text_body,
-                message.html_body.as_ref().map(String::len),
-                message.snippet,
-                names(message),
-                message.send_state,
-                opened.map(|opened| opened.status),
-            );
+            assert!(opened.is_err(), "{}", sent.subject);
         }
 
         // Gmail answers again. The messages open through OpenPGP.
