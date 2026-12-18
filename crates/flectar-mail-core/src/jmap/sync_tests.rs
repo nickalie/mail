@@ -54,8 +54,24 @@ async fn fixture() -> (tempfile::TempDir, SyncCtx, AccountConfig) {
         })
         .await
         .unwrap();
+    change_history(&ctx, MailHistory::All).await;
     config.settings.mail_history = MailHistory::All;
     (dir, ctx, config)
+}
+
+/// Stores another mail history for the account, as
+/// `Core::set_account_mail_history` does.
+async fn change_history(ctx: &SyncCtx, history: MailHistory) {
+    ctx.db
+        .write(move |conn| {
+            let mut settings = repo::accounts::get_config(conn, 1)?.unwrap().settings;
+            settings.mail_history = history;
+            repo::accounts::set_settings(conn, 1, &settings)?;
+            conn.execute("UPDATE jmap_sync_state SET email_state = NULL", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 async fn seed_snoozed_thread(ctx: &SyncCtx, wake_at: i64) -> i64 {
@@ -2476,6 +2492,75 @@ async fn interrupted_full_sync_resumes_where_it_stopped() {
     mock.task.abort();
 }
 
+/// A pass that runs while the user makes the mail history longer ends with
+/// the history that it started with. The next pass gets the older mail.
+#[tokio::test]
+async fn a_history_changed_during_a_pass_is_synced_by_the_next_one() {
+    let now = chrono::Utc::now();
+    for full in [true, false] {
+        let (_dir, ctx, mut config) = fixture().await;
+        let mock = MockJmap {
+            emails: vec![
+                received(email("recent", "t1"), now - chrono::Duration::days(1)),
+                received(email("old", "t2"), now - chrono::Duration::days(60)),
+            ],
+            changes: Some(json!({"created": ["recent"], "updated": [], "destroyed": []})),
+            ..MockJmap::default()
+        }
+        .start()
+        .await;
+        if !full {
+            ctx.db
+                .write(|conn| {
+                    conn.execute(
+                        "INSERT INTO jmap_sync_state (account_id, email_state)
+                         VALUES (1, 'state-0')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        // The pass has the shorter history, and the store has the longer one
+        // before the pass ends.
+        config.settings.mail_history = MailHistory::OneMonth;
+        if full {
+            run_sync(&ctx, &config, &mock.connected).await.unwrap();
+        } else {
+            // The change comes after the pass read its state.
+            let (ids, destroyed, state) = changes(&mock.connected, "state-0".into()).await.unwrap();
+            change_history(&ctx, MailHistory::All).await;
+            finish_email_sync(
+                &ctx,
+                &config,
+                ids.into_iter().collect(),
+                destroyed,
+                state,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(saved_email_state(&ctx, 1).await.unwrap(), None, "{full}");
+        let before = mock.calls("Email/get").len();
+
+        config.settings.mail_history = MailHistory::All;
+        run_sync(&ctx, &config, &mock.connected).await.unwrap();
+        assert_eq!(stored_mail(&ctx).await, ["old", "recent"], "{full}");
+        assert!(saved_email_state(&ctx, 1).await.unwrap().is_some());
+        if full {
+            // What the pass stored isn't fetched again.
+            let fetched = mock.calls("Email/get").split_off(before);
+            assert_eq!(
+                fetched.iter().map(listed_ids).collect::<Vec<_>>(),
+                [vec!["old"]]
+            );
+        }
+        mock.task.abort();
+    }
+}
+
 fn received(email: Value, at: chrono::DateTime<chrono::Utc>) -> Value {
     let mut email = email;
     email["receivedAt"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
@@ -2485,6 +2570,7 @@ fn received(email: Value, at: chrono::DateTime<chrono::Utc>) -> Value {
 #[tokio::test]
 async fn full_sync_after_a_server_change_keeps_only_mail_on_the_new_server() {
     let (_dir, ctx, mut config) = fixture().await;
+    change_history(&ctx, MailHistory::OneMonth).await;
     config.settings.mail_history = MailHistory::OneMonth;
     let now = chrono::Utc::now();
     let day = chrono::Duration::days(1);

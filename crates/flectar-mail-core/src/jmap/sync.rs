@@ -2161,6 +2161,9 @@ async fn fetch_waiting_bodies(
 
 /// Applies remote deletions and full-sync reconciliation before checkpointing.
 /// Waiting for every header page keeps surviving threads and their snoozes alive.
+/// If the account's mail history changed while the pass ran, the pass stores no
+/// checkpoint. The next pass is then a full sync for the new history, and it
+/// doesn't fetch again what an unfinished full sync stored.
 async fn finish_email_sync(
     ctx: &SyncCtx,
     config: &AccountConfig,
@@ -2170,7 +2173,8 @@ async fn finish_email_sync(
     full: bool,
 ) -> Result<()> {
     let account_id = config.id;
-    let cutoff = config.settings.mail_history.cutoff_ms_at(now_ms());
+    let mail_history = config.settings.mail_history;
+    let cutoff = mail_history.cutoff_ms_at(now_ms());
     let unsynced = config.settings.unsynced_folders.clone();
     let (thread_ids, stale_paths) = ctx
         .db
@@ -2249,18 +2253,22 @@ async fn finish_email_sync(
             for thread_id in &changed_threads {
                 repo::threads::recompute(&tx, *thread_id)?;
             }
-            tx.execute(
-                "INSERT INTO jmap_sync_state(account_id,email_state,last_full_sync)
-                 VALUES(?1,?2,CASE WHEN ?3 THEN ?4 ELSE NULL END)
-                 ON CONFLICT(account_id) DO UPDATE SET email_state=excluded.email_state,
-                   last_full_sync=CASE WHEN ?3 THEN ?4 ELSE jmap_sync_state.last_full_sync END,
-                   full_sync_state=NULL",
-                params![account_id, state, full as i64, now_ms()],
-            )?;
-            tx.execute(
-                "DELETE FROM jmap_full_sync_stored WHERE account_id=?1",
-                params![account_id],
-            )?;
+            if repo::accounts::get_config(&tx, account_id)?
+                .is_some_and(|stored| stored.settings.mail_history == mail_history)
+            {
+                tx.execute(
+                    "INSERT INTO jmap_sync_state(account_id,email_state,last_full_sync)
+                     VALUES(?1,?2,CASE WHEN ?3 THEN ?4 ELSE NULL END)
+                     ON CONFLICT(account_id) DO UPDATE SET email_state=excluded.email_state,
+                       last_full_sync=CASE WHEN ?3 THEN ?4 ELSE jmap_sync_state.last_full_sync END,
+                       full_sync_state=NULL",
+                    params![account_id, state, full as i64, now_ms()],
+                )?;
+                tx.execute(
+                    "DELETE FROM jmap_full_sync_stored WHERE account_id=?1",
+                    params![account_id],
+                )?;
+            }
             tx.commit()?;
             Ok((changed_threads.into_iter().collect::<Vec<_>>(), stale_paths))
         })
