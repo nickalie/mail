@@ -72,6 +72,43 @@ struct ServerMail {
     /// Users that the server turns away, with the reply code.
     refused: Vec<(&'static str, &'static str)>,
     commands: Vec<String>,
+    /// The connections, in the order that they came.
+    connections: Vec<Connection>,
+    /// Each search for older mail, a UID range such as `1002:1501`, with
+    /// its connection and folder.
+    older_mail_searches: Vec<(usize, String, String)>,
+}
+
+/// One connection to the server.
+struct Connection {
+    /// The user that signed in on it.
+    user: Option<String>,
+    open: bool,
+}
+
+/// Marks its connection as closed when the server stops to serve it.
+struct Closed {
+    mail: Arc<Mutex<ServerMail>>,
+    connection: usize,
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        if let Ok(mut mail) = self.mail.lock() {
+            mail.connections[self.connection].open = false;
+        }
+    }
+}
+
+/// A search for older mail of the Archive that the server holds back.
+#[derive(Clone, Copy, PartialEq)]
+enum HeldSearch {
+    None,
+    /// The server holds the first search whose range has this UID.
+    Armed(u32),
+    /// The search of this connection waits.
+    Waits(usize),
+    Released,
 }
 
 /// A local IMAP server, without encryption, as far as the sync of Flectar
@@ -84,6 +121,7 @@ struct ImapServer {
     held: tokio::sync::watch::Sender<bool>,
     /// How many times the Inbox was opened.
     inbox_opened: tokio::sync::watch::Sender<u32>,
+    held_search: tokio::sync::watch::Sender<HeldSearch>,
 }
 
 impl ImapServer {
@@ -112,9 +150,12 @@ impl ImapServer {
                 ],
                 refused: Vec::new(),
                 commands: Vec::new(),
+                connections: Vec::new(),
+                older_mail_searches: Vec::new(),
             })),
             held: tokio::sync::watch::Sender::new(false),
             inbox_opened: tokio::sync::watch::Sender::new(0),
+            held_search: tokio::sync::watch::Sender::new(HeldSearch::None),
         };
         let serving = server.clone();
         tokio::spawn(async move {
@@ -132,6 +173,105 @@ impl ImapServer {
         folder
             .messages
             .push(ServerMessage::new(uid, subject, 0, false));
+    }
+
+    /// Puts `messages` in `folder` in place of its mail.
+    fn replace(&self, folder: &str, messages: Vec<ServerMessage>) {
+        let mut mail = self.mail.lock().unwrap();
+        mail.folders
+            .iter_mut()
+            .find(|f| f.name == folder)
+            .unwrap()
+            .messages = messages;
+    }
+
+    /// Holds back the first search for older mail of the Archive whose UID
+    /// range has `uid`, until [`ImapServer::release_search`].
+    fn hold_search(&self, uid: u32) {
+        self.held_search.send_replace(HeldSearch::Armed(uid));
+    }
+
+    /// The connection whose search waits, once one waits.
+    async fn held_search(&self) -> usize {
+        let mut held = self.held_search.subscribe();
+        let waits = tokio::time::timeout(
+            Duration::from_secs(20),
+            held.wait_for(|held| matches!(held, HeldSearch::Waits(_))),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "no search for older mail came; the server got:\n{}",
+                self.commands()
+            )
+        })
+        .unwrap();
+        match *waits {
+            HeldSearch::Waits(connection) => connection,
+            _ => unreachable!(),
+        }
+    }
+
+    fn release_search(&self) {
+        self.held_search.send_replace(HeldSearch::Released);
+    }
+
+    /// The connections that searched for older mail of `folder`, each once,
+    /// in the order of their first search.
+    fn older_mail_connections(&self, folder: &str) -> Vec<usize> {
+        let mut connections = Vec::new();
+        for (connection, searched, _) in &self.mail.lock().unwrap().older_mail_searches {
+            if searched == folder && !connections.contains(connection) {
+                connections.push(*connection);
+            }
+        }
+        connections
+    }
+
+    /// How many connections `user` signed in on.
+    fn sign_ins(&self, user: &str) -> usize {
+        let mail = self.mail.lock().unwrap();
+        mail.connections
+            .iter()
+            .filter(|c| c.user.as_deref() == Some(user))
+            .count()
+    }
+
+    /// How many connections of `user` are open.
+    fn open_connections(&self, user: &str) -> usize {
+        let mail = self.mail.lock().unwrap();
+        mail.connections
+            .iter()
+            .filter(|c| c.open && c.user.as_deref() == Some(user))
+            .count()
+    }
+
+    /// Waits while the search is held back, if it is the search for older
+    /// mail that [`ImapServer::hold_search`] names.
+    async fn wait_if_held(&self, connection: usize, selected: Option<&str>, criteria: &str) {
+        let range = criteria.split_whitespace().nth(1).unwrap_or_default();
+        let older_mail = criteria.to_ascii_uppercase().starts_with("UID ")
+            && range.contains(':')
+            && !range.contains('*');
+        if !older_mail {
+            return;
+        }
+        if let Some(folder) = selected {
+            self.mail.lock().unwrap().older_mail_searches.push((
+                connection,
+                folder.to_owned(),
+                range.to_owned(),
+            ));
+        }
+        let HeldSearch::Armed(uid) = *self.held_search.borrow() else {
+            return;
+        };
+        if selected != Some("Archive") || !in_set(range, uid, u32::MAX) {
+            return;
+        }
+        self.held_search.send_replace(HeldSearch::Waits(connection));
+        let mut held = self.held_search.subscribe();
+        let _ = held.wait_for(|held| *held == HeldSearch::Released).await;
     }
 
     fn refuse(&self, user: &'static str, code: &'static str) {
@@ -160,6 +300,18 @@ impl ImapServer {
         {
             return;
         }
+        let connection = {
+            let mut mail = self.mail.lock().unwrap();
+            mail.connections.push(Connection {
+                user: None,
+                open: true,
+            });
+            mail.connections.len() - 1
+        };
+        let _closed = Closed {
+            mail: Arc::clone(&self.mail),
+            connection,
+        };
         let mut selected = None::<String>;
         loop {
             let Some(command) = read_command(&mut read, &mut write).await else {
@@ -178,7 +330,10 @@ impl ImapServer {
                     let refused = self.mail.lock().unwrap().refused.clone();
                     match refused.iter().find(|(name, _)| *name == user) {
                         Some((_, code)) => format!("{tag} NO [{code}] {SERVER_WORDS}\r\n"),
-                        None => ok,
+                        None => {
+                            self.mail.lock().unwrap().connections[connection].user = Some(user);
+                            ok
+                        }
                     }
                 }
                 verb @ ("LIST" | "LSUB") => {
@@ -242,7 +397,11 @@ impl ImapServer {
                 "UID" => {
                     let (what, arguments) = arguments.split_once(' ').unwrap_or((arguments, ""));
                     match what.to_ascii_uppercase().as_str() {
-                        "SEARCH" => self.search(selected.as_deref(), arguments, true) + &ok,
+                        "SEARCH" => {
+                            self.wait_if_held(connection, selected.as_deref(), arguments)
+                                .await;
+                            self.search(selected.as_deref(), arguments, true) + &ok
+                        }
                         "FETCH" => self.fetch(selected.as_deref(), arguments, true) + &ok,
                         _ => ok,
                     }
@@ -513,63 +672,80 @@ async fn last_run(
                 .await
                 .unwrap();
             for user in users {
-                let account = core
-                    .add_account_password(flectar_mail_core::models::AddPasswordAccountArgs {
-                        smtp_password: None,
-                        connection: flectar_mail_core::models::MailConnectionSettings::new(
-                            flectar_mail_core::models::ConnectionSecurity::None,
-                            flectar_mail_core::models::ConnectionSecurity::None,
-                        ),
-                        email: format!("{user}@coverage.example"),
-                        display_name: None,
-                        username: user.into(),
-                        password: "fixture-secret".into(),
-                        mail_protocol: flectar_mail_core::models::MailProtocol::Imap,
-                        jmap_url: String::new(),
-                        ews_url: String::new(),
-                        incoming_host: "127.0.0.1".into(),
-                        incoming_port: port,
-                        smtp_host: String::new(),
-                        smtp_port: 0,
-                    })
-                    .await
-                    .unwrap();
-                core.set_account_mail_history(account.id, history)
-                    .await
-                    .unwrap();
+                add_account(&core, port, user, history).await;
             }
             core.start_accounts_now().await;
             for account in core.list_accounts().await.unwrap() {
-                let mut complete = false;
-                for _ in 0..300 {
-                    let folders = core
-                        .list_folders(Some(account.id))
-                        .await
-                        .unwrap()
-                        .iter()
-                        .map(|folder| folder.id)
-                        .collect::<Vec<_>>();
-                    let coverage = core
-                        .agent_mail_coverage(account.id, folders.clone(), folders.clone())
-                        .await
-                        .unwrap();
-                    if folders.len() == 2
-                        && coverage.state
-                            == flectar_mail_core::agent_coverage::CoverageState::UpToDate
-                        && matches!(coverage.inbox_server_only_unread, Some(Some(_)))
-                    {
-                        complete = true;
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                assert!(complete, "the last run synced {}", account.email);
+                assert!(
+                    synced(&core, account.id).await,
+                    "the last run synced {}",
+                    account.email
+                );
             }
         });
         runtime.shutdown_timeout(Duration::from_secs(5));
     })
     .await
     .unwrap();
+}
+
+/// The user adds an account for `user` on the server, with `history`.
+async fn add_account(
+    core: &flectar_mail_core::Core,
+    port: u16,
+    user: &str,
+    history: MailHistory,
+) -> i64 {
+    let account = core
+        .add_account_password(flectar_mail_core::models::AddPasswordAccountArgs {
+            smtp_password: None,
+            connection: flectar_mail_core::models::MailConnectionSettings::new(
+                flectar_mail_core::models::ConnectionSecurity::None,
+                flectar_mail_core::models::ConnectionSecurity::None,
+            ),
+            email: format!("{user}@coverage.example"),
+            display_name: None,
+            username: user.into(),
+            password: "fixture-secret".into(),
+            mail_protocol: flectar_mail_core::models::MailProtocol::Imap,
+            jmap_url: String::new(),
+            ews_url: String::new(),
+            incoming_host: "127.0.0.1".into(),
+            incoming_port: port,
+            smtp_host: String::new(),
+            smtp_port: 0,
+        })
+        .await
+        .unwrap();
+    core.set_account_mail_history(account.id, history)
+        .await
+        .unwrap();
+    account.id
+}
+
+/// Whether the account has its two folders and is up to date within 30 s.
+async fn synced(core: &flectar_mail_core::Core, account_id: i64) -> bool {
+    for _ in 0..300 {
+        let folders = core
+            .list_folders(Some(account_id))
+            .await
+            .unwrap()
+            .iter()
+            .map(|folder| folder.id)
+            .collect::<Vec<_>>();
+        let coverage = core
+            .agent_mail_coverage(account_id, folders.clone(), folders.clone())
+            .await
+            .unwrap();
+        if folders.len() == 2
+            && coverage.state == flectar_mail_core::agent_coverage::CoverageState::UpToDate
+            && matches!(coverage.inbox_server_only_unread, Some(Some(_)))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
 }
 
 /// The id of a folder of the account.
@@ -951,4 +1127,208 @@ async fn agents_see_the_coverage_of_each_account_that_they_can_read() {
         .clone();
     assert_eq!(reader_coverage["state"], "unknown");
     assert_eq!(reader_coverage["reason"], "folder_not_synced");
+}
+
+/// The subjects of the folder that an agent reads, and the coverage of its
+/// account, once it is up to date and has `expected`. Waits 20 s at most:
+/// the history worker otherwise starts its next step only after 60 s.
+async fn folder_when_up_to_date(
+    host: &mut ConnectedHost,
+    server: &ImapServer,
+    folder: i64,
+    expected: &[&str],
+) -> Vec<String> {
+    let mut last = Value::Null;
+    // Agents can make only a limited number of requests in a minute.
+    for _ in 0..40 {
+        let listed = host
+            .call("list_messages", json!({ "folder_id": folder }))
+            .await
+            .unwrap();
+        let mut found = subjects(&listed);
+        found.sort();
+        if listed["coverage"][0]["state"] == "up_to_date" && found == expected {
+            return found;
+        }
+        last = listed;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "the folder is not complete after 20 s: {last}; the server got:\n{}",
+        server.commands()
+    );
+}
+
+/// The user quits while the older mail of the Archive downloads. After a new
+/// start, nothing changed on the server, so the check does not open the
+/// Archive, but its older mail continues to download at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_mail_of_a_folder_without_new_mail_downloads_at_once_after_a_start() {
+    let server = ImapServer::start().await;
+    // Older mail in 2 steps of 500 UIDs.
+    server.replace(
+        "Archive",
+        vec![
+            ServerMessage::new(1, "Old minutes", 800, true),
+            ServerMessage::new(600, "Filed report", 3, false),
+        ],
+    );
+    // The download of the Archive stops at its last step, and the user quits.
+    server.hold_search(1);
+    let profile = tempfile::tempdir().unwrap();
+    {
+        let (profile, server) = (profile.path().to_path_buf(), server.clone());
+        tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let core = start_app(&profile).await;
+                core.update_agent_access(|access| access.enabled = true)
+                    .await
+                    .unwrap();
+                add_account(&core, server.port, "reader", MailHistory::All).await;
+                core.start_accounts_now().await;
+                server.held_search().await;
+            });
+            runtime.shutdown_timeout(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    }
+    server.release_search();
+
+    let core = start_app(profile.path()).await;
+    let mut host = ConnectedHost::connect(Arc::clone(&core), profile.path()).await;
+    let archive = folder_id(&core, host.account_id, "Archive").await;
+    let inbox = folder_id(&core, host.account_id, "INBOX").await;
+    let listed = host
+        .call("list_messages", json!({ "folder_id": archive }))
+        .await
+        .unwrap();
+    assert_eq!(subjects(&listed), ["Filed report"]);
+    assert_eq!(listed["coverage"][0]["state"], "syncing", "{listed}");
+
+    core.start_accounts_now().await;
+    assert_eq!(
+        folder_when_up_to_date(
+            &mut host,
+            &server,
+            archive,
+            &["Filed report", "Old minutes"]
+        )
+        .await,
+        ["Filed report", "Old minutes"]
+    );
+    assert_eq!(
+        folder_when_up_to_date(
+            &mut host,
+            &server,
+            inbox,
+            &["Lunch", "Old invoice", "Plans"]
+        )
+        .await,
+        ["Lunch", "Old invoice", "Plans"]
+    );
+}
+
+/// The user adds an account before the start of the app completes. The start
+/// does not give it a second worker: its one worker downloads all its older
+/// mail, on the one connection that started the download.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_keeps_the_older_mail_download_of_an_account_added_before_it() {
+    let server = ImapServer::start().await;
+    // Older mail in 5 steps of 500 UIDs.
+    server.replace(
+        "Archive",
+        vec![
+            ServerMessage::new(1, "Minutes 1", 900, true),
+            ServerMessage::new(501, "Minutes 2", 880, true),
+            ServerMessage::new(1001, "Minutes 3", 860, true),
+            ServerMessage::new(1501, "Minutes 4", 840, true),
+            ServerMessage::new(2001, "Minutes 5", 820, true),
+        ],
+    );
+    // The download stops at its second step until the start completes.
+    server.hold_search(1501);
+    let profile = tempfile::tempdir().unwrap();
+    let core = start_app(profile.path()).await;
+    core.update_agent_access(|access| access.enabled = true)
+        .await
+        .unwrap();
+    let account_id = add_account(&core, server.port, "early", MailHistory::All).await;
+    let downloads = server.held_search().await;
+
+    core.start_accounts_now().await;
+    server.release_search();
+    let mut host = ConnectedHost::connect(Arc::clone(&core), profile.path()).await;
+    assert_eq!(host.account_id, account_id);
+    let archive = folder_id(&core, account_id, "Archive").await;
+    let all = [
+        "Minutes 1",
+        "Minutes 2",
+        "Minutes 3",
+        "Minutes 4",
+        "Minutes 5",
+    ];
+    assert_eq!(
+        folder_when_up_to_date(&mut host, &server, archive, &all).await,
+        all
+    );
+    // A second worker would stop the download of the first one, and do the
+    // rest on a connection of its own.
+    assert_eq!(
+        server.older_mail_connections("Archive"),
+        [downloads],
+        "{}",
+        server.commands()
+    );
+}
+
+/// The workers follow the accounts after the start: an account that the user
+/// adds gets its mail, and a removed account stops its worker and closes its
+/// connections, while the other accounts continue.
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_added_after_the_start_sync_and_a_removed_account_stops() {
+    let server = ImapServer::start().await;
+    let profile = tempfile::tempdir().unwrap();
+    let core = start_app(profile.path()).await;
+    core.update_agent_access(|access| access.enabled = true)
+        .await
+        .unwrap();
+    core.start_accounts_now().await;
+
+    let stays = add_account(&core, server.port, "stays", MailHistory::OneMonth).await;
+    let goes = add_account(&core, server.port, "goes", MailHistory::OneMonth).await;
+    for account_id in [stays, goes] {
+        assert!(
+            synced(&core, account_id).await,
+            "account {account_id} did not sync; the server got:\n{}",
+            server.commands()
+        );
+    }
+    assert!(server.open_connections("goes") > 0);
+
+    core.remove_account(goes).await.unwrap();
+    let mut closed = false;
+    for _ in 0..200 {
+        if server.open_connections("goes") == 0 {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(closed, "the removed account keeps its connections open");
+    let sign_ins = server.sign_ins("goes");
+
+    // New mail comes, and the user checks for mail.
+    server.receive("INBOX", "Contract");
+    core.sync_accounts(None).await.unwrap();
+    let mut host = ConnectedHost::connect(Arc::clone(&core), profile.path()).await;
+    assert_eq!(host.account_id, stays);
+    let inbox = folder_id(&core, stays, "INBOX").await;
+    assert_eq!(
+        folder_when_up_to_date(&mut host, &server, inbox, &["Contract", "Lunch", "Plans"]).await,
+        ["Contract", "Lunch", "Plans"]
+    );
+    assert_eq!(server.sign_ins("goes"), sign_ins, "{}", server.commands());
+    assert_eq!(server.open_connections("goes"), 0);
 }
