@@ -286,16 +286,16 @@ impl Gpg {
     }
 
     /// Whether the keyring has the secret key of `key`, a full primary
-    /// fingerprint, to decrypt with. An expired key still decrypts. GnuPG
-    /// only lists the key, so it asks for no passphrase. False when it cannot
-    /// tell.
-    pub(crate) async fn can_decrypt(&self, key: &str) -> bool {
+    /// fingerprint, to decrypt a message that was encrypted to it at `sent`,
+    /// in seconds. An expired key still decrypts. GnuPG only lists the key,
+    /// so it asks for no passphrase. False when it cannot tell.
+    pub(crate) async fn can_decrypt(&self, key: &str, sent: i64) -> bool {
         let Ok(key) = fingerprint(key, false) else {
             return false;
         };
         self.listing(&key, true)
             .await
-            .is_ok_and(|listing| lists_decryption_key(&listing, &key))
+            .is_ok_and(|listing| lists_decryption_key(&listing, &key, sent))
     }
 
     pub async fn preflight(
@@ -422,22 +422,34 @@ struct Listed {
     claims: bool,
 }
 
-/// Whether a `--with-colons` listing of secret keys has `key` with each of its
-/// keys and subkeys that encrypt, and at least one. Each must have its secret
-/// part and not only a note that it is elsewhere (`#`). The message can be
-/// encrypted to an older subkey, and the listing does not tell which one.
-fn lists_decryption_key(listing: &str, key: &str) -> bool {
+/// Whether a `--with-colons` listing of secret keys has `key` with the secret
+/// part of each key and subkey that a message sent at `sent` can be encrypted
+/// to, as the listing does not tell which one it was. A note that the secret
+/// part is elsewhere (`#`) is not enough.
+///
+/// A subkey that expired before the send does not count. One of the others must
+/// be as old as the message. If all are newer, the message was encrypted to
+/// one that is no longer in the keyring.
+fn lists_decryption_key(listing: &str, key: &str, sent: i64) -> bool {
+    /// The clock of the send can be wrong by some time.
+    const DAY: i64 = 24 * 60 * 60;
     let mut primary = false;
     let mut exact = false;
-    let mut encrypts = false;
+    let mut as_old = false;
     let mut all_here = true;
     for line in listing.lines() {
         let fields: Vec<_> = line.split(':').collect();
         match fields[0] {
             kind @ ("sec" | "ssb") => {
                 primary = kind == "sec";
-                if fields.get(11).is_some_and(|value| value.contains('e')) {
-                    encrypts = true;
+                // Seconds. Zero and an empty field give no time.
+                let time = |field: usize| {
+                    let time = fields.get(field)?.parse::<i64>().ok()?;
+                    (time > 0).then_some(time)
+                };
+                let expired = time(6).is_some_and(|expiry| expiry < sent - DAY);
+                if !expired && fields.get(11).is_some_and(|value| value.contains('e')) {
+                    as_old |= time(5).is_some_and(|created| created <= sent);
                     all_here &= fields.get(14).is_none_or(|value| *value != "#");
                 }
             }
@@ -448,7 +460,7 @@ fn lists_decryption_key(listing: &str, key: &str) -> bool {
             _ => {}
         }
     }
-    exact && encrypts && all_here
+    exact && as_old && all_here
 }
 
 fn read_listing(listing: &str, key: &str, email: &str, capability: char) -> Listed {
@@ -1316,46 +1328,57 @@ mod tests {
         assert!(!stripped.windows(4).any(|window| window == b"Bcc:"));
     }
     #[test]
-    fn a_secret_key_decrypts_while_its_encryption_subkey_is_here() {
+    fn a_secret_key_decrypts_while_each_subkey_of_the_send_is_here() {
+        const DAY: i64 = 24 * 60 * 60;
+        const SENT: i64 = 1_796_900_000;
         let fpr = "A".repeat(40);
         let sub = "B".repeat(40);
-        let listing = format!(
-            "sec:u:255:22:KEY:0:0::u:::scESC:::+:::23::0:\nfpr:::::::::{fpr}:\n\
-             ssb:u:255:18:SUB:0:0:::::e:::+:::23:\nfpr:::::::::{sub}:\n"
+        let primary = format!(
+            "sec:u:255:22:KEY:{}:0::u:::scESC:::+:::23::0:\nfpr:::::::::{fpr}:\n",
+            SENT - 900 * DAY
         );
-        assert!(lists_decryption_key(&listing, &fpr));
-        // The primary key is kept offline, or the keys expired.
-        assert!(lists_decryption_key(
-            &listing.replacen(":+:", ":#:", 1),
-            &fpr
-        ));
-        assert!(lists_decryption_key(
-            &listing.replace(":u:255", ":e:255"),
-            &fpr
-        ));
-        // The subkey that decrypts is gone, or the key is another one.
-        assert!(!lists_decryption_key(
-            &listing.replace(":e:::+:", ":e:::#:"),
-            &fpr
-        ));
-        assert!(!lists_decryption_key(&listing, &sub));
-        assert!(!lists_decryption_key("", &fpr));
-        // A newer subkey is here, but not the secret part of the older one,
-        // which an old message can be encrypted to.
-        let rotated = format!(
-            "{listing}ssb:u:255:18:NEW:0:0:::::e:::+:::23:\nfpr:::::::::{}:\n",
-            "C".repeat(40)
-        );
-        assert!(lists_decryption_key(&rotated, &fpr));
-        assert!(!lists_decryption_key(
-            &rotated.replacen(":e:::+:", ":e:::#:", 1),
-            &fpr
-        ));
-        // Only signs.
-        assert!(!lists_decryption_key(
-            &listing.replace(":e:::+:", ":s:::+:"),
-            &fpr
-        ));
+        let subkey = |created: i64, expiry: i64, can: &str, secret: &str| {
+            format!(
+                "ssb:u:255:18:SUB:{created}:{expiry}:::::{can}:::{secret}:::23:\n\
+                 fpr:::::::::{sub}:\n"
+            )
+        };
+        let opens = |subkeys: &[String]| {
+            lists_decryption_key(&format!("{primary}{}", subkeys.concat()), &fpr, SENT)
+        };
+        let before = SENT - 800 * DAY;
+        let here = subkey(before, 0, "e", "+");
+        let away = subkey(before, 0, "e", "#");
+        assert!(opens(std::slice::from_ref(&here)));
+        // The primary key is kept offline, or the key expired after the send.
+        let listing = format!("{primary}{here}");
+        let offline = listing.replacen(":+:", ":#:", 1);
+        assert!(lists_decryption_key(&offline, &fpr, SENT));
+        assert!(opens(&[subkey(before, SENT + DAY, "e", "+")]));
+        // The secret part is gone, the subkey only signs, or the key is
+        // another one.
+        assert!(!opens(std::slice::from_ref(&away)));
+        assert!(!opens(&[subkey(before, 0, "s", "+")]));
+        assert!(!lists_decryption_key(&listing, &sub, SENT));
+        assert!(!lists_decryption_key("", &fpr, SENT));
+
+        // The message can be encrypted to each subkey that was in force.
+        let other = subkey(SENT - 10 * DAY, 0, "e", "+");
+        assert!(opens(&[here.clone(), other.clone()]));
+        assert!(!opens(&[away.clone(), other.clone()]));
+        for expiry in [SENT + DAY, SENT] {
+            let retired = subkey(before, expiry, "e", "#");
+            assert!(!opens(&[retired, other.clone()]), "{expiry}");
+        }
+        // It is not encrypted to one that expired before.
+        let expired = subkey(before, SENT - 30 * DAY, "e", "#");
+        assert!(opens(&[expired, other]));
+        assert!(!opens(&[subkey(before, SENT - 30 * DAY, "e", "+")]));
+
+        // Only a subkey from after the send is here, or its age is unknown:
+        // the one of the message can be deleted.
+        assert!(!opens(&[subkey(SENT + 1, 0, "e", "+")]));
+        assert!(!opens(&[subkey(0, 0, "e", "+")]));
     }
     #[test]
     fn rejects_revoked_expired_wrong_identity_and_untrusted_bindings() {

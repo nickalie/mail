@@ -109,6 +109,17 @@ fn sender_key(conn: &Connection, account_id: i64, id: i64) -> Result<Option<Stri
     })))
 }
 
+/// When message `id` was encrypted, in seconds, or some time before: the
+/// earliest of its dates.
+fn sent_at(conn: &Connection, id: i64) -> Result<i64> {
+    let sent: i64 = conn.query_row(
+        "SELECT MIN(date, COALESCE(internal_date, date)) FROM messages WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(sent / 1000)
+}
+
 /// The messages with a `raw_path` that can name a copy, with that path. Only
 /// those of `account_id`, when given.
 fn references(conn: &Connection, account_id: Option<i64>) -> Result<Vec<(i64, String)>> {
@@ -326,15 +337,15 @@ impl Core {
                         return Ok(None);
                     }
                     let key = sender_key(conn, account_id, id)?;
-                    Ok(Some((key, cached_files(conn, id)?)))
+                    Ok(Some((key, sent_at(conn, id)?, cached_files(conn, id)?)))
                 })
                 .await?;
-            let Some((key, files)) = sent else {
+            let Some((key, sent_at, files)) = sent else {
                 all = false;
                 continue;
             };
             if let Some(key) = key
-                && !gpg.can_decrypt(&key).await
+                && !gpg.can_decrypt(&key, sent_at).await
             {
                 tracing::info!(
                     id,
