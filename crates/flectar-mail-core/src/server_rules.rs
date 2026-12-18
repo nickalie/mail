@@ -727,10 +727,7 @@ async fn put_remote(
                     .read(move |conn| gmail::wanted(conn, account_id))
                     .await?;
                 let mut filters = if mirror.allowed {
-                    Some(gmail::Filters::new(crate::sync::gmail::Filters::new(
-                        ctx.clone(),
-                        config.clone(),
-                    )?))
+                    Some(gmail::Filters::new(crate::rule_sync::filters(ctx, config)?))
                 } else {
                     None
                 };
@@ -766,8 +763,9 @@ async fn put_remote(
 
 /// Keeps whether the provider refused the app right after the user allowed
 /// it, and whether the app may change account `account_id`'s settings.
-/// None keeps the permission as it is.
-async fn set_refused(
+/// None keeps the permission as it is. While the user has the sync of
+/// rules off, the app may not: a switch-on asks again.
+pub(crate) async fn set_refused(
     ctx: &SyncCtx,
     account_id: i64,
     refused: bool,
@@ -776,11 +774,12 @@ async fn set_refused(
     ctx.db
         .write(move |conn| {
             let mirror = repo::server_rules::mirror(conn, account_id)?;
+            let off = crate::rule_sync::state::is_off(conn, account_id)?;
             repo::server_rules::set_mirror(
                 conn,
                 account_id,
                 &Mirror {
-                    allowed: allowed.unwrap_or(mirror.allowed),
+                    allowed: allowed.unwrap_or(mirror.allowed) && !off,
                     refused,
                     ..mirror
                 },

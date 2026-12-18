@@ -130,12 +130,34 @@ impl Core {
             let account_id = config.id;
             if !on {
                 // A pass that started before the switch-off ends first. It
-                // can write the state again, so the stop runs again.
+                // can write the state again, so the stop runs again, but
+                // only while the switch is still off.
                 let writer = writer(account_id);
                 let _writing = writer.lock().await;
-                if let Err(error) = ctx.db.write(move |conn| stop(conn, account_id)).await {
-                    tracing::warn!(account_id, %error, "rules sync switch: the account failed");
-                    continue;
+                let stopped = ctx
+                    .db
+                    .write(move |conn| {
+                        let tx = conn.transaction()?;
+                        let settings = repo::settings::get(&tx)?;
+                        let off = match provider {
+                            SyncProvider::Gmail => !settings.rules_sync_gmail,
+                            SyncProvider::Outlook => !settings.rules_sync_outlook,
+                        };
+                        if off {
+                            stop(&tx, account_id)?;
+                        }
+                        tx.commit()?;
+                        Ok(off)
+                    })
+                    .await;
+                match stopped {
+                    Ok(true) => {}
+                    // The user turned the switch on again: that call owns the accounts now.
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(account_id, %error, "rules sync switch: the account failed");
+                        continue;
+                    }
                 }
             }
             // Off, this is the push without the permission: it reads only

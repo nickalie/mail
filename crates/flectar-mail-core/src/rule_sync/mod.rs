@@ -369,7 +369,10 @@ pub(crate) static TEST_GRAPH: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 /// The filters of Gmail account `config`.
-fn filters(ctx: &SyncCtx, config: &AccountConfig) -> Result<crate::sync::gmail::Filters> {
+pub(crate) fn filters(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+) -> Result<crate::sync::gmail::Filters> {
     #[cfg(test)]
     if let Some(origin) = TEST_GMAIL
         .lock()

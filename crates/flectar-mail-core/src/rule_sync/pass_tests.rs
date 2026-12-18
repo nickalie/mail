@@ -1982,7 +1982,7 @@ async fn the_gmail_switch_off_calls_nothing_and_keeps_the_rules() {
     // Also when a permission comes after the switch-off.
     let late = Mirror {
         allowed: true,
-        ..mirror.clone()
+        ..mirror
     };
     core.db
         .write(move |conn| repo::server_rules::set_mirror(conn, 1, &late))
@@ -1991,10 +1991,17 @@ async fn the_gmail_switch_off_calls_nothing_and_keeps_the_rules() {
     assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
     assert_eq!(gmail.count(), calls);
     assert_eq!(gmail.filters(), filters);
-    core.db
-        .write(move |conn| repo::server_rules::set_mirror(conn, 1, &mirror))
+    // A consent that ends after the switch-off does not keep the
+    // permission, so the switch-on asks again.
+    crate::server_rules::set_refused(&core.sync_ctx(), 1, false, Some(true))
         .await
         .unwrap();
+    let allowed = core
+        .db
+        .read(|conn| Ok(repo::server_rules::mirror(conn, 1)?.allowed))
+        .await
+        .unwrap();
+    assert!(!allowed);
     // Without the mark, the push would ask to put the size rule there.
     core.db
         .write(|conn| state::set_off(conn, 1, false))
