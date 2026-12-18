@@ -25,6 +25,12 @@ const FAILS_DELETE: u8 = 3;
 const RACES: u8 = 4;
 /// It refuses the next filter, as one that it can't keep.
 const REFUSES: u8 = 5;
+/// It holds the next list, as `HELD`, until the test sets another mode.
+const HOLDS_LIST: u8 = 6;
+/// It holds the next new filter in the same way.
+const HOLDS_CREATE: u8 = 7;
+/// It holds a request now.
+const HELD: u8 = 8;
 
 /// A Gmail stand-in.
 struct Gmail {
@@ -41,6 +47,16 @@ impl Gmail {
         let (kept, answer_mode) = (Arc::clone(&filters), Arc::clone(&mode));
         let made = AtomicUsize::new(0);
         let (origin, requests) = server(move |(method, target, body)| {
+            let held = match method.as_str() {
+                "GET" => HOLDS_LIST,
+                _ => HOLDS_CREATE,
+            };
+            if answer_mode.load(Ordering::SeqCst) == held {
+                answer_mode.store(HELD, Ordering::SeqCst);
+                while answer_mode.load(Ordering::SeqCst) == HELD {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             let mut filters = kept.lock().unwrap();
             let path = "/gmail/v1/users/me/settings/filters";
             let mode = answer_mode.load(Ordering::SeqCst);
@@ -1999,6 +2015,82 @@ async fn the_gmail_switch_off_calls_nothing_and_keeps_the_rules() {
     assert_eq!(checked[0].state, ServerRulesState::Allow);
     assert_eq!(gmail.count(), calls);
     assert!(rules(&core).await.iter().any(|rule| rule.id == big.id));
+}
+
+/// Runs a pass, and turns the switch off while Gmail holds a request of it,
+/// as `mode` tells. Gives what the pass found.
+async fn off_during_a_pass(core: &Core, gmail: &Gmail, mode: u8) -> ServerRules {
+    gmail.set(mode);
+    let (passed, off) = tokio::join!(sync(core), async {
+        until("the request", || gmail.mode.load(Ordering::SeqCst) == HELD).await;
+        tokio::join!(core.set_rules_sync(SyncProvider::Gmail, false), async {
+            while core.rules_sync_switches().await.unwrap().gmail {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            gmail.set(WORKS);
+        })
+        .0
+    });
+    off.unwrap();
+    passed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_off_during_the_list_stops_the_pass() {
+    // U7: the pass that waits for the list does not become a first merge.
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let (core, a, _) = merged(&directory, &gmail).await;
+    // An edit, a delete and a new filter that no pass saw yet.
+    let before = rules(&core).await;
+    let edited = MailRule {
+        conditions: vec![from("updates.example")],
+        ..a
+    };
+    let gone = before[2].id;
+    core.db
+        .write(move |conn| {
+            repo::rules::save(conn, &edited, now_ms())?;
+            repo::rules::delete(conn, gone)
+        })
+        .await
+        .unwrap();
+    gmail.add(filter(
+        "new",
+        json!({ "subject": "Receipt" }),
+        json!({ "removeLabelIds": ["UNREAD"] }),
+    ));
+    let (filters, before, logged) = (gmail.filters(), rules(&core).await, log(&core).await);
+    let passed = off_during_a_pass(&core, &gmail, HOLDS_LIST).await;
+    assert_eq!(passed.state, ServerRulesState::Runs);
+    assert_eq!(gmail.filters(), filters);
+    assert_eq!(rules(&core).await, before);
+    assert_eq!(log(&core).await, logged);
+    assert_eq!(state(&core).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_off_during_a_write_stops_the_writes_after_it() {
+    // U7: Gmail gets the write that was on its way, and no other. The pass
+    // does not put its state back.
+    let directory = tempfile::tempdir().unwrap();
+    let gmail = Gmail::start().await;
+    let core = core(&directory, &gmail, true).await;
+    let (a, b) = a_and_b();
+    put(&core, a).await;
+    put(&core, b).await;
+    off_during_a_pass(&core, &gmail, HOLDS_CREATE).await;
+    assert_eq!(gmail.filters().len(), 1);
+    assert_eq!(rules(&core).await.len(), 2);
+    assert_eq!(state(&core).await, None);
+    let calls = gmail.count();
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
+        .await
+        .unwrap();
+    assert_eq!(checked[0].state, ServerRulesState::Allow);
+    assert_eq!(gmail.count(), calls);
+    assert_eq!(state(&core).await, None);
 }
 
 #[tokio::test]

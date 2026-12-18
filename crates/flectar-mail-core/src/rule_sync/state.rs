@@ -200,6 +200,16 @@ pub fn write(conn: &Connection, account_id: i64, state: &State) -> Result<()> {
     Ok(())
 }
 
+/// Keeps `state` as account `account_id`'s, in place of the one there. False,
+/// and keeps nothing, when there is none: the sync stopped since.
+pub fn replace(conn: &Connection, account_id: i64, state: &State) -> Result<bool> {
+    let replaced = conn.execute(
+        "UPDATE app_settings SET value = ?2 WHERE key = ?1",
+        params![key(account_id), serde_json::to_string(state)?],
+    )?;
+    Ok(replaced > 0)
+}
+
 /// Forgets account `account_id`'s state, as when the account goes or its
 /// sync stops.
 pub fn delete(conn: &Connection, account_id: i64) -> Result<()> {

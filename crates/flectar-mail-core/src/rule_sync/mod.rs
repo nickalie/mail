@@ -457,11 +457,12 @@ async fn stored(ctx: &SyncCtx, account_id: i64, state: ServerRulesState) -> Resu
     Ok(checked)
 }
 
-/// Keeps `state` as account `account_id`'s.
-async fn save(ctx: &SyncCtx, account_id: i64, state: &State) -> Result<()> {
+/// Keeps `state` as account `account_id`'s. False when the sync stopped
+/// since the plan of the pass: the pass then writes nothing more.
+async fn save(ctx: &SyncCtx, account_id: i64, state: &State) -> Result<bool> {
     let state = state.clone();
     ctx.db
-        .write(move |conn| state::write(conn, account_id, &state))
+        .write(move |conn| state::replace(conn, account_id, &state))
         .await
 }
 
@@ -520,7 +521,9 @@ async fn outlook_context(
     })
 }
 
-/// One pass of the sync of account `config`'s rules with `server`.
+/// One pass of the sync of account `config`'s rules with `server`. A
+/// switch-off does not wait for the pass: it takes the permission and the
+/// state, and the pass stops when it finds one of them gone.
 async fn pass(ctx: &SyncCtx, config: &AccountConfig, server: Server<'_>) -> Result<ServerRules> {
     let account_id = config.id;
     let listed = server.list().await?;
@@ -530,7 +533,7 @@ async fn pass(ctx: &SyncCtx, config: &AccountConfig, server: Server<'_>) -> Resu
         Server::Outlook(graph) => Some(outlook_context(ctx, graph, account_id, &listed).await?),
     };
     let email = config.email.clone();
-    let (plan, side) = ctx
+    let planned = ctx
         .db
         .write(move |conn| {
             let side = match outlook {
@@ -538,12 +541,18 @@ async fn pass(ctx: &SyncCtx, config: &AccountConfig, server: Server<'_>) -> Resu
                 None => Side::Gmail(gmail::Context::load(conn, account_id)?),
             };
             let tx = conn.transaction()?;
+            if !repo::server_rules::allowed(&tx, account_id)? {
+                return Ok(None);
+            }
             let plan = merge::plan(&tx, &side, account_id, &email, &listed, now_ms())?;
             state::write(&tx, account_id, &plan.state)?;
             tx.commit()?;
-            Ok((plan, side))
+            Ok(Some((plan, side)))
         })
         .await?;
+    let Some((plan, side)) = planned else {
+        return stored(ctx, account_id, ServerRulesState::Runs).await;
+    };
     if plan.changed || plan.first {
         ctx.bus.emit(CoreEvent::MailRulesChanged);
     }
@@ -560,11 +569,14 @@ async fn pass(ctx: &SyncCtx, config: &AccountConfig, server: Server<'_>) -> Resu
     )
     .await;
     // What a write cut short did is in the state, which the next pass reads.
-    save(ctx, account_id, &state).await?;
+    let synced = save(ctx, account_id, &state).await?;
     // Settings shows the links, the read-only filters and the log too. A
     // pass can change them while the rules run where they did, and also when
     // a write fails.
     ctx.bus.emit(CoreEvent::ServerRulesChanged { account_id });
+    if !synced {
+        return stored(ctx, account_id, ServerRulesState::Runs).await;
+    }
     written?;
     let checked = ctx
         .db
@@ -575,8 +587,9 @@ async fn pass(ctx: &SyncCtx, config: &AccountConfig, server: Server<'_>) -> Resu
 }
 
 /// Carries out `writes` on `server`, at most [`MOST_WRITES`], and keeps in
-/// `state` what each did, as it goes. A rule whose item the server refuses
-/// goes in `here`.
+/// `state` what each did before the next one. Stops when the sync stopped. A
+/// rule whose item the server refuses goes in `here`. The caller keeps the
+/// last `state`.
 async fn write(
     ctx: &SyncCtx,
     account_id: i64,
@@ -588,6 +601,9 @@ async fn write(
 ) -> Result<()> {
     let mut done = 0;
     for write in writes {
+        if !save(ctx, account_id, state).await? {
+            break;
+        }
         match write {
             Write::Delete(id) => {
                 if done >= MOST_WRITES {
@@ -663,7 +679,9 @@ async fn write(
                 // Should the answer get lost, the next pass knows what this
                 // made.
                 state.pending = Some(merge::pending(side, rule_id, &item, &digest, origin));
-                save(ctx, account_id, state).await?;
+                if !save(ctx, account_id, state).await? {
+                    break;
+                }
                 // An error keeps `pending`, which the next pass reads.
                 let made = server.create(state, rule_id, &item, &form).await?;
                 state.pending = None;
@@ -674,7 +692,6 @@ async fn write(
                         if side.edits_in_place() && !state.refused.contains(&rule_id) {
                             state.refused.push(rule_id);
                         }
-                        save(ctx, account_id, state).await?;
                         continue;
                     }
                 };
@@ -709,14 +726,15 @@ async fn write(
                 };
                 if let Some(old) = replaced {
                     state.doomed.push(old.clone());
-                    save(ctx, account_id, state).await?;
+                    if !save(ctx, account_id, state).await? {
+                        break;
+                    }
                     if !matches!(server.delete(&old).await?, Updated::Refused) {
                         state.doomed.retain(|doomed| *doomed != old);
                     }
                 }
             }
         }
-        save(ctx, account_id, state).await?;
     }
     Ok(())
 }

@@ -114,8 +114,8 @@ impl Core {
                 let configs = covered(&tx, provider)?;
                 for config in &configs {
                     // A switch-on after a switch-off starts again from the
-                    // stop: a pass or a consent that ended while the switch
-                    // was off keeps no state and no permission.
+                    // stop: a consent that ended while the switch was off
+                    // gives no permission.
                     if !on || state::is_off(&tx, config.id)? {
                         stop(&tx, config.id)?;
                     }

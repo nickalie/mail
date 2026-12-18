@@ -1360,7 +1360,7 @@ change through MCP sync too.
 - **Delete.** A delete on one side deletes the rule or filter on the other side.
 - **Conflict.** When both sides change one rule, the newest change wins.
   "Changes from Gmail and Outlook", below the rules, shows the other change,
-  with **Undo** for a week.
+  with **Undo** for a week. It lists only the newest 20 changes.
 - **Filters that rules cannot express.** A filter that forwards mail, for
   example, shows as a locked row. It keeps running on the server, and only
   Gmail or Outlook can change it. **Details** tells what it does.
@@ -1389,8 +1389,8 @@ Know these limits before you turn a switch on:
   and Stop here. Only the categories of Show in stay on the device.
 - **No change time.** Gmail and Outlook do not tell when an item changed. Thus
   "newest" is the time when a device saw the change. An edit made while a
-  device was offline can win against a later edit. The other edit stays in the
-  log, with Undo.
+  device was offline can win against a later edit. The other edit goes to
+  the same list, with Undo.
 
 When you turn a switch off, the sync stops with no call to the server. The rules
 stay on this device, and the filters or Outlook rules stay on the server, as
@@ -1691,7 +1691,9 @@ or that moves mail to a folder it can't see or one other people may share. The
 archive, Trash and Spam stay open to a rule. An agent leaves a rule for every
 account alone while an account is hidden from it. Such a rule keeps its place in
 the order, and no other rule moves past it. Your own Gmail filters and Outlook
-rules stay as they are. When a mail server needs your decision before it runs
+rules stay as they are while the sync with Gmail and Outlook is off. With it on,
+they are rules in the list, and a change that an agent makes to them goes to the
+server too. When a mail server needs your decision before it runs
 the rules, only you can give it, in Settings → Rules.
 
 With Ask to send on, an agent can ask to send a draft. It opens in a window of
