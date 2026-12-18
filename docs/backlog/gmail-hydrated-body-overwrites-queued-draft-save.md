@@ -15,7 +15,16 @@ waits. Then `store_hydrated_body(M1)` writes the old Gmail body over the new loc
 body. The edit is lost here and on Gmail. `prefetch.rs` and `hydrate_now` use the same path. The base had the same
 window.
 
-To correct it, return no threads from `store_hydrated_body` when `has_pending_remote_creation` is true for the
-message, as `store_resources` does. Add a test with the held read of the Gmail stub (`Gmail::held`).
+The same write also clears the paperclip. `store_body` sets `messages.has_attachments` from the downloaded parts only.
+If the save that waits added the first file of the draft, the flag becomes 0. `store_resources` keeps the flag of a
+message with a cached body, thus a sync of metadata does not correct it. The draft keeps its file, but the list shows no
+paperclip and `has:attachment` does not find the draft. The next save or the next full read corrects the flag. Since
+the merge of upstream pull request 989, the lists and the search read only this flag. Before, the fork also looked in
+`draft_attachments`.
+
+To correct both, return no threads from `store_hydrated_body` when `has_pending_remote_creation` is true for the
+message, as `store_resources` does. Add a test with the held read of the Gmail stub (`Gmail::held`). The
+test must attach a file in the save that waits, and expect the new body, the paperclip and a result of
+`has:attachment`.
 
 This is from a read of the code only. No test confirms it.
