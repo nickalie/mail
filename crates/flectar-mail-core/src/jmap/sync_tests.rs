@@ -5054,6 +5054,58 @@ async fn new_mail_only_in_a_left_out_folder_waits_until_it_is_opened() {
     mock.task.abort();
 }
 
+/// A folder synced again gets the mail that it missed, also from a worker
+/// that starts after the change, and after a pass that failed.
+#[tokio::test]
+async fn a_folder_synced_again_catches_up_after_a_restart() {
+    let (_dir, ctx, mut config) = fixture().await;
+    leave_out_lists(&ctx, &mut config).await;
+    ctx.db
+        .write(|conn| {
+            conn.execute_batch(
+                "INSERT INTO jmap_sync_state (account_id, email_state) VALUES (1, 'state-0');
+                 UPDATE folders SET backfill_done = 1;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let fail = Arc::new(AtomicBool::new(true));
+    let mock = MockJmap {
+        emails: vec![in_mailboxes(email("only-lists", "t1"), &["lists-remote"])],
+        changes: Some(json!({"created": [], "updated": [], "destroyed": []})),
+        fail_on: Some(("only-lists", fail.clone())),
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    // Each pass starts with no folder in memory, as a new worker does.
+    let pass = async |config: &AccountConfig| {
+        run_sync(&ctx, config, &mock.connected).await?;
+        check_folders(&ctx, config, &mock.connected, &FolderChecks::default()).await
+    };
+    // Left out, the folder isn't asked for.
+    pass(&config).await.unwrap();
+    assert!(mock.calls("Email/query").is_empty());
+
+    config.settings.unsynced_folders.clear();
+    ctx.db
+        .write(|conn| repo::folders::reopen_backfill(conn, 10))
+        .await
+        .unwrap();
+    assert!(pass(&config).await.is_err());
+    assert!(stored_mail(&ctx).await.is_empty());
+    fail.store(false, Ordering::SeqCst);
+    pass(&config).await.unwrap();
+    assert_eq!(stored_mail(&ctx).await, ["only-lists"]);
+
+    // It caught up, so the next pass only follows the changes.
+    let queries = mock.calls("Email/query").len();
+    pass(&config).await.unwrap();
+    assert_eq!(mock.calls("Email/query").len(), queries);
+    mock.task.abort();
+}
+
 #[tokio::test]
 async fn a_full_sync_leaves_left_out_folders_out_and_keeps_their_mail() {
     let (_dir, ctx, mut config) = fixture().await;

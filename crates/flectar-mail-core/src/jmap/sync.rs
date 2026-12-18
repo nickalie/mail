@@ -225,35 +225,7 @@ async fn actor(
         }
         // The account's settings as they are now. A change that woke the
         // worker is marked seen already, so `has_changed` can't tell of it.
-        let before = std::mem::replace(&mut config.settings, settings.borrow_and_update().clone());
-        // A folder synced again catches up on the mail it missed (#253).
-        let resynced = before
-            .unsynced_folders
-            .difference(&config.settings.unsynced_folders)
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        if !resynced.is_empty() {
-            let account_id = config.id;
-            match ctx
-                .db
-                .read(move |conn| {
-                    Ok(repo::folders::list(conn, Some(account_id))?
-                        .into_iter()
-                        .filter(|folder| resynced.contains(&folder.path))
-                        .map(|folder| folder.id)
-                        .collect::<Vec<_>>())
-                })
-                .await
-            {
-                Ok(ids) => folder_checks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend(ids),
-                Err(error) => {
-                    tracing::warn!(account_id, %error, "JMAP: a folder synced again couldn't be found")
-                }
-            }
-        }
+        config.settings = settings.borrow_and_update().clone();
         let reused = session.take();
         let outcome = async {
             let connected = match reused {
@@ -289,22 +261,7 @@ async fn actor(
             set_state(&ctx, config.id, "syncing").await;
             sync_mailboxes(&ctx, config.id, &connected).await?;
             sync_emails(&ctx, &config, &connected, live_since).await?;
-            // Folders left out that were opened, or synced again, since the
-            // last pass (#253). A pass that fails checks them in the next.
-            let checks = std::mem::take(
-                &mut *folder_checks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            if !checks.is_empty()
-                && let Err(error) = check_left_out(&ctx, &config, &connected, &checks).await
-            {
-                folder_checks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend(checks);
-                return Err(error);
-            }
+            check_folders(&ctx, &config, &connected, &folder_checks).await?;
             caught_up(&ctx, config.id, started).await;
             crate::sync::engine::settle_waiting_rules(&ctx, config.id).await;
             execute_actions(&ctx, &config, &connected).await?;
@@ -1508,6 +1465,70 @@ async fn without_left_out_mail(
         .into_iter()
         .filter(|id| here.contains(id) || wanted.contains(id))
         .collect())
+}
+
+/// Checks the folders left out that were opened since the last pass, which
+/// `opened` holds, and catches up those synced again (#253). The store keeps
+/// which ones must catch up, so a restart doesn't lose them. A pass that fails
+/// leaves both to the next.
+async fn check_folders(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    c: &ConnectedClient,
+    opened: &FolderChecks,
+) -> Result<()> {
+    let account_id = config.id;
+    let unsynced = config.settings.unsynced_folders.clone();
+    let resynced = ctx
+        .db
+        .read(move |conn| {
+            Ok(repo::folders::list(conn, Some(account_id))?
+                .into_iter()
+                .filter(|folder| {
+                    folder.jmap_id.is_some()
+                        && !folder.backfill_done
+                        && repo::folders::syncs(folder, &unsynced)
+                })
+                .map(|folder| folder.id)
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    let asked = std::mem::take(
+        &mut *opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let checks = asked
+        .iter()
+        .chain(&resynced)
+        .copied()
+        .collect::<HashSet<_>>();
+    if checks.is_empty() {
+        return Ok(());
+    }
+    if let Err(error) = check_left_out(ctx, config, c, &checks).await {
+        opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(asked);
+        return Err(error);
+    }
+    if resynced.is_empty() {
+        return Ok(());
+    }
+    ctx.db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            for folder_id in resynced {
+                tx.execute(
+                    "UPDATE folders SET backfill_done = 1 WHERE id = ?1",
+                    params![folder_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
 }
 
 /// Checks the folders in `checks` that this device leaves out of its sync,
