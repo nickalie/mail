@@ -3375,6 +3375,72 @@ async fn history_backfill_goes_on_past_a_refused_folder() {
     assert_eq!(sign_ins, 1, "{commands:?}");
 }
 
+/// A history worker whose copy of the settings is older than the store uses
+/// the stored mail history. Its step then completes the folder, and the worker
+/// doesn't search the folder again and again.
+#[tokio::test]
+async fn history_backfill_uses_the_stored_mail_history() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let server = serve(listener, commands.clone(), |command, fields| {
+        let tag = fields[0];
+        match fields[1] {
+            "LOGIN" => format!("{tag} OK logged in\r\n"),
+            "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK capability\r\n"),
+            "SELECT" => format!(
+                "* 0 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n\
+                 * OK [UIDNEXT 10] next\r\n{tag} OK [READ-WRITE] selected\r\n"
+            ),
+            "UID" if fields[2] == "SEARCH" => format!("* SEARCH\r\n{tag} OK searched\r\n"),
+            other => panic!("unexpected command {other}: {command:?}"),
+        }
+    });
+
+    let (_dir, ctx, mut config, inbox) = deleted_mail_context(port).await;
+    let account_id = config.id;
+    ctx.db
+        .write(move |conn| repo::folders::set_backfill(conn, inbox.id, Some(10), false))
+        .await
+        .unwrap();
+    store_history(&ctx, account_id, MailHistory::ThreeMonths).await;
+    config.settings.mail_history = MailHistory::OneMonth;
+
+    let (nudge, rx) = mpsc::channel(1);
+    let (pool_tx, _pool_rx) = mpsc::channel(1);
+    let (_settings, settings_rx) = watch::channel(config.settings.clone());
+    let worker = tokio::spawn(run_history_backfill(
+        ctx.clone(),
+        config.clone(),
+        rx,
+        pool_tx,
+        settings_rx,
+    ));
+    nudge.send(()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), server)
+        .await
+        .expect("the history worker never signed out")
+        .unwrap();
+    drop(nudge);
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .expect("the history worker didn't stop")
+        .unwrap();
+
+    let commands = commands.lock().unwrap().clone();
+    let searches = commands
+        .iter()
+        .filter(|command| command.contains("UID SEARCH SINCE"))
+        .count();
+    assert_eq!(searches, 1, "{commands:?}");
+    let folder = ctx
+        .db
+        .read(move |conn| Ok(repo::folders::get(conn, inbox.id)?.unwrap()))
+        .await
+        .unwrap();
+    assert!(folder.backfill_done);
+}
+
 /// Text outside ASCII goes to the server as a literal, as quoted strings
 /// hold ASCII only (RFC 3501 section 4.3, #768). A server without LITERAL+
 /// asks for each literal, and one with it takes them without asking. Only a

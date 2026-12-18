@@ -3080,23 +3080,10 @@ async fn run_history_backfill(
         }
         while rx.try_recv().is_ok() {} // coalesce piled-up nudges
         if settings_changed {
+            // The settings write reopens every folder. A step that is in
+            // flight with the previous period doesn't mark it complete again,
+            // because it compares that period with the stored one.
             settings_rx.borrow_and_update();
-            // The settings write initially reopens every folder, but an
-            // in-flight step using the previous period may finish afterward
-            // and mark its old boundary complete. Reopen once more only after
-            // this worker has observed the new value so that widening or
-            // narrowing the period cannot be lost to that race.
-            if let Err(error) = ctx
-                .db
-                .write(move |conn| repo::folders::reopen_backfill_for_account(conn, account_id))
-                .await
-            {
-                tracing::warn!(
-                    account_id,
-                    error = %error,
-                    "could not reopen history after settings change"
-                );
-            }
         }
 
         // While the server asks to wait, or refused the account's sign-in,
@@ -3181,16 +3168,22 @@ async fn run_history_backfill(
                 let step = async {
                     imap::select(s, &folder.path).await?;
                     // Re-read: the sync actor may have advanced this folder.
+                    // The mail history comes from the store too, which a step
+                    // compares with before it marks the folder complete.
                     let fid = folder.id;
-                    let fresh = ctx
+                    let (fresh, mail_history) = ctx
                         .db
-                        .read(move |conn| repo::folders::get(conn, fid))
-                        .await?
-                        .ok_or_else(|| CoreError::NotFound("folder".into()))?;
+                        .read(move |conn| {
+                            let fresh = repo::folders::get(conn, fid)?
+                                .ok_or_else(|| CoreError::NotFound("folder".into()))?;
+                            let config = repo::accounts::get_config(conn, account_id)?
+                                .ok_or_else(|| CoreError::NotFound("account".into()))?;
+                            Ok((fresh, config.settings.mail_history))
+                        })
+                        .await?;
                     if fresh.backfill_cursor.is_none() || fresh.backfill_done {
                         return Ok::<bool, CoreError>(false);
                     }
-                    let mail_history = { settings_rx.borrow().mail_history };
                     match mail_history {
                         crate::models::MailHistory::All => {
                             extend_history(&ctx, &config, s, &fresh).await?;
