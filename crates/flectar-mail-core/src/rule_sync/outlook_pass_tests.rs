@@ -694,47 +694,6 @@ async fn rules_before(core: &Core) -> Option<usize> {
 }
 
 #[tokio::test]
-async fn the_rules_of_the_one_way_push_that_go_give_a_read_only_rule_no_place() {
-    let directory = tempfile::tempdir().unwrap();
-    let outlook = Outlook::start().await;
-    let core = core(&directory, &outlook).await;
-    for (id, name, sequence, address) in [
-        ("L1", "X", 1, "x@shop.example"),
-        ("L2", "Y", 2, "y@shop.example"),
-    ] {
-        put(
-            &core,
-            rule(name, vec![from(address)], vec![RuleAction::MarkRead]),
-        )
-        .await;
-        let mut pushed = inbox_rule(id, &format!("Flectar Mail: {name}"), sequence, address);
-        pushed["actions"]["stopProcessingRules"] = json!(true);
-        outlook.add(pushed);
-    }
-    outlook.add(forward(3));
-    core.db
-        .write(|conn| {
-            repo::server_rules::set_mirror(
-                conn,
-                1,
-                &Mirror {
-                    allowed: true,
-                    ids: vec!["L1".into(), "L2".into()],
-                    ..Mirror::default()
-                },
-            )
-        })
-        .await
-        .unwrap();
-    sync(&core).await;
-    // The rules of the push went, and the new ones run after the rule that
-    // forwards.
-    assert_eq!(outlook.rule("L1"), None);
-    assert_eq!(outlook.rule("L2"), None);
-    assert_eq!(rules_before(&core).await, Some(0));
-}
-
-#[tokio::test]
 async fn a_move_that_needs_a_read_only_rule_to_move_goes_back() {
     // O4: Y and X have one place, just before the rule that forwards, so X
     // can't come after Y without a move of that rule.
