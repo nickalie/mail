@@ -622,21 +622,21 @@ async fn the_mail_history_skips_old_mail_without_retrieving_it() {
     assert_eq!(fixture.inbox().await, ["New", "Old"]);
 }
 
-/// The first session after a change of the mail history gets the older mail,
-/// also when the worker starts it before it sees that the settings changed.
+/// A session gets the mail of the stored mail history, also when the settings
+/// sent to the worker are older.
 #[tokio::test]
-async fn a_session_uses_the_settings_as_they_are_when_it_starts() {
+async fn a_session_uses_the_stored_mail_history() {
     let mut fixture = fixture(vec![
         message("old", "Old", "Mon, 06 Jan 2020 10:00:00 +0000"),
         recent("new", "New"),
     ])
     .await;
+    // The store has the whole history (see `fixture`).
     fixture.config.settings.mail_history = MailHistory::OneMonth;
     let (_commands, commands) = mpsc::channel(1);
     let (_reads, reads) = mpsc::channel(1);
     let (_restores, restores) = mpsc::channel(1);
-    let (settings, settings_rx) = watch::channel(fixture.config.settings.clone());
-    settings.send_modify(|settings| settings.mail_history = MailHistory::All);
+    let (_settings, settings_rx) = watch::channel(fixture.config.settings.clone());
     let mut events = fixture.ctx.bus.subscribe();
     let worker = tokio::spawn(run(
         fixture.ctx.clone(),
