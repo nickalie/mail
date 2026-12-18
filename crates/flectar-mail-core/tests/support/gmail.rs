@@ -85,6 +85,8 @@ pub struct Gmail {
     /// The same as `held`, but for a read in the metadata format, as a pass
     /// of the history reads a thread that changed.
     pub held_metadata: Option<Held>,
+    /// The address of the account, when it is not `me@gmail.example`.
+    pub address: Option<String>,
 }
 
 /// See [`Gmail::held`]. Only some tests hold a read.
@@ -95,6 +97,11 @@ pub struct Held {
 }
 
 impl Gmail {
+    /// The address of the account.
+    fn address(&self) -> &str {
+        self.address.as_deref().unwrap_or("me@gmail.example")
+    }
+
     /// Write draft `id`. As drafts.update does, this replaces its message with
     /// a new one. Google doesn't say whether the new message stays in Trash,
     /// so here it does.
@@ -291,11 +298,11 @@ impl Gmail {
             ("GET", ["labels", _]) => json!({"messagesUnread": 0}),
             ("GET", ["settings", "sendAs"]) => json!({
                 "sendAs": [
-                    {"sendAsEmail": "me@gmail.example", "isPrimary": true, "isDefault": true}
+                    {"sendAsEmail": self.address(), "isPrimary": true, "isDefault": true}
                 ]
             }),
             ("GET", ["settings", "sendAs", _]) => json!({
-                "sendAsEmail": "me@gmail.example", "isPrimary": true
+                "sendAsEmail": self.address(), "isPrimary": true
             }),
             ("GET", ["settings", "vacation"]) => json!({}),
             // As on Gmail, a query for a Message-ID gives only its messages.
