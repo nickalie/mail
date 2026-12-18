@@ -2561,6 +2561,55 @@ async fn a_history_changed_during_a_pass_is_synced_by_the_next_one() {
     }
 }
 
+/// A full sync that lists mail older than its history, to match what an earlier
+/// server left here, doesn't record that mail as stored. If the history becomes
+/// longer during the pass, the next pass still gets it.
+#[tokio::test]
+async fn older_mail_a_full_sync_skips_stays_wanted_after_a_history_change() {
+    let (_dir, ctx, mut config) = fixture().await;
+    let now = chrono::Utc::now();
+    let ancient = (now - chrono::Duration::days(200)).timestamp_millis();
+    ctx.db
+        .write(move |conn| {
+            let (_, leftover) = crate::db::testutil::seed_message(
+                conn,
+                "sender@mail.example",
+                "Conversation",
+                false,
+            );
+            conn.execute(
+                "UPDATE messages SET message_id='ancient@mail.example', date=?2,
+                   internal_date=?2
+                 WHERE id=?1",
+                params![leftover, ancient],
+            )?;
+            repo::messages::await_relink(conn, 1, None)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mock = MockJmap {
+        emails: vec![
+            received(email("recent", "t1"), now - chrono::Duration::days(1)),
+            received(email("old", "t2"), now - chrono::Duration::days(60)),
+        ],
+        ..MockJmap::default()
+    }
+    .start()
+    .await;
+    // The pass has the shorter history, and the store has the longer one
+    // before the pass ends. The leftover makes the pass list the older mail.
+    config.settings.mail_history = MailHistory::OneMonth;
+    run_sync(&ctx, &config, &mock.connected).await.unwrap();
+    assert_eq!(stored_mail(&ctx).await, ["recent"]);
+    assert_eq!(saved_email_state(&ctx, 1).await.unwrap(), None);
+
+    config.settings.mail_history = MailHistory::All;
+    run_sync(&ctx, &config, &mock.connected).await.unwrap();
+    assert_eq!(stored_mail(&ctx).await, ["old", "recent"]);
+    mock.task.abort();
+}
+
 fn received(email: Value, at: chrono::DateTime<chrono::Utc>) -> Value {
     let mut email = email;
     email["receivedAt"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));

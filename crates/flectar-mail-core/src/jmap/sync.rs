@@ -1746,12 +1746,6 @@ async fn persist_emails(
                     .id()
                     .map(str::to_owned)
                     .ok_or_else(|| CoreError::Jmap("Email/get returned an object without id".into()))?;
-                if full_sync {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO jmap_full_sync_stored(account_id,email_id) VALUES(?1,?2)",
-                        params![account_id, remote_id],
-                    )?;
-                }
                 let mut folders = Vec::new();
                 for mailbox_id in email.mailbox_ids() {
                     let folder = repo::folders::by_jmap_id(&tx, account_id, mailbox_id)?
@@ -1801,6 +1795,16 @@ async fn persist_emails(
                 };
                 if existing.is_none() && insert_after.is_some_and(|after| date < after) {
                     continue;
+                }
+                // A full sync that stops midway and starts again skips only
+                // what it stored. An older Email that it skips stays wanted,
+                // because the mail history can become longer before the next
+                // pass.
+                if full_sync {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO jmap_full_sync_stored(account_id,email_id) VALUES(?1,?2)",
+                        params![account_id, remote_id],
+                    )?;
                 }
                 let remote_thread = email
                     .thread_id()
