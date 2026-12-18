@@ -12,9 +12,10 @@
 //! for the next start to find. A row in `app_settings` ends the work for the
 //! profile when no copy stays.
 //!
-//! A copy stays while it can be the only readable form of the message: Gmail
-//! does not have the message, or GnuPG does not have the secret key that
-//! decrypts it.
+//! A copy that a message refers to stays while it can be the only readable
+//! form of the message: Gmail does not have the message, or GnuPG does not
+//! have the secret key that decrypts it. A copy that no message refers to
+//! goes with no key check, unless Gmail does not have its message yet.
 
 use crate::Core;
 use crate::config::Paths;
@@ -253,8 +254,9 @@ impl Core {
     }
 
     /// Remove the old plaintext copies of protected Gmail messages, unless the
-    /// profile has none left. A copy that can be the only readable form of its
-    /// message stays for a later start.
+    /// profile has none left. A copy that a message refers to and that can be
+    /// the only readable form of that message stays for a later start. A copy
+    /// that no message refers to has no key check.
     pub async fn remove_gmail_sent_copies(&self) -> Result<()> {
         self.remove_gmail_sent_copies_with(&Gpg::default()).await
     }

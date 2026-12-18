@@ -422,20 +422,24 @@ struct Listed {
     claims: bool,
 }
 
-/// Whether a `--with-colons` listing of secret keys has the key or a subkey of
-/// `key` that encrypts, with its secret part and not only a note that it is
-/// elsewhere (`#`).
+/// Whether a `--with-colons` listing of secret keys has `key` with each of its
+/// keys and subkeys that encrypt, and at least one. Each must have its secret
+/// part and not only a note that it is elsewhere (`#`). The message can be
+/// encrypted to an older subkey, and the listing does not tell which one.
 fn lists_decryption_key(listing: &str, key: &str) -> bool {
     let mut primary = false;
     let mut exact = false;
-    let mut decrypts = false;
+    let mut encrypts = false;
+    let mut all_here = true;
     for line in listing.lines() {
         let fields: Vec<_> = line.split(':').collect();
         match fields[0] {
             kind @ ("sec" | "ssb") => {
                 primary = kind == "sec";
-                decrypts |= fields.get(11).is_some_and(|value| value.contains('e'))
-                    && fields.get(14).is_none_or(|value| *value != "#");
+                if fields.get(11).is_some_and(|value| value.contains('e')) {
+                    encrypts = true;
+                    all_here &= fields.get(14).is_none_or(|value| *value != "#");
+                }
             }
             "fpr" if primary => {
                 exact = fields.get(9) == Some(&key);
@@ -444,7 +448,7 @@ fn lists_decryption_key(listing: &str, key: &str) -> bool {
             _ => {}
         }
     }
-    exact && decrypts
+    exact && encrypts && all_here
 }
 
 fn read_listing(listing: &str, key: &str, email: &str, capability: char) -> Listed {
@@ -1336,6 +1340,22 @@ mod tests {
         ));
         assert!(!lists_decryption_key(&listing, &sub));
         assert!(!lists_decryption_key("", &fpr));
+        // A newer subkey is here, but not the secret part of the older one,
+        // which an old message can be encrypted to.
+        let rotated = format!(
+            "{listing}ssb:u:255:18:NEW:0:0:::::e:::+:::23:\nfpr:::::::::{}:\n",
+            "C".repeat(40)
+        );
+        assert!(lists_decryption_key(&rotated, &fpr));
+        assert!(!lists_decryption_key(
+            &rotated.replacen(":e:::+:", ":e:::#:", 1),
+            &fpr
+        ));
+        // Only signs.
+        assert!(!lists_decryption_key(
+            &listing.replace(":e:::+:", ":s:::+:"),
+            &fpr
+        ));
     }
     #[test]
     fn rejects_revoked_expired_wrong_identity_and_untrusted_bindings() {

@@ -321,3 +321,39 @@ async fn an_encrypted_message_keeps_its_copy_without_the_secret_key() {
         assert!(!signed.exists());
     }
 }
+
+/// The keys that [`sender_key`] gives for messages 10 and 11 of account 1,
+/// after the account gets key `key`.
+async fn sender_keys(core: &Core, key: String) -> (Option<String>, Option<String>) {
+    core.db
+        .write(move |conn| {
+            let mut account = repo::accounts::get_config(conn, 1)?.unwrap();
+            account.settings.security.signing_fingerprint = key;
+            repo::accounts::set_settings(conn, 1, &account.settings)?;
+            Ok((sender_key(conn, 1, 10)?, sender_key(conn, 1, 11)?))
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_key_check_uses_the_key_of_the_send_before_the_key_of_the_account() {
+    let (_dir, core) = start().await;
+    let (sent_key, account_key) = ("A".repeat(40), "B".repeat(40));
+    for (id, encrypts) in [(10, true), (11, false)] {
+        let copy = mail_file(&core, 1, &format!("gmail-sent-{id}.eml"));
+        sent(&core, 1, id, &copy, encrypts).await;
+    }
+    // The account changed its key after the sends. Message 11 was only signed.
+    assert_eq!(
+        sender_keys(&core, account_key.clone()).await,
+        (Some(sent_key), None)
+    );
+    // The app forgot the sends: the key of the account is all that is left.
+    run_sql(&core, "DELETE FROM pending_actions").await;
+    let account_key = Some(account_key);
+    assert_eq!(
+        sender_keys(&core, account_key.clone().unwrap()).await,
+        (account_key.clone(), account_key)
+    );
+}
