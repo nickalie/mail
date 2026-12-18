@@ -1319,12 +1319,13 @@ can do what each one asks just as Flectar Mail does. A rule that looks for a
 pattern or for attachments stays in the app, and so do the rules after it,
 since the server sorts mail first.
 
-Gmail and Outlook keep filters and inbox rules of their own. While the sync
-below is off, and was never on for the account on this device, and once you
-allow it in Settings → Rules, Flectar Mail adds one
-there for each rule the server runs just as the app does, and never changes or
-deletes yours. Google and Microsoft document only some of their conditions
-precisely, so Gmail runs rules on the size of a message, and Outlook runs rules on a whole sender address, or a whole
+Gmail and Outlook keep filters and inbox rules of their own. Once you allow it
+in Settings → Rules, Flectar Mail adds one there for each rule the server runs
+just as the app does, and never changes or deletes yours. The sync below
+replaces this while it is on, and stops it for each account that it covered
+when you turn it off. Google and Microsoft document only some of their
+conditions precisely, so Gmail runs rules on the size of a message, and Outlook
+runs rules on a whole sender address, or a whole
 address in To or Cc, with one such condition or several of which any will do.
 Outlook runs them after your own rules, in Flectar Mail's order, each named
 "Flectar Mail:" and the rule's name. Microsoft also asks to let Flectar Mail
@@ -1393,8 +1394,8 @@ Know these limits before you turn a switch on:
 
 When you turn a switch off, the sync stops with no call to the server. The rules
 stay on this device, and the filters or Outlook rules stay on the server, as
-they are. Flectar Mail does not put copies of the rules on the server one way.
-To sync again, turn the switch on and allow it again.
+they are. For these accounts, Flectar Mail does not put copies of the rules on
+the server one way. To sync again, turn the switch on and allow it again.
 
 A device with the switch off can show that its rules on the server "were
 changed elsewhere", because another device syncs them. The notice then tells

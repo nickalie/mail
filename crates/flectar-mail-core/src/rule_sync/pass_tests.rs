@@ -1991,23 +1991,12 @@ async fn the_gmail_switch_off_calls_nothing_and_keeps_the_rules() {
     assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
     assert_eq!(gmail.count(), calls);
     assert_eq!(gmail.filters(), filters);
-    // A consent that ends after the switch-off does not keep the
-    // permission, so the switch-on asks again.
-    crate::server_rules::set_refused(&core.sync_ctx(), 1, false, Some(true))
+    // The switch-on drops that permission, so the user allows it again.
+    let checked = core
+        .set_rules_sync(SyncProvider::Gmail, true)
         .await
         .unwrap();
-    let allowed = core
-        .db
-        .read(|conn| Ok(repo::server_rules::mirror(conn, 1)?.allowed))
-        .await
-        .unwrap();
-    assert!(!allowed);
-    // Without the mark, the push would ask to put the size rule there.
-    core.db
-        .write(|conn| state::set_off(conn, 1, false))
-        .await
-        .unwrap();
-    assert_eq!(sync(&core).await.state, ServerRulesState::Allow);
+    assert_eq!(checked[0].state, ServerRulesState::Allow);
     assert_eq!(gmail.count(), calls);
     assert!(rules(&core).await.iter().any(|rule| rule.id == big.id));
 }

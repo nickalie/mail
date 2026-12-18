@@ -14,7 +14,7 @@ use crate::db::repo;
 use crate::db::repo::server_rules::Mirror;
 use crate::error::Result;
 use crate::models::{AccountConfig, ServerRules};
-use crate::server_rules::{Backend, backend, mirror_now, writer};
+use crate::server_rules::{Backend, backend, mirror_now};
 use rusqlite::Connection;
 
 /// The switches, as Settings → Rules shows them.
@@ -113,10 +113,14 @@ impl Core {
                 repo::settings::set(&tx, &settings)?;
                 let configs = covered(&tx, provider)?;
                 for config in &configs {
+                    // A switch-on after a switch-off starts again from the
+                    // stop: a pass or a consent that ended while the switch
+                    // was off keeps no state and no permission.
+                    if !on || state::is_off(&tx, config.id)? {
+                        stop(&tx, config.id)?;
+                    }
                     if on {
                         state::set_off(&tx, config.id, false)?;
-                    } else {
-                        stop(&tx, config.id)?;
                     }
                 }
                 tx.commit()?;
@@ -128,40 +132,8 @@ impl Core {
         let mut checked = Vec::new();
         for config in configs {
             let account_id = config.id;
-            if !on {
-                // A pass that started before the switch-off ends first. It
-                // can write the state again, so the stop runs again, but
-                // only while the switch is still off.
-                let writer = writer(account_id);
-                let _writing = writer.lock().await;
-                let stopped = ctx
-                    .db
-                    .write(move |conn| {
-                        let tx = conn.transaction()?;
-                        let settings = repo::settings::get(&tx)?;
-                        let off = match provider {
-                            SyncProvider::Gmail => !settings.rules_sync_gmail,
-                            SyncProvider::Outlook => !settings.rules_sync_outlook,
-                        };
-                        if off {
-                            stop(&tx, account_id)?;
-                        }
-                        tx.commit()?;
-                        Ok(off)
-                    })
-                    .await;
-                match stopped {
-                    Ok(true) => {}
-                    // The user turned the switch on again: that call owns the accounts now.
-                    Ok(false) => break,
-                    Err(error) => {
-                        tracing::warn!(account_id, %error, "rules sync switch: the account failed");
-                        continue;
-                    }
-                }
-            }
             // Off, this is the push without the permission: it reads only
-            // this device.
+            // this device. It waits for a pass that runs now.
             match mirror_now(&ctx, &config, None).await {
                 Ok(Some(found)) => checked.push(found),
                 Ok(None) => {}

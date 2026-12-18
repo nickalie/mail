@@ -763,23 +763,15 @@ async fn put_remote(
 
 /// Keeps whether the provider refused the app right after the user allowed
 /// it, and whether the app may change account `account_id`'s settings.
-/// None keeps the permission as it is. While the user has the sync of
-/// rules off, the app may not: a switch-on asks again.
-pub(crate) async fn set_refused(
-    ctx: &SyncCtx,
-    account_id: i64,
-    refused: bool,
-    allowed: Option<bool>,
-) -> Result<()> {
+async fn set_refused(ctx: &SyncCtx, account_id: i64, refused: bool, allowed: bool) -> Result<()> {
     ctx.db
         .write(move |conn| {
             let mirror = repo::server_rules::mirror(conn, account_id)?;
-            let off = crate::rule_sync::state::is_off(conn, account_id)?;
             repo::server_rules::set_mirror(
                 conn,
                 account_id,
                 &Mirror {
-                    allowed: allowed.unwrap_or(mirror.allowed) && !off,
+                    allowed,
                     refused,
                     ..mirror
                 },
@@ -826,7 +818,7 @@ impl Core {
                 ));
             }
         }
-        set_refused(&self.sync_ctx(), account_id, false, Some(true)).await?;
+        set_refused(&self.sync_ctx(), account_id, false, true).await?;
         let ctx = self.sync_ctx();
         let checked = mirror_now(&ctx, &config, None).await?;
         // Refused right after the user allowed it, the provider won't take
@@ -835,7 +827,7 @@ impl Core {
         if let Some(checked) = &checked
             && checked.state == ServerRulesState::Allow
         {
-            set_refused(&ctx, account_id, true, Some(true)).await?;
+            set_refused(&ctx, account_id, true, true).await?;
             let failed = ServerRulesState::Failed(REFUSED.into());
             store_state(&ctx, account_id, failed.clone()).await?;
             return Ok(Some(ServerRules {
@@ -873,7 +865,11 @@ impl Core {
         let ctx = self.sync_ctx();
         // Trying again tries what a provider refused, too.
         if matches!(backend(&config), Some(Backend::Gmail | Backend::Outlook)) {
-            set_refused(&ctx, account_id, false, None).await?;
+            let allowed = ctx
+                .db
+                .read(move |conn| repo::server_rules::allowed(conn, account_id))
+                .await?;
+            set_refused(&ctx, account_id, false, allowed).await?;
         }
         mirror_now(&ctx, &config, answer.as_ref()).await
     }
