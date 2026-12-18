@@ -285,10 +285,12 @@ impl Gpg {
         })
     }
 
-    /// Whether the keyring surely opens what was encrypted to `key`, a full
-    /// primary fingerprint, at `sent` or later. `sent` is in seconds. GnuPG
-    /// only lists the key, so it asks for no passphrase. False when it cannot
-    /// tell.
+    /// Whether the keyring lists the secret keys that open what was encrypted
+    /// to `key`, a full primary fingerprint, at `sent` or later. `sent` is in
+    /// seconds. GnuPG only lists the key, so it asks for no passphrase. False
+    /// when the listing fails or gives no age. The listing does not show a
+    /// subkey that the user deleted. Thus this can be true for a message to
+    /// such a subkey, while another key that encrypts and is as old is here.
     pub(crate) async fn can_decrypt(&self, key: &str, sent: i64) -> bool {
         let Ok(key) = fingerprint(key, false) else {
             return false;

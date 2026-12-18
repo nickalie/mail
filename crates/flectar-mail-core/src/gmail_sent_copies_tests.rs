@@ -247,6 +247,20 @@ async fn a_copy_in_the_folder_of_another_account_stays() {
     assert!(copy.exists() && cached.exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_whose_copy_is_a_symbolic_link_keeps_it() {
+    let (dir, core) = start().await;
+    let target = dir.path().join("outside.eml");
+    std::fs::write(&target, COPY).unwrap();
+    let link = core.paths.mail_dir(1).join("gmail-sent-10.eml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let cached = sent(&core, 1, 10, &link, false).await;
+    remove(&core).await;
+    assert_eq!(stored(&core, 10).await, kept(&link));
+    assert!(link.is_symlink() && target.exists() && cached.exists());
+}
+
 #[tokio::test]
 async fn a_copy_stays_until_gmail_has_the_message() {
     let (_dir, core) = start().await;
