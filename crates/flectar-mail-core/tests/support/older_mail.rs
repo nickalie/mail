@@ -55,7 +55,9 @@ struct HeldRequest {
     released: watch::Sender<bool>,
 }
 
-/// An answer that the server holds back until the test releases or drops it.
+/// An answer that the server holds back until the test releases it. A hold
+/// that the test does not release stays until the test ends, also when the
+/// app quits.
 pub struct Hold(Arc<HeldRequest>);
 
 impl Hold {
@@ -70,11 +72,7 @@ impl Hold {
             .unwrap()
     }
 
-    pub fn release(self) {}
-}
-
-impl Drop for Hold {
-    fn drop(&mut self) {
+    pub fn release(self) {
         self.0.released.send_replace(true);
     }
 }

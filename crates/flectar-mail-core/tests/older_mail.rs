@@ -96,10 +96,12 @@ async fn a_jmap_folder_synced_again_is_completed_after_a_restart() {
     })
     .await;
 
+    // The app gets the oldest two messages again, because it did not store
+    // them. It gets no other message again.
+    server.forget_log();
+    let held = server.hold(oldest);
     app(profile.path(), async move |core| {
         let folders = ["Inbox", "Lists"];
-        let held = server.hold(oldest);
-        core.start_accounts_now().await;
         held.reached().await;
         assert_eq!(
             report(core, account_id, &folders).await,
@@ -107,6 +109,7 @@ async fn a_jmap_folder_synced_again_is_completed_after_a_restart() {
         );
         held.release();
         complete(core, account_id, &folders, &server.subjects()).await;
+        assert_eq!(server.jmap_fetched("receivedAt"), ["list-1", "list-2"]);
     })
     .await;
 }
@@ -233,6 +236,9 @@ async fn a_longer_imap_history_is_not_lost_when_the_app_quits() {
 
     app(profile.path(), async move |core| {
         complete(core, account_id, &["INBOX"], &server.subjects()).await;
+        // The headers of each message came one time, in the two runs together.
+        let each_once: Vec<_> = (1..=25).collect();
+        assert_eq!(server.imap_fetched("INBOX", true), each_once);
     })
     .await;
 }
