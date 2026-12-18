@@ -28,6 +28,7 @@ pub mod exchange;
 mod file_io;
 pub mod files;
 pub mod foreground;
+mod gmail_sent_copies;
 pub mod googlecal;
 pub mod graph;
 mod graph_send;
@@ -1767,6 +1768,12 @@ impl Core {
         {
             let c = core.clone();
             tokio::spawn(async move { c.html_bodies_loop().await });
+        }
+
+        // Old plaintext copies of signed and encrypted Gmail messages removed.
+        {
+            let c = core.clone();
+            tokio::spawn(async move { c.gmail_sent_copies_task().await });
         }
 
         Ok(core)

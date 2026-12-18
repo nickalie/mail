@@ -3,13 +3,15 @@
 //! an encrypted one its encrypted.asc, which opens through OpenPGP, and a
 //! signed one its text and its files. A reply that comes in, which has the
 //! thread read from Gmail again, changes none of it, and no file on the disk
-//! holds what was encrypted. Skipped without GnuPG. This file keeps to one
+//! holds what was encrypted. An old plaintext copy of such a message goes, but
+//! not while its secret key is away. Skipped without GnuPG. This file keeps to one
 //! test, as `support/gmail.rs` explains, and it points GnuPG at a test keyring
 //! through the process environment.
 #![cfg(all(desktop, unix, not(target_vendor = "apple")))]
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flectar_mail_core::Core;
+use flectar_mail_core::config::Paths;
 use flectar_mail_core::mail_security::MailSecurity;
 use flectar_mail_core::models::{
     Address, DownloadPolicy, DraftAttachmentIn, MessageDetail, QueueSendArgs, SaveDraftArgs, View,
@@ -201,6 +203,58 @@ fn holding(dir: &Path, secrets: &[&[u8]]) -> Vec<PathBuf> {
     found
 }
 
+/// Store the sent message with `subject` as an earlier version of the app did:
+/// with a copy of its plaintext `mime`, whose one file the user opened.
+/// Returns the paths of the copy and of the opened file.
+async fn store_old_copy(
+    core: &Core,
+    dir: &Path,
+    subject: &'static str,
+    mime: &str,
+) -> [PathBuf; 2] {
+    let folder = Paths::for_tests(dir).mail_dir(1);
+    std::fs::create_dir_all(&folder).unwrap();
+    let (copy, file) = core
+        .db
+        .write(move |conn| {
+            let id: i64 = conn.query_row(
+                "SELECT id FROM messages WHERE subject = ?1 AND is_outgoing = 1",
+                [subject],
+                |row| row.get(0),
+            )?;
+            let copy = folder.join(format!("gmail-sent-{id}.eml"));
+            let path = copy.to_str().unwrap();
+            conn.execute("DELETE FROM attachments WHERE message_id = ?1", [id])?;
+            conn.execute(
+                "INSERT INTO attachments (message_id, part_id, filename, mime_type, size)
+                 VALUES (?1, '0', 'plan.pdf', 'application/pdf', 1)",
+                [id],
+            )?;
+            let file = conn.last_insert_rowid();
+            conn.execute(
+                "UPDATE message_bodies SET text_body = 'The plan is attached.'
+                 WHERE message_id = ?1",
+                [id],
+            )?;
+            conn.execute(
+                "UPDATE messages SET raw_path = ?2, body_state = 'cached' WHERE id = ?1",
+                (id, path),
+            )?;
+            // The app can have run the removal before, as it does some time
+            // after its start.
+            conn.execute(
+                "DELETE FROM app_settings WHERE key = 'gmail-sent-copies-removed'",
+                [],
+            )?;
+            Ok((copy, file))
+        })
+        .await
+        .unwrap();
+    std::fs::write(&copy, mime).unwrap();
+    let opened = core.get_attachment(file).await.unwrap();
+    [copy, opened.into()]
+}
+
 #[test]
 fn protected_sent_drafts_show_what_went_out() {
     if Command::new("gpg").arg("--version").output().is_err() {
@@ -383,5 +437,46 @@ fn protected_sent_drafts_show_what_went_out() {
             );
         }
         assert_eq!(holding(dir.path(), &secrets), Vec::<PathBuf>::new());
+
+        // An earlier version of the app kept the plaintext of both messages.
+        // While the secret key is away, the copy of the encrypted one can be
+        // all that the user can read of it, so it stays. Gmail has the text
+        // of the signed one.
+        let keys = keyring.0.path().join("private-keys-v1.d");
+        let away = keyring.0.path().join("away");
+        std::fs::rename(&keys, &away).unwrap();
+        let old = format!(
+            "Subject: old\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nThe plan is attached.\r\n\
+             --b\r\nContent-Type: application/pdf; name=\"plan.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"plan.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--b--\r\n"
+        );
+        let encrypted = store_old_copy(&core, dir.path(), "secret", &old).await;
+        let signed = store_old_copy(&core, dir.path(), "signed", &old).await;
+        core.remove_gmail_sent_copies().await.unwrap();
+        assert!(encrypted.iter().all(|path| path.exists()));
+        assert!(signed.iter().all(|path| !path.exists()));
+
+        // After the key is back, it goes. The message shows again what went
+        // out, and opens through OpenPGP.
+        let _ = std::fs::remove_dir(&keys);
+        std::fs::rename(&away, &keys).unwrap();
+        core.remove_gmail_sent_copies().await.unwrap();
+        assert_eq!(holding(dir.path(), &secrets), Vec::<PathBuf>::new());
+        let messages = open(&core, threads[0], 2).await;
+        let secret = messages.iter().find(|message| message.is_outgoing);
+        opens_decrypted(
+            &core,
+            secret.unwrap(),
+            "The plan is attached.",
+            Some(&encoded),
+        )
+        .await;
+        assert_eq!(stored_texts(&core, "secret").await, "");
+        let messages = open(&core, threads[2], 2).await;
+        let signed = messages.iter().find(|message| message.is_outgoing).unwrap();
+        assert_eq!(names(signed), ["contract.pdf", "signature.asc"]);
     });
 }

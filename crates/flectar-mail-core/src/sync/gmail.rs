@@ -4842,7 +4842,7 @@ async fn finalize_sent_draft(
 /// it, and return their paths, to remove. They are from before mail security
 /// signed or encrypted the message. An earlier version of the app did not
 /// keep the files in [`Paths::draft_cache_dir`](crate::config::Paths).
-fn take_draft_copies(conn: &rusqlite::Connection, draft_id: i64) -> Result<Vec<String>> {
+pub(crate) fn take_draft_copies(conn: &rusqlite::Connection, draft_id: i64) -> Result<Vec<String>> {
     let paths = conn
         .prepare(
             "SELECT raw_path FROM messages WHERE id = ?1 AND raw_path IS NOT NULL

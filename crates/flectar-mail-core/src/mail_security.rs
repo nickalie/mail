@@ -65,6 +65,12 @@ pub struct Gpg {
     home: Option<PathBuf>,
 }
 impl Gpg {
+    /// An engine with the keyring in `home`.
+    #[cfg(test)]
+    pub(crate) fn at(home: PathBuf) -> Self {
+        Self { home: Some(home) }
+    }
+
     async fn run(&self, args: &[String], input: Option<&[u8]>) -> Result<(Vec<u8>, String)> {
         if cfg!(mobile) {
             return Err(error("OpenPGP requires desktop GnuPG"));
@@ -279,6 +285,19 @@ impl Gpg {
         })
     }
 
+    /// Whether the keyring has the secret key of `key`, a full primary
+    /// fingerprint, to decrypt with. An expired key still decrypts. GnuPG
+    /// only lists the key, so it asks for no passphrase. False when it cannot
+    /// tell.
+    pub(crate) async fn can_decrypt(&self, key: &str) -> bool {
+        let Ok(key) = fingerprint(key, false) else {
+            return false;
+        };
+        self.listing(&key, true)
+            .await
+            .is_ok_and(|listing| lists_decryption_key(&listing, &key))
+    }
+
     pub async fn preflight(
         &self,
         policy: &MailSecurity,
@@ -401,6 +420,31 @@ struct Listed {
     valid: bool,
     /// A user ID still in force names the address.
     claims: bool,
+}
+
+/// Whether a `--with-colons` listing of secret keys has the key or a subkey of
+/// `key` that encrypts, with its secret part and not only a note that it is
+/// elsewhere (`#`).
+fn lists_decryption_key(listing: &str, key: &str) -> bool {
+    let mut primary = false;
+    let mut exact = false;
+    let mut decrypts = false;
+    for line in listing.lines() {
+        let fields: Vec<_> = line.split(':').collect();
+        match fields[0] {
+            kind @ ("sec" | "ssb") => {
+                primary = kind == "sec";
+                decrypts |= fields.get(11).is_some_and(|value| value.contains('e'))
+                    && fields.get(14).is_none_or(|value| *value != "#");
+            }
+            "fpr" if primary => {
+                exact = fields.get(9) == Some(&key);
+                primary = false;
+            }
+            _ => {}
+        }
+    }
+    exact && decrypts
 }
 
 fn read_listing(listing: &str, key: &str, email: &str, capability: char) -> Listed {
@@ -1266,6 +1310,32 @@ mod tests {
         let stripped = without_bcc_for_delivery(hidden).unwrap();
         assert!(matches!(&stripped, std::borrow::Cow::Owned(_)));
         assert!(!stripped.windows(4).any(|window| window == b"Bcc:"));
+    }
+    #[test]
+    fn a_secret_key_decrypts_while_its_encryption_subkey_is_here() {
+        let fpr = "A".repeat(40);
+        let sub = "B".repeat(40);
+        let listing = format!(
+            "sec:u:255:22:KEY:0:0::u:::scESC:::+:::23::0:\nfpr:::::::::{fpr}:\n\
+             ssb:u:255:18:SUB:0:0:::::e:::+:::23:\nfpr:::::::::{sub}:\n"
+        );
+        assert!(lists_decryption_key(&listing, &fpr));
+        // The primary key is kept offline, or the keys expired.
+        assert!(lists_decryption_key(
+            &listing.replacen(":+:", ":#:", 1),
+            &fpr
+        ));
+        assert!(lists_decryption_key(
+            &listing.replace(":u:255", ":e:255"),
+            &fpr
+        ));
+        // The subkey that decrypts is gone, or the key is another one.
+        assert!(!lists_decryption_key(
+            &listing.replace(":e:::+:", ":e:::#:"),
+            &fpr
+        ));
+        assert!(!lists_decryption_key(&listing, &sub));
+        assert!(!lists_decryption_key("", &fpr));
     }
     #[test]
     fn rejects_revoked_expired_wrong_identity_and_untrusted_bindings() {
