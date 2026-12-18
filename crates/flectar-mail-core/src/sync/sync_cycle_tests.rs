@@ -4213,6 +4213,116 @@ async fn a_wait_the_server_named_is_kept_when_someone_asks_for_a_check() {
     actor.await.unwrap();
 }
 
+/// A folder synced again can have more new mail than one cycle reads. The
+/// cycles follow each other until it has all of it, also after a restart, and
+/// don't wait for the next check, which some accounts never make.
+#[tokio::test]
+async fn a_folder_with_much_new_mail_goes_on_in_the_next_cycle() {
+    let last = 2 * HEADER_CHUNK + 1;
+    for restarted in [false, true] {
+        let (_dir, mut ctx, mut config, inbox) = deleted_mail_context(1).await;
+        let mut server;
+        let (account_id, inbox_id) = (config.id, inbox.id);
+        let lists_id = ctx
+            .db
+            .write(move |conn| {
+                repo::folders::set_uid_state(conn, inbox_id, Some(7), Some(10), None)?;
+                repo::folders::set_last_seen_uid(conn, inbox_id, 9)?;
+                synced_folder(conn, account_id, "Lists", 1, 0, 0)
+            })
+            .await
+            .unwrap();
+        let serve_lists = async || {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = serve(listener, Arc::default(), move |command, fields| {
+                let tag = fields[0];
+                match fields[1] {
+                    "LOGIN" => format!("{tag} OK logged in\r\n"),
+                    "CAPABILITY" => {
+                        format!("* CAPABILITY IMAP4rev1 LIST-STATUS\r\n{tag} OK capability\r\n")
+                    }
+                    "LIST" => format!(
+                        "* LIST () \"/\" INBOX\r\n\
+                         * STATUS INBOX (MESSAGES 0 UIDNEXT 10 UNSEEN 0 UIDVALIDITY 7)\r\n\
+                         * LIST () \"/\" Lists\r\n\
+                         * STATUS Lists (MESSAGES {last} UIDNEXT {} UNSEEN {last} UIDVALIDITY 7)\r\n\
+                         {tag} OK list completed\r\n",
+                        last + 1
+                    ),
+                    "SELECT" => {
+                        let (exists, uid_next) = if command.contains("INBOX") {
+                            (0, 10)
+                        } else {
+                            (last, last + 1)
+                        };
+                        format!(
+                            "* {exists} EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n\
+                             * OK [UIDNEXT {uid_next}] next\r\n{tag} OK [READ-WRITE] selected\r\n"
+                        )
+                    }
+                    "UID" if fields[2] == "SEARCH" => {
+                        let from: usize = command
+                            .split_once("UID SEARCH UID ")
+                            .and_then(|(_, range)| range.split_once(':'))
+                            .map_or(1, |(from, _)| from.parse().unwrap());
+                        let uids: Vec<_> = (from..=last).map(|uid| uid.to_string()).collect();
+                        format!("* SEARCH {}\r\n{tag} OK searched\r\n", uids.join(" "))
+                    }
+                    "UID" if fields[2] == "FETCH" => {
+                        let uids = fields[3].split(',').flat_map(|part| {
+                            let (from, to) = part.split_once(':').unwrap_or((part, part));
+                            from.parse::<u32>().unwrap()..=to.parse().unwrap()
+                        });
+                        let replies: String = uids.map(|uid| header_reply(uid, uid)).collect();
+                        format!("{replies}{tag} OK fetched\r\n")
+                    }
+                    other => panic!("unexpected command {other}: {command:?}"),
+                }
+            });
+            (port, server)
+        };
+        (config.incoming_port, server) = serve_lists().await;
+        let mut session = connect(&ctx, &config).await.unwrap();
+        let (hist_tx, _hist_rx) = mpsc::channel(1);
+        let mut remaining = Vec::new();
+        for cycle in 1..=3 {
+            if restarted && cycle == 2 {
+                imap::logout(session).await;
+                server.await.unwrap();
+                ctx.pace = Default::default();
+                (config.incoming_port, server) = serve_lists().await;
+                session = connect(&ctx, &config).await.unwrap();
+            }
+            remaining.push(
+                run_cycle(
+                    &ctx,
+                    &config,
+                    &mut session,
+                    &hist_tx,
+                    &mut None,
+                    &mut listed_now(),
+                    CycleMode {
+                        cycle,
+                        foreground_only: false,
+                        immediate_follow_up: !restarted && cycle > 1,
+                        list_status: true,
+                        inbox_pushed: PushedChanges::default(),
+                        folders: FolderSync::default(),
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        // Each cycle tells the worker if the next one must follow at once.
+        assert_eq!(remaining, [true, true, false]);
+        assert_eq!(stored_uids(&ctx, lists_id).await.len(), last);
+        imap::logout(session).await;
+        server.await.unwrap();
+    }
+}
+
 /// A folder this device leaves out of its sync isn't opened by a cycle,
 /// though the server reports a change in it, until it's opened in the app,
 /// which checks it in full (#253).
