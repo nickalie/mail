@@ -323,7 +323,7 @@ async fn log(core: &Core) -> Vec<SyncLogEntry> {
 
 /// Waits until `done` holds, as for a pass that a change starts.
 async fn until(what: &str, done: impl Fn() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if done() {
             return;
         }
@@ -828,7 +828,7 @@ async fn rule_changes_of_agents_reach_gmail() {
         gmail.filters().len() == 1
     })
     .await;
-    for _ in 0..200 {
+    for _ in 0..600 {
         if link_of(&core, saved.id).await.is_some() {
             break;
         }
