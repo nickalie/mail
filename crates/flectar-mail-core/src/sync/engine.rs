@@ -1233,7 +1233,7 @@ async fn run_actor(
     mut rx: mpsc::Receiver<SyncCmd>,
     pool_tx: mpsc::Sender<()>,
     hist_tx: mpsc::Sender<()>,
-    settings_rx: watch::Receiver<AccountSettings>,
+    mut settings_rx: watch::Receiver<AccountSettings>,
     folder_checks: FolderChecks,
 ) {
     let account_id = config.id;
@@ -1391,7 +1391,7 @@ async fn run_actor(
         // cycle is only folder/header/flag/action work and stays short.
         tracing::debug!(account_id, cycle, "sync cycle start");
         set_state(&ctx, account_id, "syncing").await;
-        let settings = settings_rx.borrow().clone();
+        let settings = current_settings(&ctx, account_id, &mut settings_rx).await;
         listing.subscribed_only(settings.subscribed_folders_only);
         let foreground_only = !sync_waiters.is_empty();
         // Folders opened since the last cycle; a foreground pass leaves them
@@ -3094,23 +3094,17 @@ async fn run_history_backfill(
     let account_id = config.id;
     let mut session: Option<Session> = None;
     loop {
-        let (closed, settings_changed) = tokio::select! {
+        let closed = tokio::select! {
             result = tokio::time::timeout(
                 std::time::Duration::from_secs(CYCLE_SECS),
                 rx.recv(),
-            ) => (matches!(result, Ok(None)), false),
-            result = settings_rx.changed() => (result.is_err(), result.is_ok()),
+            ) => matches!(result, Ok(None)),
+            result = settings_rx.changed() => result.is_err(),
         };
         if closed {
             return; // channel closed: account removed / shutdown
         }
         while rx.try_recv().is_ok() {} // coalesce piled-up nudges
-        if settings_changed {
-            // The settings write reopens every folder. A step that is in
-            // flight with the previous period doesn't mark it complete again,
-            // because it compares that period with the stored one.
-            settings_rx.borrow_and_update();
-        }
 
         // While the server asks to wait, or refused the account's sign-in,
         // older mail waits too.
@@ -3148,6 +3142,9 @@ async fn run_history_backfill(
                     break 'work;
                 }
             };
+            // Read before the folders, which a change of the mail history
+            // reopens.
+            let settings = current_settings(&ctx, account_id, &mut settings_rx).await;
             let folders = match ctx
                 .db
                 .read(move |conn| repo::folders::list(conn, Some(account_id)))
@@ -3158,10 +3155,11 @@ async fn run_history_backfill(
             };
             // Folders this device leaves out of its sync stay as they are
             // (#253).
-            let unsynced = settings_rx.borrow().unsynced_folders.clone();
             let mut ordered: Vec<&Folder> = folders
                 .iter()
-                .filter(|folder| folder.selectable && repo::folders::syncs(folder, &unsynced))
+                .filter(|folder| {
+                    folder.selectable && repo::folders::syncs(folder, &settings.unsynced_folders)
+                })
                 .collect();
             ordered.sort_by_key(|f| match f.role.as_deref() {
                 Some(roles::INBOX) => 0,
@@ -3194,23 +3192,16 @@ async fn run_history_backfill(
                 let step = async {
                     imap::select(s, &folder.path).await?;
                     // Re-read: the sync actor may have advanced this folder.
-                    // The mail history comes from the store too, which a step
-                    // compares with before it marks the folder complete.
                     let fid = folder.id;
-                    let (fresh, mail_history) = ctx
+                    let fresh = ctx
                         .db
-                        .read(move |conn| {
-                            let fresh = repo::folders::get(conn, fid)?
-                                .ok_or_else(|| CoreError::NotFound("folder".into()))?;
-                            let config = repo::accounts::get_config(conn, account_id)?
-                                .ok_or_else(|| CoreError::NotFound("account".into()))?;
-                            Ok((fresh, config.settings.mail_history))
-                        })
-                        .await?;
+                        .read(move |conn| repo::folders::get(conn, fid))
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound("folder".into()))?;
                     if fresh.backfill_cursor.is_none() || fresh.backfill_done {
                         return Ok::<bool, CoreError>(false);
                     }
-                    match mail_history {
+                    match settings.mail_history {
                         crate::models::MailHistory::All => {
                             extend_history(&ctx, &config, s, &fresh).await?;
                         }
@@ -3262,8 +3253,8 @@ async fn run_history_backfill(
             if !progressed {
                 // Fully caught up. Don't hold an idle connection open between
                 // ticks - servers reap them and the next step would fail.
-                let unsynced = settings_rx.borrow().unsynced_folders.clone();
-                if let Err(e) = settle_unlinked_mail(&ctx, &config, &mut session, &unsynced).await {
+                let unsynced = &settings.unsynced_folders;
+                if let Err(e) = settle_unlinked_mail(&ctx, &config, &mut session, unsynced).await {
                     tracing::warn!(account_id, error = %e, "could not settle mail without a UID; retrying later");
                     note_limit(&ctx, account_id, &e);
                 }

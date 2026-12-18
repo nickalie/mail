@@ -4417,6 +4417,44 @@ async fn a_folder_with_much_new_mail_goes_on_in_the_next_cycle() {
     }
 }
 
+/// A folder synced again is checked by a worker whose copy of the settings
+/// still leaves it out.
+#[tokio::test]
+async fn a_cycle_uses_the_stored_choice_of_folders() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (opened, mut lists_opened) = mpsc::unbounded_channel();
+    let _server = serve(listener, Arc::default(), move |command, fields| {
+        let tag = fields[0];
+        match fields[1] {
+            "LOGIN" => format!("{tag} OK logged in\r\n"),
+            "CAPABILITY" => format!("* CAPABILITY IMAP4rev1\r\n{tag} OK capability\r\n"),
+            "LIST" => format!(
+                "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Lists\r\n{tag} OK list completed\r\n"
+            ),
+            "SELECT" => {
+                if command.contains("Lists") {
+                    let _ = opened.send(());
+                }
+                format!(
+                    "* 0 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n\
+                     * OK [UIDNEXT 10] next\r\n{tag} OK [READ-WRITE] selected\r\n"
+                )
+            }
+            _ => format!("{tag} OK done\r\n"),
+        }
+    });
+    let (_dir, ctx, mut config, _) = deleted_mail_context(port).await;
+    // The store leaves no folder out.
+    config.settings.unsynced_folders.insert("Lists".into());
+    let (_commands, actor) = spawn_actor(&ctx, &config);
+    tokio::time::timeout(std::time::Duration::from_secs(10), lists_opened.recv())
+        .await
+        .expect("the folder was never checked")
+        .unwrap();
+    actor.abort();
+}
+
 /// A folder this device leaves out of its sync isn't opened by a cycle,
 /// though the server reports a change in it, until it's opened in the app,
 /// which checks it in full (#253).
