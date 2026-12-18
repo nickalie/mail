@@ -12,7 +12,6 @@ use gmail_support::{Gmail, start_core, start_gmail, subjects, sync, trust_server
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
 #[path = "support/gmail.rs"]
 mod gmail_support;
 
@@ -92,7 +91,7 @@ async fn open_until(
 
 /// The names of the files that the message shows.
 fn names(message: &MessageDetail) -> Vec<&str> {
-    let files = message.attachments.iter().filter(|file| !file.in_body);
+    let files = message.attachments.iter().filter(|file| !file.is_inline);
     files.filter_map(|file| file.filename.as_deref()).collect()
 }
 
@@ -146,7 +145,7 @@ fn sent_composer_drafts_show_their_text_and_files() {
         assert_eq!(names(&message), ["receipt.pdf"]);
         let text = message.text_body.as_deref().unwrap_or_default();
         assert!(text.contains("The receipt is attached."), "{text}");
-        let file = message.attachments.iter().find(|file| !file.in_body);
+        let file = message.attachments.iter().find(|file| !file.is_inline);
         let opened = core.get_attachment(file.unwrap().id).await.unwrap();
         assert_eq!(std::fs::read(opened).unwrap(), bytes);
         assert!(sent_thread(&core, "invoice").await.has_attachments);
@@ -171,7 +170,7 @@ fn sent_composer_drafts_show_their_text_and_files() {
         // The app did not download the text-only message again from Gmail.
         // Gmail names its messages by the id of the draft and a number.
         let gmail = gmail.lock().unwrap();
-        let downloads = gmail.targets.iter().filter(|request| {
+        let downloads = gmail.requests.iter().filter(|request| {
             request.contains("format=full")
                 && (request.contains("/messages/thanks-") || request.contains("/threads/thanks?"))
         });
