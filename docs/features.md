@@ -1397,9 +1397,11 @@ stay on this device, and the filters or Outlook rules stay on the server, as
 they are. For these accounts, Flectar Mail does not put copies of the rules on
 the server one way. To sync again, turn the switch on and allow it again.
 The switch-off forgets which rule goes with which filter or Outlook rule, so
-the sync on merges the two sides again, as the first time. If you changed a
-rule while the sync was off, its old version comes back from the server as a
-second rule, and you can delete the one that you do not want. A rule that you
+the sync on merges the two sides again, as the first time. If you changed what
+a rule matches or does, or turned the rule off, while the sync was off, its old
+version comes back from the server as a second rule, and you can delete the one
+that you do not want. For Outlook, a new name or a change of Stop here does
+this too. A change of only the order, or of Show in, does not. A rule that you
 deleted here or on the server while the sync was off comes back too.
 
 A device with the switch off can show that its rules on the server "were

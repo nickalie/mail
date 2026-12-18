@@ -793,8 +793,9 @@ fn the_switches_of_the_sync_turn_the_core_and_keep_after_a_restart() {
     assert!(!switches(&core).outlook);
     assert_eq!(rule_names(&core), names);
 
-    // Off: no Allow notice, of the sync or of the one-way push, and the
-    // rules stay.
+    // Off: no Allow notice of the sync, and the rules stay. The core test
+    // `the_gmail_switch_off_calls_nothing_and_keeps_the_rules` checks that
+    // the one-way push asks for nothing: this account has no size rule.
     click_switch(&app, "Sync with Gmail");
     ui_loop.until("the sync off in the core", || !switches(&core).gmail);
     ui_loop.until("no notice", || notice_kinds(&app).is_empty());
