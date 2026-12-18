@@ -188,9 +188,9 @@ fn rows_tell_what_syncs_what_waits_and_what_stays_here() {
             item.server_id.as_str(),
             item.name.as_str(),
             item.why,
-            item.place
+            item.rules_before
         ),
-        ("F9", "", ReadOnlyWhy::Forward, 4)
+        ("F9", "", ReadOnlyWhy::Forward, None)
     );
     let parts = item
         .lines

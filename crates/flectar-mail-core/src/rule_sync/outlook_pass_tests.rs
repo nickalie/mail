@@ -674,18 +674,23 @@ async fn a_read_only_rule_keeps_the_place_where_outlook_runs_it() {
     outlook.add(inbox_rule("Y", "Y", 1, "y@shop.example"));
     outlook.add(inbox_rule("X", "X", 2, "x@shop.example"));
     sync(&core).await;
-    let place = async || state(&core).await.unwrap().read_only[0].place;
-    assert_eq!(place().await, 2);
-    // Outlook refuses the delete of Y. The doomed item has no place.
+    assert_eq!(rules_before(&core).await, Some(2));
+    // A delete here counts at once, also when Outlook refuses it.
     let y = rules(&core).await[0].id;
     core.db
         .write(move |conn| repo::rules::delete(conn, y))
         .await
         .unwrap();
+    assert_eq!(rules_before(&core).await, Some(1));
     outlook.refuse("Y");
     sync(&core).await;
     assert_eq!(state(&core).await.unwrap().doomed, vec!["Y".to_owned()]);
-    assert_eq!(place().await, 1);
+    assert_eq!(rules_before(&core).await, Some(1));
+}
+
+/// How many rules Settings shows before the first read-only rule.
+async fn rules_before(core: &Core) -> Option<usize> {
+    core.rule_sync_view().await.unwrap()[0].read_only[0].rules_before
 }
 
 #[tokio::test]
@@ -726,7 +731,7 @@ async fn the_rules_of_the_one_way_push_that_go_give_a_read_only_rule_no_place() 
     // forwards.
     assert_eq!(outlook.rule("L1"), None);
     assert_eq!(outlook.rule("L2"), None);
-    assert_eq!(state(&core).await.unwrap().read_only[0].place, 0);
+    assert_eq!(rules_before(&core).await, Some(0));
 }
 
 #[tokio::test]
@@ -1349,6 +1354,8 @@ async fn a_move_that_stops_part_way_ends_at_the_next_pass() {
     // Outlook takes the move of Y, and then it is busy.
     outlook.writes(1);
     assert!(try_sync(&core).await.is_err());
+    // The move of X, which Outlook does not have yet, counts.
+    assert_eq!(rules_before(&core).await, Some(1));
     outlook.writes(usize::MAX);
     sync(&core).await;
     assert_eq!(
@@ -1359,9 +1366,7 @@ async fn a_move_that_stops_part_way_ends_at_the_next_pass() {
         ],
         [1, 2, 3]
     );
-    // The rule that forwards has its place after the move of X, which Outlook
-    // did not have when the pass listed the rules.
-    assert_eq!(state(&core).await.unwrap().read_only[0].place, 1);
+    assert_eq!(rules_before(&core).await, Some(1));
     assert_eq!(order(&core).await, vec![x, y]);
     assert!(
         log(&core)

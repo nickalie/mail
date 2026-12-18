@@ -461,19 +461,12 @@ pub(super) fn locked_places(rules: &[MailRule], syncs: &[SyncView]) -> Vec<(usiz
             .map(|(at, _)| at)
             .collect::<Vec<_>>();
         for (item, found) in view.read_only.iter().enumerate() {
-            let place = match view.provider {
-                SyncProvider::Gmail => rules.len(),
-                SyncProvider::Outlook => {
-                    let before = view
-                        .read_only
-                        .iter()
-                        .filter(|other| other.place < found.place)
-                        .count();
-                    match there.get(found.place.saturating_sub(before)) {
-                        Some(at) => *at,
-                        None => there.last().map_or(rules.len(), |last| last + 1),
-                    }
-                }
+            let place = match found.rules_before {
+                None => rules.len(),
+                Some(before) => match there.get(before) {
+                    Some(at) => *at,
+                    None => there.last().map_or(rules.len(), |last| last + 1),
+                },
             };
             places.push((place, index, item));
         }
@@ -991,7 +984,7 @@ mod tests {
         account_id: i64,
         provider: SyncProvider,
         rules: &[(i64, SyncPlace)],
-        read_only: &[usize],
+        read_only: &[Option<usize>],
     ) -> SyncView {
         SyncView {
             account_id,
@@ -1008,11 +1001,12 @@ mod tests {
                 .collect(),
             read_only: read_only
                 .iter()
-                .map(|place| ReadOnlyItem {
-                    server_id: format!("S{place}"),
+                .enumerate()
+                .map(|(at, rules_before)| ReadOnlyItem {
+                    server_id: format!("S{at}"),
                     name: String::new(),
                     why: ReadOnlyWhy::Forward,
-                    place: *place,
+                    rules_before: *rules_before,
                     lines: Vec::new(),
                 })
                 .collect(),
@@ -1077,7 +1071,7 @@ mod tests {
             mail_rule(3, Some(1)),
             mail_rule(4, Some(1)),
         ];
-        // Outlook runs: S0, rule 1, S2, rule 3, S4, S5. Rule 4 stays here.
+        // Outlook runs: S0, rule 1, S1, rule 3, S2, S3. Rule 4 stays here.
         let outlook = view(
             1,
             SyncProvider::Outlook,
@@ -1086,23 +1080,23 @@ mod tests {
                 (3, SyncPlace::Changed),
                 (4, SyncPlace::Here(RuleHereWhy::Field)),
             ],
-            &[0, 2, 4, 5],
+            &[Some(0), Some(1), Some(2), Some(2)],
         );
-        let gmail = view(2, SyncProvider::Gmail, &[(2, SyncPlace::Synced)], &[0]);
+        let gmail = view(2, SyncProvider::Gmail, &[(2, SyncPlace::Synced)], &[None]);
         assert_eq!(
             locked_places(&rules, &[outlook, gmail]),
             [(0, 0, 0), (2, 0, 1), (3, 0, 2), (3, 0, 3), (4, 1, 0)]
         );
-        // Outlook has rule 3, then S1. Rule 1 is new.
+        // Outlook has rule 3, then S0. Rule 1 is new.
         let new = view(
             1,
             SyncProvider::Outlook,
             &[(1, SyncPlace::New), (3, SyncPlace::Synced)],
-            &[1],
+            &[Some(1)],
         );
         assert_eq!(locked_places(&rules, &[new]), [(3, 0, 0)]);
         // An account with no rule on the server puts its items at the end.
-        let alone = view(1, SyncProvider::Outlook, &[], &[0, 1]);
+        let alone = view(1, SyncProvider::Outlook, &[], &[Some(0), Some(0)]);
         assert_eq!(locked_places(&rules, &[alone]), [(4, 0, 0), (4, 0, 1)]);
     }
 

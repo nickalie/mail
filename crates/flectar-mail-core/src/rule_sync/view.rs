@@ -151,9 +151,9 @@ pub struct ReadOnlyItem {
     /// Outlook's name of the item. Empty for a Gmail filter, which has none.
     pub name: String,
     pub why: ReadOnlyWhy,
-    /// Its place, from 0: in the run order of the items that stay on
-    /// Outlook, or in Gmail's list.
-    pub place: usize,
+    /// How many of the account's rules on Outlook run before it. None for
+    /// Gmail, which runs every filter.
+    pub rules_before: Option<usize>,
     /// What it tests, then what it does.
     pub lines: Vec<ItemLine>,
 }
@@ -167,7 +167,7 @@ pub struct SyncView {
     pub personal_microsoft: bool,
     /// The account's own rules, in order.
     pub rules: Vec<SyncedRule>,
-    /// In the server's order.
+    /// In the order that Outlook runs them, or in the order of Gmail's list.
     pub read_only: Vec<ReadOnlyItem>,
 }
 
@@ -201,6 +201,20 @@ pub(crate) fn views(conn: &Connection) -> Result<Vec<SyncView>> {
             SyncProvider::Gmail => Some(gmail::Context::load(conn, config.id)?),
             SyncProvider::Outlook => None,
         };
+        let mut items = state
+            .as_ref()
+            .map(|state| state.read_only.iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        items.sort_by_key(|item| (sequence(item), item.place));
+        // Where each rule here is on Outlook, with the moves that Outlook
+        // does not have yet. Only a rule with a link counts. Thus an item
+        // that the app deletes, or a rule that is gone here, has no effect.
+        let places = state
+            .iter()
+            .flat_map(|state| &state.links)
+            .filter(|link| own.iter().any(|rule| rule.id == link.rule_id))
+            .filter_map(|link| link.moving.or(link.sequence))
+            .collect::<Vec<_>>();
         let rules = own
             .into_iter()
             .map(|rule| SyncedRule {
@@ -212,17 +226,10 @@ pub(crate) fn views(conn: &Connection) -> Result<Vec<SyncView>> {
             SyncProvider::Gmail => label_names(conn, config.id)?,
             SyncProvider::Outlook => Vec::new(),
         };
-        let mut read_only = state
-            .as_ref()
-            .map(|state| {
-                state
-                    .read_only
-                    .iter()
-                    .map(|item| summary(item, provider, &names))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        read_only.sort_by_key(|item| item.place);
+        let read_only = items
+            .into_iter()
+            .map(|item| summary(item, provider, &names, &places))
+            .collect();
         views.push(SyncView {
             account_id: config.id,
             provider,
@@ -283,16 +290,28 @@ fn label_names(conn: &Connection, account_id: i64) -> Result<Vec<(String, String
     Ok(names)
 }
 
-/// `item` in plain parts.
-fn summary(item: &ReadOnly, provider: SyncProvider, names: &[(String, String)]) -> ReadOnlyItem {
-    let (name, lines) = match provider {
-        SyncProvider::Gmail => (String::new(), gmail_lines(&item.item, names)),
+/// Where Outlook runs `item`. 0 for a Gmail filter, which has no order.
+fn sequence(item: &ReadOnly) -> i64 {
+    item.item["sequence"].as_i64().unwrap_or(0)
+}
+
+/// `item` in plain parts. `places` gives the `sequence` of each rule of the
+/// account on Outlook.
+fn summary(
+    item: &ReadOnly,
+    provider: SyncProvider,
+    names: &[(String, String)],
+    places: &[i64],
+) -> ReadOnlyItem {
+    let (name, rules_before, lines) = match provider {
+        SyncProvider::Gmail => (String::new(), None, gmail_lines(&item.item, names)),
         SyncProvider::Outlook => (
             item.item["displayName"]
                 .as_str()
                 .unwrap_or_default()
                 .trim()
                 .to_owned(),
+            Some(places.iter().filter(|at| **at < sequence(item)).count()),
             outlook_lines(&item.item),
         ),
     };
@@ -300,7 +319,7 @@ fn summary(item: &ReadOnly, provider: SyncProvider, names: &[(String, String)]) 
         server_id: item.server_id.clone(),
         name,
         why: item.why,
-        place: item.place,
+        rules_before,
         lines,
     }
 }

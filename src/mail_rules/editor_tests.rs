@@ -532,7 +532,7 @@ fn gmail_and_outlook_open_where_their_users_edit_rules() {
                 server_id: "F1".into(),
                 name: String::new(),
                 why: flectar_mail_core::models::ReadOnlyWhy::Forward,
-                place: 0,
+                rules_before: None,
                 lines: Vec::new(),
             },
         })

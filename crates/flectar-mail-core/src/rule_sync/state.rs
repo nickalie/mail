@@ -92,9 +92,7 @@ pub struct ReadOnly {
     /// The item as the server gave it.
     pub item: Value,
     pub why: ReadOnlyWhy,
-    /// Its place, from 0. On Outlook, it is the place among the items that
-    /// stay (not doomed), in the order that Outlook runs them. Gmail runs
-    /// every filter, so there it is the place in Gmail's list.
+    /// Its place among the server's items, from 0.
     pub place: usize,
 }
 
