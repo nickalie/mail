@@ -83,29 +83,6 @@ pub(super) fn id_of(filter: &Value) -> Option<&str> {
     filter.get("id").and_then(Value::as_str)
 }
 
-/// The place of each item of `listed` that stays, by its index there, in
-/// the order that the server runs them: by Outlook's `sequence`. A Gmail
-/// filter has none, so the filters keep the order of the list.
-fn run_places(listed: &[Value], doomed: &[String]) -> HashMap<usize, usize> {
-    let mut running = listed
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| id_of(item).is_some_and(|id| !doomed.iter().any(|d| d == id)))
-        .map(|(at, item)| {
-            (
-                item.get("sequence").and_then(Value::as_i64).unwrap_or(0),
-                at,
-            )
-        })
-        .collect::<Vec<_>>();
-    running.sort_unstable();
-    running
-        .into_iter()
-        .enumerate()
-        .map(|(place, (_, at))| (at, place))
-        .collect()
-}
-
 /// When each rule of account `account_id` last changed on this device.
 fn updated(conn: &Connection, account_id: i64) -> Result<HashMap<i64, i64>> {
     let mut statement =
@@ -596,7 +573,6 @@ pub(super) fn plan(
     let (mut from_server, mut same, mut from_device) = (0, 0, 0);
     // The new names of the Outlook rules of the one-way push.
     let mut renames = Vec::new();
-    let run_places = run_places(listed, &state.doomed);
     state.read_only.clear();
     for at in unknown {
         let Some(server_id) = id_of(&listed[at]) else {
@@ -685,7 +661,8 @@ pub(super) fn plan(
                 server_id: server_id.to_owned(),
                 item: listed[at].clone(),
                 why,
-                place: run_places.get(&at).copied().unwrap_or(at),
+                // For Outlook, [`arrange`] sets the place in the run order.
+                place: at,
             }),
         }
     }
@@ -1147,7 +1124,8 @@ fn rearranged(global: &[i64], group: &HashSet<i64>, wanted: &[i64]) -> Vec<i64> 
 /// needs a read-only rule to move goes back to Outlook's order, with a log
 /// entry: the next pass then has nothing to move. A rule whose new Outlook
 /// rule Outlook refused goes after all the others, and moves no other rule,
-/// until Outlook takes it. Gives whether the rules here changed.
+/// until Outlook takes it. Each read-only item gets its place among the items
+/// that stay. Gives whether the rules here changed.
 #[allow(clippy::too_many_arguments)]
 fn arrange(
     conn: &Connection,
@@ -1194,6 +1172,16 @@ fn arrange(
         .map(|(at, _)| at)
         .collect::<Vec<_>>();
     running.sort_by_key(|at| (spot(*at), *at));
+    // The read-only items keep these places: the moves and the new rules of
+    // the pass change only which synced rule is where.
+    for item in &mut state.read_only {
+        if let Some(place) = running
+            .iter()
+            .position(|at| id_of(&listed[*at]) == Some(item.server_id.as_str()))
+        {
+            item.place = place;
+        }
+    }
     let current = rule_at
         .iter()
         .map(|(at, (id, ..))| (*id, spot(*at)))

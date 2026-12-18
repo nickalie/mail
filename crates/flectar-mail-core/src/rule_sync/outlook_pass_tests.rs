@@ -689,6 +689,47 @@ async fn a_read_only_rule_keeps_the_place_where_outlook_runs_it() {
 }
 
 #[tokio::test]
+async fn the_rules_of_the_one_way_push_that_go_give_a_read_only_rule_no_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    for (id, name, sequence, address) in [
+        ("L1", "X", 1, "x@shop.example"),
+        ("L2", "Y", 2, "y@shop.example"),
+    ] {
+        put(
+            &core,
+            rule(name, vec![from(address)], vec![RuleAction::MarkRead]),
+        )
+        .await;
+        let mut pushed = inbox_rule(id, &format!("Flectar Mail: {name}"), sequence, address);
+        pushed["actions"]["stopProcessingRules"] = json!(true);
+        outlook.add(pushed);
+    }
+    outlook.add(forward(3));
+    core.db
+        .write(|conn| {
+            repo::server_rules::set_mirror(
+                conn,
+                1,
+                &Mirror {
+                    allowed: true,
+                    ids: vec!["L1".into(), "L2".into()],
+                    ..Mirror::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    sync(&core).await;
+    // The rules of the push went, and the new ones run after the rule that
+    // forwards.
+    assert_eq!(outlook.rule("L1"), None);
+    assert_eq!(outlook.rule("L2"), None);
+    assert_eq!(state(&core).await.unwrap().read_only[0].place, 0);
+}
+
+#[tokio::test]
 async fn a_move_that_needs_a_read_only_rule_to_move_goes_back() {
     // O4: Y and X have one place, just before the rule that forwards, so X
     // can't come after Y without a move of that rule.
@@ -1318,6 +1359,9 @@ async fn a_move_that_stops_part_way_ends_at_the_next_pass() {
         ],
         [1, 2, 3]
     );
+    // The rule that forwards has its place after the move of X, which Outlook
+    // did not have when the pass listed the rules.
+    assert_eq!(state(&core).await.unwrap().read_only[0].place, 1);
     assert_eq!(order(&core).await, vec![x, y]);
     assert!(
         log(&core)
