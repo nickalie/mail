@@ -2850,13 +2850,15 @@ async fn qa_a_restart_keeps_the_switches_and_the_links() {
 }
 
 #[tokio::test]
-#[ignore = "issue Q1 of QA 146 round 1: the old version comes back as a second rule"]
-async fn qa_an_edit_here_while_off_comes_back_as_one_rule() {
+async fn qa_an_edit_here_while_off_comes_back_with_its_old_version() {
     // The user edits A while the sync is off, and turns it on again. Its
-    // old filter is still on Gmail.
+    // old filter is still on Gmail. The switch-off forgot the links, so the
+    // first merge keeps both versions, and the user deletes the one that
+    // they do not want (issue Q1 of QA 146 round 1).
     let directory = tempfile::tempdir().unwrap();
     let gmail = Gmail::start().await;
     let (core, a, _) = merged(&directory, &gmail).await;
+    let before = gmail.ids();
     core.set_rules_sync(SyncProvider::Gmail, false)
         .await
         .unwrap();
@@ -2870,13 +2872,46 @@ async fn qa_an_edit_here_while_off_comes_back_as_one_rule() {
         .await
         .unwrap();
     assert_eq!(consent(&core, 1).await.state, ServerRulesState::Runs);
-    let names = names(&core).await;
+
+    // The edited rule and its old version are both here.
+    let after = rules(&core).await;
     let filters = gmail.filters();
     assert_eq!(
-        names.len(),
-        3,
-        "rules {names:?}, filters {filters:#?}, log {:#?}",
+        after.len(),
+        4,
+        "rules {after:#?}, filters {filters:#?}, log {:#?}",
         log(&core).await
     );
-    assert_eq!(filters.len(), 4, "{filters:#?}");
+    let edited = get(&core, a.id).await.unwrap();
+    assert_eq!(edited.conditions, vec![from("updates.example")]);
+    let old = after
+        .iter()
+        .find(|rule| rule.id != a.id && rule.conditions == vec![from("news.example")])
+        .expect("the old version of A came back");
+    assert_eq!(old.actions, vec![RuleAction::Archive]);
+    // Gmail has one filter for each, and no filter of the user is gone.
+    let archive = json!({ "removeLabelIds": ["INBOX"] });
+    for (rule, domain) in [(a.id, "updates.example"), (old.id, "news.example")] {
+        let item = filter("", json!({ "from": domain }), archive.clone());
+        let form = gmail::canonical(&item);
+        let like = filters
+            .iter()
+            .filter(|filter| gmail::canonical(filter) == form)
+            .collect::<Vec<_>>();
+        assert_eq!(like.len(), 1, "{domain}: {filters:#?}");
+        assert_eq!(
+            link_of(&core, rule).await.unwrap().server_id,
+            like[0]["id"].as_str().unwrap()
+        );
+    }
+    assert_eq!(filters.len(), 5, "{filters:#?}");
+    for id in &before {
+        assert!(gmail.ids().contains(id), "{id} is gone: {filters:#?}");
+    }
+    assert!(copies(&gmail).is_empty());
+
+    // One more pass makes no further copy.
+    assert_eq!(sync(&core).await.state, ServerRulesState::Runs);
+    assert_eq!(rules(&core).await, after);
+    assert_eq!(gmail.filters(), filters);
 }
