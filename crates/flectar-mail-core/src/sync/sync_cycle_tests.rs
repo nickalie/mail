@@ -2075,6 +2075,19 @@ async fn history_goes_on_past_a_header_fetch_the_server_turns_down() {
     server.await.unwrap();
 }
 
+async fn store_history(ctx: &SyncCtx, account_id: i64, history: MailHistory) {
+    ctx.db
+        .write(move |conn| {
+            let mut settings = repo::accounts::get_config(conn, account_id)?
+                .unwrap()
+                .settings;
+            settings.mail_history = history;
+            repo::accounts::set_settings(conn, account_id, &settings)
+        })
+        .await
+        .unwrap();
+}
+
 /// A bounded history download leaves the messages the ledger retries to it,
 /// rather than asking for them in every chunk, which kept a chunk the
 /// server wouldn't send from ever finishing (#968).
@@ -2103,6 +2116,21 @@ async fn bounded_history_leaves_ledger_messages_to_the_ledger() {
     let mut session = connect(&ctx, &config).await.unwrap();
     imap::select(&mut session, "INBOX").await.unwrap();
 
+    // The account got a longer history while this step ran for the earlier
+    // one, so the folder isn't complete.
+    let history_done = async || {
+        ctx.db
+            .read(move |conn| Ok(repo::folders::get(conn, folder_id)?.unwrap().backfill_done))
+            .await
+            .unwrap()
+    };
+    store_history(&ctx, config.id, MailHistory::All).await;
+    bounded_history_backfill(&ctx, &config, &mut session, &folder, MailHistory::OneMonth)
+        .await
+        .unwrap();
+    assert!(!history_done().await);
+
+    store_history(&ctx, config.id, MailHistory::OneMonth).await;
     bounded_history_backfill(&ctx, &config, &mut session, &folder, MailHistory::OneMonth)
         .await
         .unwrap();

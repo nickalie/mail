@@ -3656,7 +3656,15 @@ async fn bounded_history_backfill(
     let fid = folder.id;
     let changed = ctx
         .db
-        .write(move |conn| repo::folders::set_backfill(conn, fid, Some(min_uid), complete))
+        .write(move |conn| {
+            // A step for an earlier mail history doesn't complete the one the
+            // account has now. The app can stop before the worker sees the
+            // new setting, so the store must not say that it does.
+            let complete = complete
+                && repo::accounts::get_config(conn, account_id)?
+                    .is_some_and(|stored| stored.settings.mail_history == mail_history);
+            repo::folders::set_backfill(conn, fid, Some(min_uid), complete)
+        })
         .await?;
     if changed {
         ctx.bus
