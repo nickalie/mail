@@ -109,15 +109,15 @@ fn sender_key(conn: &Connection, account_id: i64, id: i64) -> Result<Option<Stri
     })))
 }
 
-/// When message `id` was encrypted, in seconds, or some time before: the
-/// earliest of its dates.
+/// A time in seconds at which message `id` was not encrypted yet, or just then:
+/// the earliest of its dates. Zero until Gmail gave its date, as the date of
+/// the app alone can be from after a send that it tried again.
 fn sent_at(conn: &Connection, id: i64) -> Result<i64> {
-    let sent: i64 = conn.query_row(
-        "SELECT MIN(date, COALESCE(internal_date, date)) FROM messages WHERE id = ?1",
+    Ok(conn.query_row(
+        "SELECT COALESCE(MIN(date, internal_date), 0) / 1000 FROM messages WHERE id = ?1",
         [id],
         |row| row.get(0),
-    )?;
-    Ok(sent / 1000)
+    )?)
 }
 
 /// The messages with a `raw_path` that can name a copy, with that path. Only

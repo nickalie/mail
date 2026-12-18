@@ -463,22 +463,6 @@ fn protected_sent_drafts_show_what_went_out() {
         // out, and opens through OpenPGP.
         let _ = std::fs::remove_dir(&keys);
         std::fs::rename(&away, &keys).unwrap();
-        // But not if the key is newer than the message: then the message was
-        // encrypted to a subkey that the keyring no longer has.
-        let move_date = |days: i64| {
-            core.db.write(move |conn| {
-                conn.execute(
-                    "UPDATE messages SET date = date + ?1 * 86400000
-                     WHERE subject = 'secret' AND is_outgoing = 1",
-                    [days],
-                )?;
-                Ok(())
-            })
-        };
-        move_date(-1).await.unwrap();
-        core.remove_gmail_sent_copies().await.unwrap();
-        assert!(encrypted.iter().all(|path| path.exists()));
-        move_date(1).await.unwrap();
         core.remove_gmail_sent_copies().await.unwrap();
         assert_eq!(holding(dir.path(), &secrets), Vec::<PathBuf>::new());
         let messages = open(&core, threads[0], 2).await;

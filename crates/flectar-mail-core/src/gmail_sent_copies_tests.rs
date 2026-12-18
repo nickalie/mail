@@ -337,6 +337,22 @@ async fn sender_keys(core: &Core, key: String) -> (Option<String>, Option<String
 }
 
 #[tokio::test]
+async fn the_key_check_uses_the_earliest_date_after_gmail_gave_one() {
+    let (_dir, core) = start().await;
+    let copy = mail_file(&core, 1, "gmail-sent-10.eml");
+    sent(&core, 1, 10, &copy, true).await;
+    for (dates, seconds) in [("9000, NULL", 0), ("9000, 5000", 5), ("4000, 5000", 4)] {
+        let found = core.db.write(move |conn| {
+            conn.execute_batch(&format!(
+                "UPDATE messages SET (date, internal_date) = ({dates}) WHERE id = 10"
+            ))?;
+            sent_at(conn, 10)
+        });
+        assert_eq!(found.await.unwrap(), seconds, "{dates}");
+    }
+}
+
+#[tokio::test]
 async fn the_key_check_uses_the_key_of_the_send_before_the_key_of_the_account() {
     let (_dir, core) = start().await;
     let (sent_key, account_key) = ("A".repeat(40), "B".repeat(40));
