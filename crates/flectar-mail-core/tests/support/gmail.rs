@@ -278,8 +278,8 @@ impl Gmail {
             ["drafts", "send"] => String::new(),
             // A draft that went out is a draft no more.
             ["drafts", id] if !self.drafts.get(*id).is_some_and(Draft::unsent) => return missing,
-            ["threads", id] if !self.has_thread(id) => return missing,
-            ["threads" | "drafts", id] => (*id).to_owned(),
+            ["threads", id, ..] if !self.has_thread(id) => return missing,
+            ["threads", id, ..] | ["drafts", id] => (*id).to_owned(),
             _ => String::new(),
         };
         let answer = match (method, parts.as_slice()) {
@@ -431,13 +431,25 @@ impl Gmail {
             }
             // "You can't apply labels to draft messages", Google's labels
             // guide says, and nothing says a client may take one off.
-            ("POST", ["messages", _, "modify"]) => {
+            ("POST", ["messages", _, "modify"]) if self.drafts[&draft].unsent() => {
                 self.calls.push(format!("modify {draft}"));
                 let error = json!({
                     "code": 400, "message": "Invalid label", "status": "INVALID_ARGUMENT",
                     "errors": [{"domain": "global", "reason": "invalidArgument"}],
                 });
                 return (400, json!({ "error": error }));
+            }
+            // The labels of other mail change as the account asks.
+            ("POST", ["messages" | "threads", _, "modify"]) => {
+                self.calls.push(format!("modify {draft}"));
+                let body: Value = serde_json::from_str(body).unwrap();
+                let labels = |key: &str| {
+                    let labels = body[key].as_array().into_iter().flatten();
+                    labels.map(|id| id.as_str().unwrap()).collect::<Vec<_>>()
+                };
+                let (add, remove) = (labels("addLabelIds"), labels("removeLabelIds"));
+                self.change(&draft, &add, &remove);
+                json!({})
             }
             _ => {
                 if method != "GET" {

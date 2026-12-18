@@ -20,6 +20,10 @@ type Task = Box<dyn FnOnce() + Send>;
 struct Headless {
     window: Option<Rc<MinimalSoftwareWindow>>,
     tasks: Option<std::sync::mpsc::Sender<Task>>,
+    /// Slint asked for a proxy before. It first asks for one for the whole
+    /// process, which only one test could give. The next one is for this
+    /// thread alone.
+    asked: std::cell::Cell<bool>,
 }
 
 struct Proxy(std::sync::mpsc::Sender<Task>);
@@ -46,6 +50,9 @@ impl Platform for Headless {
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
         let tasks = self.tasks.clone()?;
+        if !self.asked.replace(true) {
+            return None;
+        }
         Some(Box::new(Proxy(tasks)))
     }
 }
@@ -332,6 +339,7 @@ fn the_switch_of_a_rule_follows_the_question_and_the_rule() {
     slint::platform::set_platform(Box::new(Headless {
         window: Some(window.clone()),
         tasks: Some(sender),
+        ..Default::default()
     }))
     .unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
