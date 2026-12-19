@@ -8,5 +8,5 @@ antivirus or company network software installs in the system store;
 uses the same key as the others. The CA's own key was discarded. `gmail.pem`
 names the Gmail API's hosts and Gmail's IMAP server, for a local Gmail server
 that only the test process trusts. It is valid from 2020, so a machine whose
-clock runs behind accepts it too. Their long expiration is intentional to avoid time-sensitive
-CI.
+clock runs behind accepts it too. Their long expiration is intentional to avoid
+time-sensitive CI.

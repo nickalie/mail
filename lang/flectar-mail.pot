@@ -4382,6 +4382,13 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: ui/components/account-calendars.slint
+#: ui/dialogs/calendar-details-dialog.slint
+#: ui/dialogs/settings-dialog.slint
+#: ui/views/onboarding-view.slint
+msgid "JMAP"
+msgstr ""
+
+#: ui/components/account-calendars.slint
 #: ui/components/calendar.slint
 #: ui/dialogs/settings-dialog.slint
 msgid "Paused"
@@ -6409,6 +6416,7 @@ msgid "Maximize"
 msgstr ""
 
 #: ui/components/composer-fields.slint
+#: ui/dialogs/settings-dialog.slint
 msgid "Open in a new window"
 msgstr ""
 
@@ -8656,10 +8664,6 @@ msgid "Could not turn on sync: {}"
 msgstr ""
 
 #: ui/device-sync.slint
-msgid "Enter the sync server's address, such as https://sync.example.com."
-msgstr ""
-
-#: ui/device-sync.slint
 msgid "Could not remove the device: {}"
 msgstr ""
 
@@ -8760,14 +8764,6 @@ msgstr ""
 #: ui/device-sync.slint
 #: ui/views/onboarding-view.slint
 msgid "Recovery code"
-msgstr ""
-
-#: ui/device-sync.slint
-msgid "Sync server"
-msgstr ""
-
-#: ui/device-sync.slint
-msgid "Leave empty to use Flectar Mail Sync, or enter your own server."
 msgstr ""
 
 #: ui/device-sync.slint
@@ -9192,9 +9188,7 @@ msgid "The code expired. Get a new one on your other device."
 msgstr ""
 
 #: ui/device-sync.slint
-msgid ""
-"No sync on this server uses these words. Check each word, and the server "
-"address."
+msgid "No sync uses these words. Check each word."
 msgstr ""
 
 #: ui/device-sync.slint
@@ -11267,7 +11261,8 @@ msgstr ""
 #: ui/dialogs/settings-dialog.slint
 msgid ""
 "notifications alerts sounds desktop new mail unread count badge app icon "
-"dock taskbar background app refresh low power mode battery saver"
+"dock taskbar background app refresh low power mode battery saver window new "
+"window conversation"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
@@ -11421,6 +11416,10 @@ msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
 msgid "Show changes at once instead of sliding or growing."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
+msgid "No animations"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
@@ -12685,6 +12684,12 @@ msgid "Show how many unread Important messages are in your Inbox."
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
+msgid ""
+"Clicking a new-mail notification opens its conversation in a window of its "
+"own, leaving the main window as it is."
+msgstr ""
+
+#: ui/dialogs/settings-dialog.slint
 msgid "Keyboard shortcuts"
 msgstr ""
 
@@ -12944,11 +12949,6 @@ msgstr ""
 #: ui/dialogs/settings-dialog.slint
 #: ui/views/onboarding-view.slint
 msgid "POP3"
-msgstr ""
-
-#: ui/dialogs/settings-dialog.slint
-#: ui/views/onboarding-view.slint
-msgid "JMAP"
 msgstr ""
 
 #. The longest label, kept whole in one row.
