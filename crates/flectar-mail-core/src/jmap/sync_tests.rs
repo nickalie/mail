@@ -343,6 +343,7 @@ impl MockJmap {
             let get = line.starts_with("GET ");
             let upload = line.starts_with("POST /upload/");
             let download = line.starts_with("GET /download/");
+            let events = line.starts_with("GET /events");
             // GET /download/{accountId}/{blobId}/{name}?accept={type} HTTP/1.1
             let blob = if download {
                 line.split('/').nth(3).unwrap_or_default().to_owned()
@@ -366,6 +367,15 @@ impl MockJmap {
             }
             let mut body = vec![0; length];
             if stream.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            // Like a real server, keep the push stream open, here with no
+            // event. A stream that ends makes the worker start a pass.
+            if events {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+                if stream.get_mut().write_all(head.as_bytes()).await.is_ok() {
+                    std::future::pending::<()>().await;
+                }
                 return;
             }
             let mut status = "200 OK";
