@@ -202,11 +202,13 @@ fn composer(screen: &Screen) -> ComposerHarness {
     ui.set_attachments(ModelRc::new(VecModel::from(vec![
         ComposeAttachment {
             name: "Budget 2027.xlsx".into(),
-            detail: "XLSX · 18 KB".into(),
+            format: "XLSX".into(),
+            size: "18 KB".into(),
         },
         ComposeAttachment {
             name: "setup.exe".into(),
-            detail: "EXE · 2 MB".into(),
+            format: "EXE".into(),
+            size: "2 MB".into(),
         },
     ])));
     ui.show().unwrap();

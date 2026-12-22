@@ -76,13 +76,6 @@ pub(crate) struct MockGraph {
 
 impl MockGraph {
     pub async fn start(responses: Vec<Response>) -> Self {
-        let plain = responses.into_iter().map(|response| (response, ""));
-        Self::start_with_headers(plain.collect()).await
-    }
-
-    /// Answers with each response and its further header lines. A response
-    /// with status 0 closes the connection without an answer.
-    pub async fn start_with_headers(responses: Vec<(Response, &'static str)>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -97,7 +90,7 @@ impl MockGraph {
             .insert(token.clone(), format!("http://{address}"));
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for (response, more_headers) in responses {
+            for response in responses {
                 let (mut stream, _) =
                     tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
                         .await
@@ -133,6 +126,14 @@ impl MockGraph {
                         serde_json::Value::Null
                     } else if headers
                         .to_ascii_lowercase()
+                        .contains("content-type: application/octet-stream")
+                    {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD
+                            .encode(&bytes[header_end..header_end + length])
+                            .into()
+                    } else if headers
+                        .to_ascii_lowercase()
                         .contains("content-type: text/plain")
                     {
                         String::from_utf8(bytes[header_end..header_end + length].to_vec())
@@ -148,11 +149,18 @@ impl MockGraph {
                 }
                 let body = if matches!(response.status, 202 | 204) {
                     String::new()
+                } else if let Some(raw) = response.body.as_str() {
+                    raw.to_owned()
                 } else {
                     response.body.to_string()
                 };
+                let wait = if response.status == 429 {
+                    "Retry-After: 37\r\n"
+                } else {
+                    ""
+                };
                 let reply = format!(
-                    "HTTP/1.1 {} Mock\r\n{more_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {} Mock\r\n{wait}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     response.status,
                     body.len(),
                     body,
@@ -168,6 +176,20 @@ impl MockGraph {
         }
     }
 
+    pub async fn sign_in(&self, tokens: &crate::oauth::tokens::TokenProvider, account: i64) {
+        tokens
+            .store_initial(
+                account,
+                self.token.clone(),
+                Some(3600),
+                Some("test-refresh".into()),
+                "11111111-2222-4333-8444-555555555555".into(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
     pub async fn finish(&mut self) -> Vec<Request> {
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -181,7 +203,7 @@ impl MockGraph {
 
 impl Drop for MockGraph {
     fn drop(&mut self) {
-        unroute(&self.token);
+        endpoints().lock().unwrap().remove(&self.token);
         if let Some(task) = &self.task {
             task.abort();
         }

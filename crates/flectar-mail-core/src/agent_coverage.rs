@@ -170,7 +170,8 @@ fn coverage(
                         .flatten()
                         .is_none()
             }
-            MailProtocol::Exchange => repo::ews::synced_folders(conn, account_id)?
+            // Graph keeps the state of its folders as Exchange does.
+            MailProtocol::Exchange | MailProtocol::Graph => repo::ews::synced_folders(conn, account_id)?
                 .iter()
                 .filter(|state| synced.iter().any(|folder| folder.id == state.id))
                 .any(|state| state.item_state.is_none() || state.listing),
@@ -239,7 +240,8 @@ mod tests {
         testutil::seed_account(&conn);
         conn.execute_batch(&format!(
             "UPDATE accounts SET mail_protocol = '{protocol}',
-                provider = IIF('{protocol}' = 'gmail', 'gmail', 'generic'),
+                provider = CASE '{protocol}' WHEN 'gmail' THEN 'gmail'
+                    WHEN 'graph' THEN 'microsoft' ELSE 'generic' END,
                 ews_url = IIF('{protocol}' = 'exchange', 'https://mail.example/ews', ''),
                 sync_state = 'idle', caught_up_at = {CAUGHT_UP};
              UPDATE folders SET role = 'inbox', backfill_done = 1, server_only_unseen = 3
@@ -302,6 +304,11 @@ mod tests {
                 "exchange",
                 "UPDATE folders SET ews_id = 'inbox', ews_item_state = 's1', ews_listing = 1",
                 "UPDATE folders SET ews_listing = 0",
+            ),
+            (
+                "graph",
+                "UPDATE folders SET ews_id = 'inbox', ews_listing = 1",
+                "UPDATE folders SET ews_item_state = 's1', ews_listing = 0",
             ),
             (
                 "pop3",

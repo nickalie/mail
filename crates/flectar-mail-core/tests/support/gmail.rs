@@ -85,6 +85,9 @@ pub struct Gmail {
     /// The same as `held`, but for a read in the metadata format, as a pass
     /// of the history reads a thread that changed.
     pub held_metadata: Option<Held>,
+    /// Signal when the next read of the history arrives and wait for
+    /// permission to answer it.
+    pub hold_history: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// The address of the account, when it is not `me@gmail.example`.
     pub address: Option<String>,
 }
@@ -610,12 +613,16 @@ async fn serve(
         return Ok(());
     };
     let target = rest.split(' ').next().unwrap();
-    if target.starts_with("/upload/gmail/v1/users/me/drafts") {
-        let hold = gmail.lock().unwrap().hold_upload.take();
-        if let Some((started, resume)) = hold {
-            let _ = started.send(());
-            let _ = resume.await;
-        }
+    let hold = if target.starts_with("/upload/gmail/v1/users/me/drafts") {
+        gmail.lock().unwrap().hold_upload.take()
+    } else if target.starts_with("/gmail/v1/users/me/history") {
+        gmail.lock().unwrap().hold_history.take()
+    } else {
+        None
+    };
+    if let Some((started, resume)) = hold {
+        let _ = started.send(());
+        let _ = resume.await;
     }
     let (status, kind, answer) = if target == "/batch/gmail/v1" {
         let mut parts = String::new();

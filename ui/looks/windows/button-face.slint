@@ -6,12 +6,14 @@ import { EdgeLine, Win } from "win.slint";
 // What a Button looks like in the Windows look (docs/design-system.md,
 // Looks): WinUI's Button. A flat face inside a faint outline with one
 // stronger line, and the accent for the main action. A toggle that's on takes
-// the accent too, as a checked ToggleButton does. A disabled button turns
-// gray, whatever fills it.
+// the accent too, as a checked ToggleButton does. The chosen button of a dialog
+// stays plain, since a ContentDialog gives the accent to one button at most. A
+// disabled button turns gray, whatever fills it.
 export component ButtonFace inherits Rectangle {
     // The content.
     in property <string> text;
     in property <image> icon;
+    in property <length> trailing-space;
     in property <bool> has-icon;
     in property <bool> colorize-icon;
     in property <length> icon-size;
@@ -22,6 +24,7 @@ export component ButtonFace inherits Rectangle {
     in property <bool> destructive;
     // The state.
     in property <bool> selected;
+    in property <bool> chosen;
     in property <bool> enabled;
     in property <bool> hovered;
     in property <bool> pressed;
@@ -64,11 +67,11 @@ export component ButtonFace inherits Rectangle {
 
     label-row := HorizontalBox {
         padding-left: LayoutMetrics.button-padding;
-        padding-right: LayoutMetrics.button-padding;
+        padding-right: LayoutMetrics.button-padding + root.trailing-space;
         padding-top: 0px;
         padding-bottom: 1px;
         spacing: 8px;
-        alignment: center;
+        alignment: root.trailing-space > 0px ? start : center;
         cross-axis-alignment: center;
 
         if root.has-icon : Image {
@@ -86,7 +89,7 @@ export component ButtonFace inherits Rectangle {
             color: root.foreground;
             font-size: TypeScale.body;
             font-weight: 400;
-            horizontal-alignment: center;
+            horizontal-alignment: root.trailing-space > 0px ? left : center;
             vertical-alignment: center;
             overflow: root.label-overflow;
             wrap: root.wrap-label ? word-wrap : no-wrap;

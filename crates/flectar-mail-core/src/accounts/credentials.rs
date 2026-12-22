@@ -8,10 +8,12 @@ use crate::error::{CoreError, Result};
 use std::borrow::Cow;
 use std::sync::Arc;
 
+#[cfg(any(test, debug_assertions))]
+mod development_file;
+#[cfg(any(test, debug_assertions))]
+pub use development_file::DevelopmentFileCredentialStore;
 #[cfg(desktop)]
 mod system;
-#[cfg(all(desktop, any(test, debug_assertions)))]
-pub use system::DevelopmentFileCredentialStore;
 #[cfg(desktop)]
 pub use system::SystemCredentialStore;
 #[cfg(desktop)]
@@ -20,6 +22,10 @@ mod migrating;
 mod sealed_file;
 #[cfg(desktop)]
 pub use migrating::MigratingCredentialStore;
+#[cfg(desktop)]
+mod portal;
+#[cfg(desktop)]
+pub use portal::{PortalCredentialStore, PortalSecret};
 #[cfg(desktop)]
 pub use sealed_file::SealedFileCredentialStore;
 

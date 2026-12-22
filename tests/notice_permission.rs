@@ -92,14 +92,26 @@ fn the_permission_notice_fits_and_its_buttons_answer() {
     notice.on_dismiss(move || closed.borrow_mut().push("close"));
     ui.show().unwrap();
 
-    for (action, text) in [
+    for (name, action, text) in [
         (
+            "send",
             "allow-send",
-            "Microsoft needs your permission before Flectar Mail can send mail from megan.bowen@contoso.example. Your message waits until you allow it.",
+            "Microsoft blocked SMTP for megan.bowen@\u{200b}contoso.example. Allow Flectar Mail to send queued messages through Microsoft Graph?",
         ),
         (
+            "upload",
+            "allow-send",
+            "Large attachments from megan.bowen@\u{200b}contoso.example need a draft in Microsoft 365. Allow Flectar Mail to read, write and send mail?",
+        ),
+        (
+            "browser",
             "cancel-allow",
-            "Allow Flectar Mail to send mail in your browser. Your message goes out after that.",
+            "Finish signing in to megan.bowen@\u{200b}contoso.example in your browser to send your queued mail.",
+        ),
+        (
+            "denied",
+            "allow-send",
+            "Microsoft did not grant permission for megan.bowen@\u{200b}contoso.example. Try again or contact your administrator.",
         ),
     ] {
         notice.set_action(action.into());
@@ -110,7 +122,7 @@ fn the_permission_notice_fits_and_its_buttons_answer() {
             for dark in [false, true] {
                 ui.set_dark(dark);
                 let theme = if dark { "dark" } else { "light" };
-                render(&window, width, height, &format!("{action}-{size}-{theme}"));
+                render(&window, width, height, &format!("{name}-{size}-{theme}"));
             }
             let toast = ui.get_toast_height();
             assert!(toast < 180.0, "{action} on a {size} is {toast} high");

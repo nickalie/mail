@@ -1,10 +1,6 @@
-//! Minimal Microsoft Graph client: mint a Teams online meeting, write events
-//! into the user's Outlook / Microsoft 365 calendar, and pull calendars +
-//! events back (calendarView delta) for two-way sync - Microsoft has no
-//! CalDAV endpoint, so Graph is the only calendar API for these accounts.
-//!
-//! Auth is a delegated (per-user) Graph access token obtained separately from
-//! the mail token, see `oauth::tokens::TokenProvider::access_token_for_scope`.
+//! Microsoft Graph transport, Outlook mail and calendar, and Teams meetings.
+//! Mail uses a delegated token for the account's mailbox protocol. Optional
+//! features obtain their own scoped tokens through the same token provider.
 
 use crate::error::{CoreError, Result};
 use crate::http_body;
@@ -26,6 +22,35 @@ fn graph_http_client(owner: Owner) -> Result<reqwest::Client> {
     });
     HTTP.get(owner)
         .map_err(|error| CoreError::Network(format!("graph HTTP client: {error}")))
+}
+
+pub(crate) mod contacts;
+pub mod directory;
+pub(crate) mod mail;
+
+/// Requests always validate the destination before a test can substitute
+/// its loopback server. Production never follows HTTP redirects.
+fn transport(owner: Owner, url: url::Url, _token: &str) -> Result<(url::Url, reqwest::Client)> {
+    #[cfg(test)]
+    let (url, client) = match test_server::endpoint(_token) {
+        Some(origin) => {
+            let mut local = url::Url::parse(&origin).expect("mock origin");
+            local.set_path(url.path());
+            local.set_query(url.query());
+            (
+                local,
+                crate::net::tls::client_builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+            )
+        }
+        None => (url, graph_http_client(owner)?),
+    };
+    #[cfg(not(test))]
+    let client = graph_http_client(owner)?;
+    Ok((url, client))
 }
 
 /// A created Teams online meeting (only the fields we surface today).
@@ -71,29 +96,6 @@ pub struct GraphTimes {
     pub all_day: bool,
 }
 
-/// Where a request to `url` goes, and the client that sends it: Graph, or
-/// in tests the stand-in server that gave out `access_token`.
-fn endpoint(
-    owner: Owner,
-    access_token: &str,
-    url: url::Url,
-) -> Result<(url::Url, reqwest::Client)> {
-    #[cfg(test)]
-    if let Some(origin) = test_server::endpoint(access_token) {
-        let mut local = url::Url::parse(&origin).expect("mock origin");
-        local.set_path(url.path());
-        local.set_query(url.query());
-        let client = crate::net::tls::client_builder()
-            .no_proxy()
-            .build()
-            .unwrap();
-        return Ok((local, client));
-    }
-    #[cfg(not(test))]
-    let _ = access_token;
-    Ok((url, graph_http_client(owner)?))
-}
-
 /// Send a JSON request to Graph. `path_or_url` is either a v1.0 path
 /// (`/me/events`) or an absolute URL (delta/next links come back absolute).
 /// `prefer` is a `Prefer` header for the body representation. `401`/`403` map
@@ -107,9 +109,8 @@ async fn request_raw(
     body: Option<&serde_json::Value>,
     prefer: Option<&str>,
 ) -> Result<(u16, String)> {
-    let (url, client) = endpoint(owner, access_token, validated_graph_url(path_or_url)?)?;
-    // reqwest is built without the `json` feature here, so set the body/headers
-    // by hand rather than `.json()`.
+    let url = validated_graph_url(path_or_url)?;
+    let (url, client) = transport(owner, url, access_token)?;
     let mut req = client.request(method, url).bearer_auth(access_token);
     if let Some(prefer) = prefer {
         req = req.header("Prefer", prefer);
@@ -183,11 +184,15 @@ async fn request_json(
 /// A request that never got an answer. Unreachable is offline, as for the
 /// other calendar servers, so calendar sync and its queued changes wait for
 /// the network instead of failing.
+/// URLs may contain delta tokens or pre-authorized upload credentials.
 fn send_error(error: reqwest::Error) -> CoreError {
     if error.is_connect() || error.is_timeout() {
         CoreError::Offline
     } else {
-        CoreError::Network(format!("graph request failed: {error}"))
+        CoreError::Network(format!(
+            "Microsoft Graph request failed: {}",
+            error.without_url()
+        ))
     }
 }
 
@@ -235,6 +240,26 @@ fn graph_resource_url(segments: &[&str]) -> Result<url::Url> {
     Ok(url)
 }
 
+/// Graph can express a resource key as /collection/id or /collection('id').
+/// Split before decoding so encoded slashes stay part of the key.
+fn resource_key<'a>(path: &'a [&str], collection: &str) -> Option<(String, &'a [&'a str])> {
+    use percent_encoding::percent_decode_str;
+    let (segment, rest) = path.split_first()?;
+    let segment = percent_decode_str(segment).decode_utf8().ok()?;
+    if segment.eq_ignore_ascii_case(collection) {
+        let (key, rest) = rest.split_first()?;
+        return Some((
+            percent_decode_str(key).decode_utf8().ok()?.into_owned(),
+            rest,
+        ));
+    }
+    let (name, key) = segment.split_once("('")?;
+    if !name.eq_ignore_ascii_case(collection) {
+        return None;
+    }
+    Some((key.strip_suffix("')")?.replace("''", "'"), rest))
+}
+
 fn response_excerpt(body: &str) -> String {
     http_body::single_line_excerpt(body, 512)
 }
@@ -246,142 +271,6 @@ async fn post(
     body: &serde_json::Value,
 ) -> Result<serde_json::Value> {
     request_json(owner, reqwest::Method::POST, access_token, path, Some(body)).await
-}
-
-/// The most Graph takes in the body of one request.
-const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// How long sending one message may take in all, from the connection to
-/// Graph's answer.
-const SEND_MIME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-
-/// What Graph made of a message handed to it. Only an accepted one goes out.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum MimeSend {
-    Accepted,
-    /// The mailbox may not send as the message's sender.
-    SenderRefused(String),
-    /// Graph turned the message down for the reason given, or with
-    /// `forbidden` the app or the mailbox.
-    Refused {
-        reason: String,
-        forbidden: bool,
-    },
-    /// The message is over what one request carries.
-    TooLarge,
-}
-
-/// Whether `raw` fits in one request of [`send_mime`], which carries it in
-/// base64.
-pub(crate) fn fits_send_mime(raw: &[u8]) -> bool {
-    raw.len().div_ceil(3).saturating_mul(4) <= MAX_REQUEST_BODY_BYTES
-}
-
-/// Send the complete message `raw` with `POST /me/sendMail`, which takes it
-/// in base64 as `text/plain`. Graph reads the recipients from its fields, so
-/// `raw` keeps its Bcc. Exchange files the copy in Sent Items.
-///
-/// `deadline` is as in [`crate::smtp::send_raw_before`]: the request never
-/// starts after it, and stops at it. `before_send` runs just before the
-/// request goes out, from where Graph may take the message. A request that
-/// then ends without Graph's own answer is [`CoreError::SendUncertain`],
-/// never a failure to try again. Only a connection that never opened is a
-/// network failure, which is tried again.
-pub(crate) async fn send_mime(
-    owner: Owner,
-    access_token: &str,
-    raw: &[u8],
-    deadline: Option<i64>,
-    before_send: crate::smtp::BeforeEnd,
-) -> Result<MimeSend> {
-    use base64::Engine;
-    if !fits_send_mime(raw) {
-        return Ok(MimeSend::TooLarge);
-    }
-    let url = validated_graph_url("/me/sendMail")?;
-    let (url, client) = endpoint(owner, access_token, url)?;
-    let body = base64::engine::general_purpose::STANDARD.encode(raw);
-    before_send.await?;
-    let mut timeout = crate::net::timeouts::scaled(SEND_MIME_TIMEOUT);
-    if let Some(deadline) = deadline {
-        let left = deadline.saturating_sub(crate::models::now_ms());
-        if left <= 0 {
-            return Err(CoreError::Network(
-                "the time to send this message ended before it went out".into(),
-            ));
-        }
-        timeout = timeout.min(std::time::Duration::from_millis(left.unsigned_abs()));
-    }
-    let request = client
-        .post(url)
-        .bearer_auth(access_token)
-        .timeout(timeout)
-        .header(reqwest::header::CONTENT_TYPE, "text/plain")
-        .body(body);
-    let uncertain = |what: String| {
-        CoreError::SendUncertain(format!(
-            "Microsoft 365 may have accepted the message, but {what}; check Sent before sending it again"
-        ))
-    };
-    let response = request.send().await.map_err(|error| {
-        if error.is_connect() {
-            // Worded as a lost connection, which a send waits out.
-            CoreError::Network(format!("could not connect to Microsoft Graph: {error}"))
-        } else {
-            uncertain(format!("its reply never came ({error})"))
-        }
-    })?;
-    let status = response.status().as_u16();
-    if (200..300).contains(&status) {
-        return Ok(MimeSend::Accepted);
-    }
-    let named_wait = crate::net::retry_after::of(response.headers());
-    let text = http_body::text(
-        response,
-        MAX_GRAPH_RESPONSE_BODY_BYTES,
-        "Microsoft Graph response",
-    )
-    .await
-    .unwrap_or_default();
-    if let Some(limit) = throttled(status, named_wait, &text) {
-        return Err(limit);
-    }
-    let (code, reason) = graph_error(&text);
-    let reason = format!("HTTP {status}: {reason}");
-    Ok(match (status, code.as_str()) {
-        (413, _) | (_, "ErrorMessageSizeExceeded") => MimeSend::TooLarge,
-        (_, "ErrorSendAsDenied") => MimeSend::SenderRefused(reason),
-        (401, _) => {
-            return Err(CoreError::Auth(format!(
-                "Microsoft Graph rejected the sign-in ({reason})"
-            )));
-        }
-        // A gateway that gave up on the mailbox server doesn't know whether
-        // that took the message.
-        (502 | 504, _) => return Err(uncertain(format!("didn't confirm it ({reason})"))),
-        (408 | 500.., _) => {
-            return Err(CoreError::Network(format!(
-                "Microsoft Graph can't take the message right now ({reason})"
-            )));
-        }
-        _ => MimeSend::Refused {
-            reason,
-            forbidden: status == 403,
-        },
-    })
-}
-
-/// The code of a Graph error response, and the code with its message, as
-/// "ErrorSendAsDenied: The user account doesn't have ...".
-fn graph_error(body: &str) -> (String, String) {
-    let parsed = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
-    let field = |name: &str| parsed["error"][name].as_str().unwrap_or_default().trim();
-    let code = field("code").to_owned();
-    let reason = match (code.as_str(), field("message")) {
-        ("", "") => response_excerpt(body),
-        (code, "") => code.to_owned(),
-        (code, message) => format!("{code}: {}", response_excerpt(message)),
-    };
-    (code, reason)
 }
 
 /// Create an ad-hoc Teams meeting via `POST /me/onlineMeetings`.

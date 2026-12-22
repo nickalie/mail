@@ -3,8 +3,10 @@
 //! by searching their names, as the sender picker finds an address, and opens on the font in
 //! use.
 //!
-//! Desktops list them. Phones don't: Android's and iOS's fonts aren't files the composer
-//! reads, and HarmonyOS's are the system's own.
+//! Desktops and OpenHarmony's 2in1 form factor list them. Phones and tablets don't:
+//! Android's and iOS's fonts aren't files the composer reads, and OpenHarmony lists the
+//! system's fonts to apps only on PCs and 2-in-1 devices, though every device has them in
+//! `/system/fonts`.
 //!
 //! Listing them reads every font file's names, so it happens once. A compose editor loads the
 //! system's fonts anyway, and lists them from its own database when it's made. Without one,
@@ -21,6 +23,48 @@ static LOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn cached_families() -> Option<Arc<[SharedString]>> {
     FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Settings can load the font picker before the first editor opens. Both must
+/// see the same faces, whichever fills the cache first.
+pub(crate) fn system_fonts() -> Database {
+    let mut db = Database::new();
+    db.load_system_fonts();
+    // OpenHarmony ships no Fontconfig, so fontdb's system scan finds
+    // nothing; load the platform font directory explicitly. Without it the
+    // composer falls back to the bundled UI font alone, which has no CJK
+    // coverage (typed Chinese renders as missing glyphs).
+    if let Some(fonts) = crate::platform::email_fonts() {
+        db.load_fonts_dir(fonts.dir);
+    }
+    if cfg!(target_os = "macos") {
+        remove_bitmap_only_monospace_fonts(&mut db);
+    }
+    db
+}
+
+/// macOS's GB18030 Bitmap has a bitmap header (`bhed`) in place of `head`.
+/// That leaves cosmic-text 0.19 with zero units per em and infinite advances.
+/// It caches monospaced faces at startup and tries them before the Han fallback.
+/// Keep fonts with a regular header, including those with embedded bitmaps.
+pub(crate) fn remove_bitmap_only_monospace_fonts(db: &mut Database) {
+    use cosmic_text::skrifa::{FontRef, Tag};
+
+    let bitmap_only = |data: &[u8], index| {
+        FontRef::from_index(data, index).is_ok_and(|font| {
+            font.table_data(Tag::new(b"head")).is_none()
+                && font.table_data(Tag::new(b"bhed")).is_some()
+        })
+    };
+    let unusable = db
+        .faces()
+        .filter(|face| face.monospaced)
+        .map(|face| face.id)
+        .filter(|&id| db.with_face_data(id, bitmap_only) == Some(true))
+        .collect::<Vec<_>>();
+    for id in unusable {
+        db.remove_face(id);
+    }
 }
 
 /// The families of the fonts `db` loaded from files, each once, in alphabetical order. Fonts
@@ -64,9 +108,7 @@ fn load() -> Arc<[SharedString]> {
     if let Some(families) = cached_families() {
         return families;
     }
-    let mut db = Database::new();
-    db.load_system_fonts();
-    let families: Arc<[SharedString]> = families_in(&db).into();
+    let families: Arc<[SharedString]> = families_in(&system_fonts()).into();
     let mut slot = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = slot.as_ref() {
         return Arc::clone(existing);
@@ -168,7 +210,7 @@ where
     T: ComponentHandle + 'static,
     for<'a> InstalledFonts<'a>: slint::Global<'a, T>,
 {
-    if !cfg!(desktop) {
+    if !crate::platform::lists_installed_fonts() {
         return;
     }
     let fonts = window.global::<InstalledFonts>();
@@ -202,6 +244,24 @@ mod tests {
             stretch: Stretch::Normal,
             monospaced: false,
         }
+    }
+
+    #[test]
+    fn picker_omits_the_bitmap_only_face_of_a_collection() {
+        let mut db = Database::new();
+        db.load_font_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/test-fonts/ComposerFallback.ttc"
+        ))
+        .unwrap();
+        assert_eq!(families_in(&db).len(), 3);
+        remove_bitmap_only_monospace_fonts(&mut db);
+        let families = families_in(&db);
+        let names = families
+            .iter()
+            .map(SharedString::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["Flectar Mono Test", "Flectar Outline Test"]);
     }
 
     #[test]

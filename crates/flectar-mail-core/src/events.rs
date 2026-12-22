@@ -58,6 +58,13 @@ pub struct TransferReport {
     pub error: Option<String>,
 }
 
+/// The mail accounts a JMAP account's Session lists besides its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedAccountsListed {
+    pub account_id: i64,
+    pub accounts: Vec<crate::jmap::client::SessionMailAccount>,
+}
+
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
     SyncProgress(SyncProgress),
@@ -73,13 +80,8 @@ pub enum CoreEvent {
         state: String,
         error: Option<String>,
     },
-    /// Sends of a Microsoft account wait for the user to let the app send
-    /// its mail through Microsoft Graph, as Microsoft refuses its SMTP
-    /// sign-in (see [`crate::Core::allow_sending_through_graph`]).
-    SendPermissionNeeded {
-        account_id: i64,
-        action_ids: Vec<i64>,
-    },
+    /// Reload the durable list, including any requests missed during startup.
+    SendPermissionsChanged,
     /// Mail transfers to other accounts ended, done or failed.
     TransfersFinished(TransferReport),
     /// A sync found another number of an account's older unread messages
@@ -166,6 +168,10 @@ pub enum CoreEvent {
     /// reminder settings changed. Changes a sync brings come as
     /// [`Self::CalendarUpdated`].
     RemindersChanged,
+    /// Calendar mail is owed: a JMAP server refused to tell the people of a
+    /// meeting of a change made here, which this app tells them of by mail
+    /// then (see [`crate::calendar_mail`]).
+    CalendarMailOwed,
     /// A local edit lost against the server (kept as a conflict copy).
     CalendarConflict {
         event_id: i64,
@@ -181,6 +187,12 @@ pub enum CoreEvent {
     /// Accounts were added or changed outside the account screens, such as
     /// by another device through Flectar Mail Sync. Sync never removes one.
     AccountsChanged,
+    /// A JMAP account's Session was read again, listing the mail accounts
+    /// besides its own that the server shares with it.
+    SharedAccountsListed(Box<SharedAccountsListed>),
+    /// Shared mailboxes were added or removed by themselves, as their server
+    /// started or stopped sharing them.
+    SharedMailboxesChanged,
     /// Another device blocked a sender, or stopped blocking one, through
     /// Flectar Mail Sync.
     BlockedSendersChanged,

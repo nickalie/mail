@@ -6,7 +6,7 @@ import { Button } from "components/button.slint";
 import { LineEdit, Switch } from "components/controls.slint";
 import { FocusVisibleScope } from "components/focus-visible-scope.slint";
 import { SettingsCard } from "components/settings-components.slint";
-import { AppTheme, LayoutMetrics } from "design-system.slint";
+import { AppTheme, LayoutMetrics, TabStripMetrics } from "design-system.slint";
 import { TypeScale } from "typography.slint";
 import { Badge } from "components/badge.slint";
 import { DialogBack } from "dialog-back.slint";
@@ -50,8 +50,18 @@ export global SyncUi {
 
     // The open dialog: "", "join", "invite" or "redeem".
     in-out property <string> dialog;
-    // How the join dialog connects: "code", "qr", "scan" or "recovery".
+    // The welcome screen starts on "choose". Settings picks a method directly.
     in-out property <string> join-method: "code";
+    public function open-join(method: string) {
+        SyncUi.join-method = method;
+        SyncUi.dialog = "join";
+        if method == "qr" {
+            SyncUi.join-show-qr();
+        } else if method == "scan" {
+            SyncUi.scan();
+        }
+    }
+
     // This device can scan QR codes with its camera.
     in property <bool> can-scan;
     // Devices can pair by QR code: any device shows one, and phones scan.
@@ -97,8 +107,8 @@ export global SyncUi {
     in property <int> yearly-saving;
     // The prices include tax; otherwise tax is added where it applies.
     in property <bool> tax-included;
-    // This build may send people to the web checkout. Builds sold through a
-    // store that requires its own in-app purchases only show the state.
+    // This copy may send people to the web checkout. Copies a store that
+    // requires its own in-app purchases installed only show the state.
     in property <bool> can-buy: true;
 
     // Adding a device: "", "starting", "code", "request", "waiting", "added",
@@ -227,12 +237,11 @@ component ActionCard inherits Rectangle {
     in property <color> heading;
     in property <color> secondary-text;
     in property <color> faint-text;
-    // Width of the buttons area beside the note, when not compact.
+    // Width of the buttons area beside the note, when not compact. A button
+    // whose label needs more makes it wider.
     in property <length> actions-width: 190px;
-    // Height of the buttons area: one row, or a stack below a compact note.
-    in property <length> actions-height: 32px;
 
-    height: note-text.y + note-text.height + (root.compact ? root.actions-height + 42px : 22px);
+    height: note-text.y + note-text.height + (root.compact ? actions.height + 42px : 22px);
     vertical-stretch: 0;
 
     card := SettingsCard {
@@ -256,20 +265,24 @@ component ActionCard inherits Rectangle {
     note-text := Text {
         x: 48px;
         y: card.content-y + 14px;
-        width: root.compact ? parent.width - 68px : parent.width - root.actions-width - 90px;
-        height: max(42px, self.preferred-height);
+        width: root.compact ? parent.width - 68px : parent.width - actions.width - 90px;
+        height: max(42px, self.preferred-height, root.compact ? 0px : actions.height);
         text: root.note;
         color: root.secondary-text;
         font-size: TypeScale.caption;
         wrap: word-wrap;
         vertical-alignment: center;
     }
-    HorizontalLayout {
+    // The buttons fill a row, and those that don't fit on it wrap onto the
+    // next, so each one's `min-width` is the room its label needs. The rows
+    // are measured from the `height` set on the buttons here.
+    actions := FlexboxLayout {
         x: root.compact ? 20px : parent.width - self.width - 20px;
         y: root.compact ? note-text.y + note-text.height + 25px : note-text.y + (note-text.height - self.height) / 2;
-        width: root.compact ? parent.width - 40px : root.actions-width;
-        height: root.actions-height;
+        width: root.compact ? parent.width - 40px : max(root.actions-width, self.min-width);
+        height: self.preferred-height;
         spacing: 8px;
+        alignment: stretch;
         @children
     }
 }
@@ -296,7 +309,7 @@ component PeriodChoice inherits FocusVisibleScope {
 
     Rectangle {
         border-radius: LayoutMetrics.corner-base * 1.5;
-        background: root.selected ? AppTheme.surface : transparent;
+        background: root.selected ? (TabStripMetrics.layered ? AppTheme.control-face-top : AppTheme.surface) : transparent;
         border-width: root.focus-visible ? 2px : root.selected ? 1px : 0px;
         border-color: root.focus-visible ? AppTheme.accent : AppTheme.border;
         HorizontalLayout {
@@ -368,7 +381,7 @@ component PricingCard inherits Rectangle {
     border-radius: LayoutMetrics.corner-base * 1.2;
     border-width: 2px;
     border-color: AppTheme.accent;
-    background: AppTheme.surface-raised;
+    background: TabStripMetrics.layered ? AppTheme.control-bg : AppTheme.surface-raised;
     VerticalLayout {
         padding: 22px;
         spacing: 10px;
@@ -403,6 +416,7 @@ component PricingCard inherits Rectangle {
             text: root.detail;
             color: AppTheme.secondary;
             font-size: TypeScale.caption;
+            wrap: word-wrap;
         }
         Rectangle {
             height: 1px;
@@ -594,16 +608,6 @@ export component SyncSettingsPage inherits VerticalBox {
     // recovery code, and showing or scanning a QR code where that works.
     private property <int> join-options: SyncUi.qr-pairing || SyncUi.can-scan ? 3 : 2;
 
-    function open-join(method: string) {
-        SyncUi.join-method = method;
-        SyncUi.dialog = "join";
-        if method == "qr" {
-            SyncUi.join-show-qr();
-        } else if method == "scan" {
-            SyncUi.scan();
-        }
-    }
-
     padding-top: root.compact ? LayoutMetrics.compact-header-height + 16px : 28px;
     padding-bottom: 32px;
     spacing: 10px;
@@ -615,6 +619,7 @@ export component SyncSettingsPage inherits VerticalBox {
         font-size: TypeScale.display;
         font-weight: 600;
         letter-spacing: -0.5px;
+        wrap: word-wrap;
         vertical-alignment: center;
     }
     Text {
@@ -662,6 +667,8 @@ export component SyncSettingsPage inherits VerticalBox {
         secondary-text: root.secondary-text;
         faint-text: root.faint-text;
         Button {
+            height: LayoutMetrics.medium-control-height;
+            min-width: self.content-width;
             text: @tr("Turn on sync");
             primary: true;
             enabled: !SyncUi.busy;
@@ -681,24 +688,24 @@ export component SyncSettingsPage inherits VerticalBox {
         icon: Icons.link;
         icon-color: root.accent;
         actions-width: root.join-options == 3 ? 430px : 286px;
-        // The labels don't fit side by side on a phone.
-        actions-height: root.compact ? root.join-options * 32px + (root.join-options - 1) * 8px : 32px;
         surface: root.surface;
         card-border-color: root.card-border-color;
         heading: root.heading;
         secondary-text: root.secondary-text;
         faint-text: root.faint-text;
+        // The labels don't fit side by side on a phone.
         if root.compact : VerticalLayout {
+            horizontal-stretch: 1;
             spacing: 8px;
-            Button { height: LayoutMetrics.small-control-height; text: @tr("Enter code"); enabled: !SyncUi.busy; clicked => { root.open-join("code"); } }
-            if SyncUi.can-scan : Button { height: LayoutMetrics.small-control-height; text: @tr("Scan QR code"); enabled: !SyncUi.busy; clicked => { root.open-join("scan"); } }
-            if SyncUi.qr-pairing && !SyncUi.can-scan : Button { height: LayoutMetrics.small-control-height; text: @tr("Show QR code"); enabled: !SyncUi.busy; clicked => { root.open-join("qr"); } }
-            Button { height: LayoutMetrics.small-control-height; text: @tr("Recovery code"); enabled: !SyncUi.busy; clicked => { root.open-join("recovery"); } }
+            Button { height: LayoutMetrics.small-control-height; text: @tr("Enter code"); enabled: !SyncUi.busy; clicked => { SyncUi.open-join("code"); } }
+            if SyncUi.can-scan : Button { height: LayoutMetrics.small-control-height; text: @tr("Scan QR code"); enabled: !SyncUi.busy; clicked => { SyncUi.open-join("scan"); } }
+            if SyncUi.qr-pairing && !SyncUi.can-scan : Button { height: LayoutMetrics.small-control-height; text: @tr("Show QR code"); enabled: !SyncUi.busy; clicked => { SyncUi.open-join("qr"); } }
+            Button { height: LayoutMetrics.small-control-height; text: @tr("Recovery code"); enabled: !SyncUi.busy; clicked => { SyncUi.open-join("recovery"); } }
         }
-        if !root.compact : Button { text: @tr("Enter code"); enabled: !SyncUi.busy; clicked => { root.open-join("code"); } }
-        if !root.compact && SyncUi.can-scan : Button { text: @tr("Scan QR code"); enabled: !SyncUi.busy; clicked => { root.open-join("scan"); } }
-        if !root.compact && SyncUi.qr-pairing && !SyncUi.can-scan : Button { text: @tr("Show QR code"); enabled: !SyncUi.busy; clicked => { root.open-join("qr"); } }
-        if !root.compact : Button { text: @tr("Recovery code"); enabled: !SyncUi.busy; clicked => { root.open-join("recovery"); } }
+        if !root.compact : Button { height: LayoutMetrics.medium-control-height; min-width: max(120px, self.content-width); text: @tr("Enter code"); enabled: !SyncUi.busy; clicked => { SyncUi.open-join("code"); } }
+        if !root.compact && SyncUi.can-scan : Button { height: LayoutMetrics.medium-control-height; min-width: max(120px, self.content-width); text: @tr("Scan QR code"); enabled: !SyncUi.busy; clicked => { SyncUi.open-join("scan"); } }
+        if !root.compact && SyncUi.qr-pairing && !SyncUi.can-scan : Button { height: LayoutMetrics.medium-control-height; min-width: max(120px, self.content-width); text: @tr("Show QR code"); enabled: !SyncUi.busy; clicked => { SyncUi.open-join("qr"); } }
+        if !root.compact : Button { height: LayoutMetrics.medium-control-height; min-width: max(120px, self.content-width); text: @tr("Recovery code"); enabled: !SyncUi.busy; clicked => { SyncUi.open-join("recovery"); } }
     }
 
     if root.on : ActionCard {
@@ -721,6 +728,8 @@ export component SyncSettingsPage inherits VerticalBox {
         secondary-text: root.secondary-text;
         faint-text: root.faint-text;
         Button {
+            height: LayoutMetrics.medium-control-height;
+            min-width: self.content-width;
             text: @tr("Sync now");
             icon: Icons.sync;
             has-icon: true;
@@ -773,11 +782,15 @@ export component SyncSettingsPage inherits VerticalBox {
         secondary-text: root.secondary-text;
         faint-text: root.faint-text;
         if SyncUi.can-buy : Button {
+            height: LayoutMetrics.medium-control-height;
+            min-width: max(122px, self.content-width);
             text: @tr("Redeem a code");
             enabled: !SyncUi.busy;
             clicked => { SyncUi.dialog = "redeem"; }
         }
         if root.can-manage : Button {
+            height: LayoutMetrics.medium-control-height;
+            min-width: max(122px, self.content-width);
             text: @tr("Manage");
             primary: SyncUi.billing == "past-due";
             enabled: !SyncUi.busy;
@@ -856,6 +869,8 @@ export component SyncSettingsPage inherits VerticalBox {
         secondary-text: root.secondary-text;
         faint-text: root.faint-text;
         Button {
+            height: LayoutMetrics.medium-control-height;
+            min-width: self.content-width;
             text: @tr("Replace code");
             enabled: !SyncUi.busy;
             clicked => { SyncUi.reset-recovery(); }
@@ -871,8 +886,7 @@ export component SyncSettingsPage inherits VerticalBox {
             : @tr("Passwords go to all your devices. Google and Microsoft sign-ins and your own app keys go to your devices of the same kind. Anyone with your recovery code can sign in to your accounts.");
         icon: Icons.key;
         icon-color: root.accent;
-        actions-width: root.asking-sign-ins ? 160px : 38px;
-        actions-height: root.asking-sign-ins ? 32px : 22px;
+        actions-width: root.asking-sign-ins ? 170px : 38px;
         surface: root.surface;
         card-border-color: root.card-border-color;
         heading: root.heading;
@@ -885,6 +899,7 @@ export component SyncSettingsPage inherits VerticalBox {
             toggled => { SyncUi.set-sync-sign-ins(SyncUi.sync-sign-ins); }
         }
         if root.asking-sign-ins : Button {
+            height: LayoutMetrics.medium-control-height;
             min-width: max(110px, self.content-width);
             horizontal-stretch: 1;
             text: @tr("Share");
@@ -915,8 +930,8 @@ export component SyncSettingsPage inherits VerticalBox {
         heading: root.heading;
         secondary-text: root.secondary-text;
         faint-text: root.faint-text;
-        Button { text: @tr("Turn off"); enabled: !SyncUi.busy; clicked => { SyncUi.turn-off(); } }
-        Button { text: @tr("Delete…"); destructive: true; enabled: !SyncUi.busy; clicked => { root.confirm-delete(); } }
+        Button { height: LayoutMetrics.medium-control-height; min-width: max(110px, self.content-width); text: @tr("Turn off"); enabled: !SyncUi.busy; clicked => { SyncUi.turn-off(); } }
+        Button { height: LayoutMetrics.medium-control-height; min-width: max(110px, self.content-width); text: @tr("Delete…"); destructive: true; enabled: !SyncUi.busy; clicked => { root.confirm-delete(); } }
     }
 }
 
@@ -1342,7 +1357,7 @@ export component InviteDeviceDialog inherits SyncModal {
         label: @tr("QR code for adding a device");
     }
     if SyncUi.pairing-stage == "code" && root.with-code : Text {
-        text: @tr("On your other device, open Flectar Mail and choose Enter code, on the welcome screen or in Settings → Sync → Connect this device. Then type:");
+        text: @tr("On your other device, choose Sync with another device on the welcome screen or go to Settings → Sync. Choose Enter code and type the code below.");
         color: root.body-text;
         font-size: TypeScale.secondary;
         wrap: word-wrap;
@@ -1466,6 +1481,9 @@ export component JoinDeviceDialog inherits SyncModal {
     callback closed();
 
     private property <string> method: SyncUi.join-method;
+    // Choosing a method removes the focused button. Keep Tab and Escape
+    // inside this dialog when its content changes.
+    changed method => { root.take-focus(); }
     private property <string> code;
     private property <string> words;
     private property <bool> ended: SyncUi.pairing-stage == "declined" || SyncUi.pairing-stage == "expired" || SyncUi.pairing-stage == "not-found" || SyncUi.pairing-stage == "failed" || SyncUi.pairing-stage == "camera" || SyncUi.pairing-stage == "scanner";
@@ -1487,6 +1505,42 @@ export component JoinDeviceDialog inherits SyncModal {
     panel-width: 520px;
     dismissed => { root.closed(); }
 
+    if root.method == "choose" : VerticalLayout {
+        spacing: 10px;
+        Text {
+            text: @tr("On your other device, open Flectar Mail and go to Settings → Sync → Add a device.");
+            color: root.body-text;
+            font-size: TypeScale.body;
+            wrap: word-wrap;
+        }
+        if SyncUi.can-scan || SyncUi.qr-pairing : Button {
+            height: max(root.compact ? LayoutMetrics.touch-target : LayoutMetrics.medium-control-height, self.label-height + 8px);
+            wrap-label: true;
+            text: SyncUi.can-scan ? @tr("Scan QR code") : @tr("Show QR code");
+            icon: SyncUi.can-scan ? Icons.scan-qr : Icons.qr-code;
+            has-icon: true;
+            enabled: !SyncUi.busy;
+            clicked => { SyncUi.open-join(SyncUi.can-scan ? "scan" : "qr"); }
+        }
+        Button {
+            height: max(root.compact ? LayoutMetrics.touch-target : LayoutMetrics.medium-control-height, self.label-height + 8px);
+            wrap-label: true;
+            text: @tr("Enter code");
+            icon: Icons.link;
+            has-icon: true;
+            enabled: !SyncUi.busy;
+            clicked => { SyncUi.open-join("code"); }
+        }
+        Button {
+            height: max(root.compact ? LayoutMetrics.touch-target : LayoutMetrics.medium-control-height, self.label-height + 8px);
+            wrap-label: true;
+            text: @tr("Recovery code");
+            icon: Icons.key;
+            has-icon: true;
+            enabled: !SyncUi.busy;
+            clicked => { SyncUi.open-join("recovery"); }
+        }
+    }
     if root.typing && root.method == "code" : Text {
         text: SyncUi.qr-pairing
             ? @tr("On your other device, go to Settings → Sync → Add a device → Use a code. Enter the code it shows:")
@@ -1531,7 +1585,7 @@ export component JoinDeviceDialog inherits SyncModal {
             : root.method == "code" ? @tr("That code didn't work. Check it, or get a new one on your other device.")
             : @tr("That QR code isn't for Flectar Mail Sync, or it expired.");
     }
-    if (SyncUi.pairing-stage == "" && !root.typing) || SyncUi.pairing-stage == "starting" : Text {
+    if root.method != "choose" && ((SyncUi.pairing-stage == "" && !root.typing) || SyncUi.pairing-stage == "starting") : Text {
         text: root.method == "qr" ? @tr("Getting a code…")
             : root.method == "scan" && SyncUi.pairing-stage == "" ? @tr("Scan the QR code your other device shows.")
             : @tr("Connecting…");

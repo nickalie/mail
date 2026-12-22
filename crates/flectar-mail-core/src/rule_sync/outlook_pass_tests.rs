@@ -108,6 +108,10 @@ impl Outlook {
                 (
                     "GET",
                     "/v1.0/me/mailFolders/inbox/childFolders?$top=100&$select=id,displayName",
+                )
+                | (
+                    "GET",
+                    "/v1.0/me/mailFolders/inbox-id/childFolders?$top=100&$select=id,displayName",
                 ) => folders(json!([{ "id": "receipts-id", "displayName": "Receipts" }])),
                 ("GET", "/v1.0/me/mailFolders/deleteditems?$select=id") => {
                     (200, json!({ "id": "deleted-id" }))
@@ -931,6 +935,48 @@ async fn a_pass_writes_to_outlook_at_most_fifty_times() {
         .collect::<Vec<_>>();
     let wanted = (0..55).map(|at| format!("Rule {at}")).collect::<Vec<_>>();
     assert_eq!(names, wanted);
+}
+
+/// An account whose mail comes through Graph names its folders as Outlook
+/// shows them, in the language of the user.
+#[tokio::test]
+async fn an_account_with_graph_mail_syncs_its_rules_both_ways() {
+    let directory = tempfile::tempdir().unwrap();
+    let outlook = Outlook::start().await;
+    let core = core(&directory, &outlook).await;
+    core.db
+        .write(|conn| {
+            conn.execute_batch(
+                "UPDATE accounts SET mail_protocol = 'graph' WHERE id = 1;
+                 UPDATE folders SET path = 'Posteingang / Receipts', delimiter = ' / '
+                 WHERE id = 3;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    outlook.add(inbox_rule("R", "Read", 1, "read@shop.example"));
+    let receipts = put(
+        &core,
+        rule(
+            "Receipts",
+            vec![from("shop@shop.example")],
+            vec![RuleAction::Move { folder: 3 }],
+        ),
+    )
+    .await;
+    sync(&core).await;
+
+    let link = link_of(&core, receipts.id).await.unwrap();
+    let made = outlook.rule(&link.server_id).unwrap();
+    assert_eq!(made["actions"]["moveToFolder"], "receipts-id");
+    let names = rules(&core)
+        .await
+        .into_iter()
+        .map(|rule| rule.name)
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"Read".to_owned()));
 }
 
 #[tokio::test]

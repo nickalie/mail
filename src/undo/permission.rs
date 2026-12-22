@@ -1,218 +1,239 @@
-//! The notice that asks the user to let the app send a Microsoft account's
-//! mail through Microsoft Graph, as Microsoft refuses its SMTP sign-in (#670).
-//! The mail waits meanwhile. Allow opens Microsoft's page in the browser, and
-//! the mail goes out after that. Close leaves it unsent in Drafts.
-
+//! Microsoft IMAP accounts can keep reading over IMAP when SMTP AUTH is
+//! disabled. Adapted from Nick Gluschenko's consent flow in nickalie/mail.
 use super::*;
+use flectar_mail_core::{SendPermission, SendPermissionRequest};
 
-/// Mail of account `account_id`, the sends `action_ids` among it, waits for
-/// the permission.
-pub(crate) fn ask(app: &AppWindow, account_id: i64, action_ids: &[i64]) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Request {
+    account_id: i64,
+    permission: SendPermission,
+}
+
+/// The core owns the queue. An action can disappear while a browser or
+/// another notice is open, including after a cancellation on another device.
+pub(crate) fn set_permissions(app: &AppWindow, requests: Vec<SendPermissionRequest>) {
     with_undo(|undo| {
-        // The notice is in the main window, so a composer that waits for its
-        // message hands it over and closes, as with an undo delay.
-        for (action_id, draft_id) in composer::hand_over_sends(action_ids) {
-            undo.watch(action_id, draft_id);
+        let ids = requests.iter().map(|r| r.action_id).collect::<Vec<_>>();
+        let mut asking = undo.asking.borrow_mut();
+        asking.clear();
+        for r in requests {
+            asking.insert(
+                r.action_id,
+                Request {
+                    account_id: r.account_id,
+                    permission: r.permission,
+                },
+            );
+        }
+        for (action_id, draft_id) in composer::hand_over_sends(&ids) {
+            undo.pending.borrow_mut().push(Pending {
+                action_id,
+                draft_id,
+                undone: false,
+                needs_permission: None,
+                awake: Awake::default(),
+            });
         }
         for pending in undo.pending.borrow_mut().iter_mut() {
-            if action_ids.contains(&pending.action_id) {
-                pending.needs_permission = Some(account_id);
+            if let Some(request) = asking.get(&pending.action_id) {
+                pending.needs_permission = Some(*request);
                 pending.awake.release();
             }
         }
-        undo.asking.borrow_mut().insert(account_id);
-        if !undo.consenting.get() {
-            undo.show_ask(app, account_id);
+        let shown = undo.shown.borrow().clone();
+        let still_waiting = matches!(shown, Some(Shown::Permission(request)) if asking.values().any(|r| *r == request));
+        let empty = asking.is_empty();
+        drop(asking);
+        if still_waiting || undo.consenting.get().is_some() {
+            return;
+        }
+        if matches!(shown, Some(Shown::Permission(_))) {
+            undo.hide_notice();
+        } else if !empty {
+            undo.ask_again(app);
         }
     });
 }
 
 impl Undo {
-    fn show_ask(self: &Rc<Self>, app: &AppWindow, account_id: i64) {
-        let email = self
-            .state
+    fn waiting(&self, request: Request) -> bool {
+        self.asking.borrow().values().any(|r| *r == request)
+    }
+
+    fn mailbox(&self, request: Request) -> String {
+        self.state
             .borrow()
             .connected_accounts
             .iter()
-            .find(|account| account.id == account_id)
-            .map(|account| account.email.clone())
-            .unwrap_or_default();
-        self.show(
-            app,
-            Shown::Permission { account_id },
-            UiMessage::detail(
-                "Microsoft needs your permission before Flectar Mail can send mail from {}. Your message waits until you allow it.",
-                email,
-            ),
-            "allow-send",
-            None,
-        );
+            .find(|account| account.id == request.account_id)
+            // The address is display text only. Let narrow notices break
+            // between the local part and the domain.
+            .map(|account| account.email.replace('@', "@\u{200b}"))
+            .unwrap_or_default()
     }
 
-    /// Another notice closed: ask again for what mail still waits for.
+    fn show_ask(self: &Rc<Self>, app: &AppWindow, request: Request) {
+        let email = self.mailbox(request);
+        let message = match request.permission {
+            SendPermission::Send => UiMessage::detail(
+                "Microsoft blocked SMTP for {}. Allow Flectar Mail to send queued messages through Microsoft Graph?",
+                email,
+            ),
+            SendPermission::Upload => UiMessage::detail(
+                "Large attachments from {} need a draft in Microsoft 365. Allow Flectar Mail to read, write and send mail?",
+                email,
+            ),
+        };
+        self.show(app, Shown::Permission(request), message, "allow-send", None);
+    }
+
+    /// The account in the browser always wins, independent of ordering.
     pub(super) fn ask_again(self: &Rc<Self>, app: &AppWindow) {
-        let next = self.asking.borrow().first().copied();
-        if let Some(account_id) = next {
-            if self.consenting.get() {
-                self.show_consenting(app, account_id);
-            } else {
-                self.show_ask(app, account_id);
-            }
+        if let Some(request) = self.consenting.get() {
+            self.show_consenting(app, request);
+        } else if let Some(request) = self.asking.borrow().values().next().copied() {
+            self.show_ask(app, request);
         }
     }
 
-    fn show_consenting(self: &Rc<Self>, app: &AppWindow, account_id: i64) {
+    fn show_consenting(self: &Rc<Self>, app: &AppWindow, request: Request) {
         self.show(
             app,
-            Shown::Permission { account_id },
-            UiMessage::plain(
-                "Allow Flectar Mail to send mail in your browser. Your message goes out after that.",
+            Shown::Permission(request),
+            UiMessage::detail(
+                "Finish signing in to {} in your browser to send your queued mail.",
+                self.mailbox(request),
             ),
             "cancel-allow",
             None,
         );
     }
 
-    /// Nothing waits for account `account_id`'s permission any more. Whether
-    /// its notice showed.
-    pub(super) fn stop_asking(self: &Rc<Self>, account_id: i64) -> bool {
-        self.asking.borrow_mut().remove(&account_id);
-        let showed = self.shown.borrow().as_ref() == Some(&Shown::Permission { account_id });
-        if showed {
+    pub(super) fn stop_asking(self: &Rc<Self>, action_id: i64, request: Request) -> bool {
+        self.asking.borrow_mut().remove(&action_id);
+        let last = !self.waiting(request)
+            && self.shown.borrow().as_ref() == Some(&Shown::Permission(request));
+        if last {
             self.hide_notice();
         }
-        showed
+        last
     }
 
-    pub(super) fn allow(self: &Rc<Self>, app: &AppWindow, account_id: i64) {
+    pub(super) fn allow(self: &Rc<Self>, app: &AppWindow, request: Request) {
         let Some(core) = self.state.borrow().core.clone() else {
             return;
         };
-        if app.get_oauth_in_progress() {
-            self.show(
-                app,
-                Shown::Permission { account_id },
-                UiMessage::plain(
-                    "Another browser authorization is already in progress; finish it or choose Cancel.",
-                ),
-                "allow-send",
-                None,
-            );
+        if !self.waiting(request) || self.consenting.get().is_some() {
             return;
         }
-        if self.consenting.replace(true) {
+        if app.get_oauth_in_progress() || app.get_oauth_settings_saving() {
+            self.show(app, Shown::Permission(request), UiMessage::plain(
+                "Another browser authorization is already in progress; finish it or choose Cancel.",
+            ), "allow-send", None);
             return;
         }
+
+        // Reserve the shared browser before even the silent token check.
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        self.cancel_consent.replace(Some(cancel));
+        self.consenting.set(Some(request));
+        app.set_oauth_authorization_url("".into());
+        app.set_oauth_browser_error(false);
+        app.set_oauth_in_progress(true);
+        self.show_consenting(app, request);
         let core = core.account_preferences_core();
         let weak = app.as_weak();
         let opener = self.opener.clone();
         self.runtime.spawn(async move {
             let browser_app = weak.clone();
-            let result = core
-                .allow_sending_through_graph(account_id, move |url| {
-                    let _ = browser_app.upgrade_in_event_loop(move |app| {
-                        app.set_oauth_in_progress(true);
-                        app.set_oauth_browser_error(false);
-                        with_undo(|undo| undo.show_consenting(&app, account_id));
-                    });
-                    oauth_browser::begin(browser_app, url, opener)
-                })
-                .await
-                .map_err(|error| error.to_string());
+            let consent = core.allow_sending_through_graph(
+                request.account_id,
+                request.permission,
+                move |url| oauth_browser::begin(browser_app, url, opener),
+            );
+            // Cancel belongs to this request, including the time before
+            // the browser opens. Never cancel a different sign-in.
+            let result = tokio::select! {
+                biased;
+                _ = cancelled => Err("sign-in cancelled".to_owned()),
+                result = consent => result.map_err(|error| error.to_string()),
+            };
             let _ = weak.upgrade_in_event_loop(move |app| {
-                with_undo(|undo| undo.allowed(&app, account_id, result));
+                with_undo(|undo| undo.allowed(&app, request, result));
             });
         });
     }
 
-    /// The browser's answer came, or none did.
-    pub(super) fn allowed(
-        self: &Rc<Self>,
-        app: &AppWindow,
-        account_id: i64,
-        result: Result<(), String>,
-    ) {
-        self.consenting.set(false);
+    fn allowed(self: &Rc<Self>, app: &AppWindow, request: Request, result: Result<(), String>) {
+        if self.consenting.get() != Some(request) {
+            return;
+        }
+        self.consenting.set(None);
+        self.cancel_consent.take();
         app.set_oauth_in_progress(false);
         app.set_oauth_authorization_url("".into());
         app.set_oauth_browser_error(false);
-        // Closed meanwhile.
-        if !self.asking.borrow().contains(&account_id) {
-            return;
-        }
         if let Err(error) = result {
-            // Stopped by Cancel here or by the app's other Cancel sign-in.
-            if error.ends_with("sign-in cancelled") {
-                self.show_ask(app, account_id);
-                return;
+            if !self.waiting(request) {
+                self.hide_notice();
+            } else if error.ends_with("sign-in cancelled") {
+                self.show_ask(app, request);
+            } else {
+                self.show(app, Shown::Permission(request),
+                    UiMessage::detail("Microsoft did not grant permission for {}. Try again or contact your administrator.", self.mailbox(request)),
+                    "allow-send", None);
             }
-            tracing::warn!(account_id, %error, "sending through Graph wasn't allowed");
-            self.show(
-                app,
-                Shown::Permission { account_id },
-                UiMessage::detail("Your message still waits for permission: {}", error),
-                "allow-send",
-                None,
-            );
             return;
         }
-        self.asking.borrow_mut().remove(&account_id);
+        self.asking.borrow_mut().retain(|_, key| *key != request);
         let mut watched = None;
         for pending in self.pending.borrow_mut().iter_mut() {
-            if pending.needs_permission == Some(account_id) {
+            if pending.needs_permission == Some(request) {
                 pending.needs_permission = None;
                 pending.awake.hold();
-                watched = Some((pending.action_id, pending.draft_id));
+                watched = Some(Shown::Send {
+                    action_id: pending.action_id,
+                    draft_id: pending.draft_id,
+                });
             }
         }
-        // The end of a message sent here replaces the notice. One that
-        // waited since an earlier start, or in Scheduled, isn't followed.
-        let (shown, hide_after) = match watched {
-            Some((action_id, draft_id)) => (
-                Shown::Send {
-                    action_id,
-                    draft_id,
-                },
-                None,
-            ),
-            None => (Shown::Note, Some(SENT_NOTICE_FOR)),
-        };
-        self.show(
-            app,
-            shown,
-            UiMessage::plain("Sending message…"),
-            "",
-            hide_after,
-        );
+        if self.shown.borrow().as_ref() != Some(&Shown::Permission(request)) {
+            return;
+        }
+        if let Some(shown) = watched {
+            self.show(app, shown, UiMessage::plain("Sending message…"), "", None);
+        } else {
+            self.hide_notice();
+        }
     }
 
-    /// The consent in the browser ends, and [`Self::allowed`] hears of it.
     pub(super) fn cancel_allow(&self) {
-        if let Some(core) = self.state.borrow().core.as_ref() {
-            core.cancel_oauth();
+        if let Some(cancel) = self.cancel_consent.take() {
+            let _ = cancel.send(());
         }
     }
 
-    /// The user closed the notice: their messages stay in Drafts, which the
-    /// end of each send tells.
-    pub(super) fn decline(self: &Rc<Self>, account_id: i64) {
-        if self.consenting.get() {
-            self.cancel_allow();
-        }
-        self.asking.borrow_mut().remove(&account_id);
+    pub(super) fn decline(self: &Rc<Self>, request: Request) {
+        self.asking.borrow_mut().retain(|_, key| *key != request);
         self.hide_notice();
         let Some(core) = self.state.borrow().core.clone() else {
             return;
         };
         let core = core.account_preferences_core();
+        let weak = self.app.clone();
         self.runtime.spawn(async move {
-            if let Err(error) = core.decline_sending_through_graph(account_id).await {
-                tracing::warn!(account_id, %error, "could not stop sends that wait for permission");
+            if let Err(error) = core
+                .decline_sending_through_graph(request.account_id, request.permission)
+                .await
+            {
+                tracing::warn!(%error, "could not stop sends waiting for permission");
+                if let Ok(requests) = core.waiting_send_permissions().await {
+                    let _ = weak.upgrade_in_event_loop(move |app| set_permissions(&app, requests));
+                }
             }
         });
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,40 +280,51 @@ mod tests {
             assert_eq!(notice.get_action(), "allow-send");
         };
 
-        ask(&app, 7, &[1]);
+        let send = Request {
+            account_id: 7,
+            permission: SendPermission::Send,
+        };
+        let other = Request {
+            account_id: 2,
+            permission: SendPermission::Upload,
+        };
+        let waiting = |request: Request, action_id| SendPermissionRequest {
+            action_id,
+            account_id: request.account_id,
+            permission: request.permission,
+        };
+        set_permissions(&app, vec![waiting(send, 5), waiting(send, 6)]);
         asks();
-        assert!(
-            notice
-                .get_message()
-                .key
-                .starts_with("Microsoft needs your permission")
-        );
-
-        // Another notice covers it for a while.
-        warn(&app, UiMessage::plain("This can no longer be undone."));
-        assert_eq!(notice.get_action(), "");
-        notice.invoke_dismiss();
-        asks();
-
+        assert!(notice.get_message().key.contains("Microsoft Graph"));
         with_undo(|undo| {
-            undo.consenting.set(true);
-            undo.show_consenting(&app, 7);
-            assert_eq!(notice.get_action(), "cancel-allow");
-            undo.allowed(&app, 7, Err("auth failed: sign-in cancelled".into()));
-            asks();
-            undo.allowed(&app, 7, Err("no browser".into()));
-            asks();
-            assert_eq!(notice.get_message().argument, "no browser");
-            undo.allowed(&app, 7, Ok(()));
+            assert!(!undo.stop_asking(5, send));
+            assert!(undo.waiting(send));
+            undo.consenting.set(Some(send));
+            app.set_oauth_in_progress(true);
+            undo.show_consenting(&app, send);
         });
-        assert_eq!(notice.get_message().key, "Sending message…");
-        assert_eq!(notice.get_action(), "");
+        // A second account, including one sorted first, cannot take over
+        // another account's active browser authorization.
+        set_permissions(&app, vec![waiting(other, 1), waiting(send, 6)]);
+        warn(&app, UiMessage::plain("This can no longer be undone."));
         notice.invoke_dismiss();
-        assert!(!notice.get_shown());
-
-        // Close says no, and the notice doesn't come back by itself.
-        ask(&app, 7, &[2]);
+        assert_eq!(notice.get_action(), "cancel-allow");
+        with_undo(|undo| {
+            assert!(undo.shown.borrow().as_ref() == Some(&Shown::Permission(send)));
+            undo.allowed(&app, other, Ok(()));
+            assert!(app.get_oauth_in_progress());
+            undo.allowed(&app, send, Err("auth failed: sign-in cancelled".into()));
+            assert!(!app.get_oauth_in_progress());
+            asks();
+            undo.consenting.set(Some(send));
+            undo.allowed(&app, send, Err("no browser".into()));
+            asks();
+            assert!(notice.get_message().key.contains("did not grant"));
+            undo.consenting.set(Some(send));
+            undo.allowed(&app, send, Ok(()));
+        });
         asks();
+        assert!(notice.get_message().key.contains("read, write and send"));
         notice.invoke_dismiss();
         assert!(!notice.get_shown());
         with_undo(|undo| assert!(undo.asking.borrow().is_empty()));
