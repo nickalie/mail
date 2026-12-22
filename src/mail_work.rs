@@ -1511,6 +1511,11 @@ mod tests {
     /// notice puts back in Drafts, no longer scheduled.
     #[test]
     fn trash_asks_before_it_cancels_a_scheduled_send() {
+        if crate::test_support::ran_in_own_process(
+            "mail_work::tests::trash_asks_before_it_cancels_a_scheduled_send",
+        ) {
+            return;
+        }
         use flectar_mail_core::accounts::credentials::DevelopmentFileCredentialStore;
         use flectar_mail_core::db::repo;
         use flectar_mail_core::models::{

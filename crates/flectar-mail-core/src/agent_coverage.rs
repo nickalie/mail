@@ -244,6 +244,7 @@ mod tests {
             "UPDATE accounts SET mail_protocol = '{protocol}',
                 provider = CASE '{protocol}' WHEN 'gmail' THEN 'gmail'
                     WHEN 'graph' THEN 'microsoft' ELSE 'generic' END,
+                auth_kind = IIF('{protocol}' = 'graph', 'oauth2', auth_kind),
                 ews_url = IIF('{protocol}' = 'exchange', 'https://mail.example/ews', ''),
                 sync_state = 'idle', caught_up_at = {CAUGHT_UP};
              UPDATE folders SET role = 'inbox', backfill_done = 1, server_only_unseen = 3

@@ -743,6 +743,11 @@ fn new_mail_leaves_a_list_at_its_top_as_long_as_it_was_scrolled() {
 /// unchecked nor mail that arrives before the action (#710).
 #[test]
 fn select_all_takes_in_the_rows_the_list_has_not_loaded() {
+    if crate::test_support::ran_in_own_process(
+        "mail_window_tests::select_all_takes_in_the_rows_the_list_has_not_loaded",
+    ) {
+        return;
+    }
     use std::sync::mpsc;
     type Event = Box<dyn FnOnce() + Send>;
     /// Hands what comes back to the window's thread to the test.

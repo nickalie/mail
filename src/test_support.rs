@@ -12,6 +12,28 @@ pub(crate) async fn start_core(paths: Paths) -> Core {
         .expect("starting the test core")
 }
 
+/// Runs the test `name` again in a process of its own, and returns whether it
+/// did. A process has one event loop proxy, which only one test can give. In
+/// the new process this returns false, and the test does its work.
+pub(crate) fn ran_in_own_process(name: &str) -> bool {
+    const OWN: &str = "FLECTAR_TEST_IN_OWN_PROCESS";
+    if std::env::var_os(OWN).is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(OWN, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 pub(crate) struct NoDocuments;
 
 impl crate::documents::DocumentProvider for NoDocuments {
