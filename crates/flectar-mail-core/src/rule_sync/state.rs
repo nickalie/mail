@@ -220,6 +220,18 @@ pub fn delete(conn: &Connection, account_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Forgets the state of every account, as when the rules here are not all as
+/// the sync left them: a link to a rule that is gone reads as a delete by the
+/// user. The next sync of each account is a first merge, which deletes no
+/// server item for a rule that is gone. The marks of [`OFF_KEY`] stay.
+pub fn delete_all(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM app_settings WHERE substr(key, 1, length(?1)) = ?1",
+        params![KEY],
+    )?;
+    Ok(())
+}
+
 /// Whether the user turned the sync of account `account_id` off on this
 /// device, and did not turn it on again.
 pub fn is_off(conn: &Connection, account_id: i64) -> Result<bool> {

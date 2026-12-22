@@ -988,6 +988,8 @@ fn device_folders(conn: &Connection) -> Result<()> {
 /// gone here.
 fn rules_that_hold(conn: &Connection, taken: &Taken, now: i64) -> Result<u32> {
     let mut off = 0;
+    // Also for a rule that was off: Outlook keeps those too.
+    let mut changed = false;
     for mut rule in repo::rules::list(conn)? {
         let mut names_what_is_gone = false;
         for action in &mut rule.actions {
@@ -1025,13 +1027,15 @@ fn rules_that_hold(conn: &Connection, taken: &Taken, now: i64) -> Result<u32> {
             let was_on = rule.enabled;
             rule.enabled = false;
             repo::rules::save(conn, &rule, now)?;
+            changed = true;
             off += u32::from(was_on);
         } else if rule.enabled && crate::rules::check(conn, &rule).is_err() {
             repo::rules::set_enabled(conn, rule.id, false, now)?;
+            changed = true;
             off += 1;
         }
     }
-    let as_they_were = off == 0
+    let as_they_were = !changed
         && [
             "accounts",
             "folders",
@@ -1045,6 +1049,7 @@ fn rules_that_hold(conn: &Connection, taken: &Taken, now: i64) -> Result<u32> {
     if !as_they_were {
         conn.execute("DELETE FROM server_rules", [])?;
         conn.execute("DELETE FROM server_rule_mirrors", [])?;
+        crate::rule_sync::state::delete_all(conn)?;
     }
     Ok(off)
 }
@@ -2315,6 +2320,7 @@ mod tests {
     use crate::db::repo::accounts::NewAccount;
     use crate::db::testutil;
     use crate::models::{AuthKind, MailRule, Provider, RuleCondition, RuleField, RuleOp, Settings};
+    use crate::rule_sync::state::{self, Link, Local, Origin, State, SyncProvider};
 
     const RECOVERED: &str = "Recovered mail";
 
@@ -3041,6 +3047,78 @@ mod tests {
         for word in ["tulip", "crocus", "dahlia", "peony"] {
             assert_eq!(filed(&conn, word).2, RECOVERED, "{word}");
         }
+    }
+
+    /// Links the rules of `profile` to items of a server, and notes that the
+    /// sync of another account is off.
+    fn link_rules(profile: &Profile) {
+        let conn = Connection::open(profile.paths.db_file()).unwrap();
+        for rule in repo::rules::list(&conn).unwrap() {
+            let state = State {
+                links: vec![Link {
+                    rule_id: rule.id,
+                    server_id: "item".into(),
+                    server: serde_json::json!({}),
+                    rule: "digest".into(),
+                    local: Local::default(),
+                    origin: Origin::Server,
+                    synced_at: 1,
+                    sequence: None,
+                    moving: None,
+                }],
+                ..State::new(SyncProvider::Outlook, "ana@example.com")
+            };
+            state::write(&conn, profile.pop3, &state).unwrap();
+        }
+        state::set_off(&conn, profile.local, true).unwrap();
+        conn.close().unwrap();
+    }
+
+    /// How many accounts have links from rules to items of a server.
+    fn linked(conn: &Connection) -> i64 {
+        count(
+            conn,
+            "SELECT count(*) FROM app_settings WHERE key GLOB 'rules-sync:*'",
+        )
+    }
+
+    #[test]
+    fn links_of_rules_to_a_server_stay_where_the_rules_are_as_they_were() {
+        let profile = profile();
+        link_rules(&profile);
+        let (_, conn) = started_over(&profile);
+        assert_eq!(linked(&conn), 1);
+        assert!(state::is_off(&conn, profile.local).unwrap());
+    }
+
+    #[test]
+    fn a_rule_that_is_gone_leaves_no_link_that_deletes_it_on_its_server() {
+        let profile = profile();
+        link_rules(&profile);
+        let store = profile.paths.db_file();
+        lose(&store, root(&store, "mail_rules"));
+        let (_, conn) = started_over(&profile);
+        assert!(repo::rules::list(&conn).unwrap().is_empty());
+        assert_eq!(linked(&conn), 0);
+        // What the user turned off stays off.
+        assert!(state::is_off(&conn, profile.local).unwrap());
+    }
+
+    #[test]
+    fn a_rule_that_was_off_and_is_changed_leaves_no_link() {
+        let profile = profile();
+        let conn = Connection::open(profile.paths.db_file()).unwrap();
+        let mut rule = repo::rules::list(&conn).unwrap().remove(0);
+        rule.enabled = false;
+        rule.actions = vec![RuleAction::Move { folder: 9999 }];
+        repo::rules::save(&conn, &rule, 1).unwrap();
+        conn.close().unwrap();
+        link_rules(&profile);
+        let (kept, conn) = started_over(&profile);
+        assert_eq!(kept.rules_off, 0);
+        let rules = repo::rules::list(&conn).unwrap();
+        assert_eq!(rules[0].actions, [RuleAction::Move { folder: 0 }]);
+        assert_eq!(linked(&conn), 0);
     }
 
     #[test]
