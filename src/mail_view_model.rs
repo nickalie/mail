@@ -715,8 +715,10 @@ pub(super) fn render_current(
             && let Some(conversation) = crate::body_prefetch::take(&row)
             && !conversation.messages.is_empty()
         {
-            let any_body_pending =
-                conversation.messages.iter().any(|message| message.body_pending);
+            let any_body_pending = conversation
+                .messages
+                .iter()
+                .any(|message| message.body_pending);
             state.conversation_selected_index = conversation.messages.len() - 1;
             state.conversation_messages = conversation.messages;
             state.conversation_owner_id = Some(id);
@@ -1862,7 +1864,10 @@ pub(super) fn refresh_rows_only(
                 .filter(|id| visible.iter().any(|email| email.id == *id))
                 .or_else(|| visible.first().map(|email| email.id))
         };
-        let visible_ids = visible.iter().map(|message| message.id).collect::<HashSet<_>>();
+        let visible_ids = visible
+            .iter()
+            .map(|message| message.id)
+            .collect::<HashSet<_>>();
         let checked_ids = state.checked_rows(&visible_ids);
         let selected_email = selected_id
             .and_then(|id| visible.iter().find(|email| email.id == id))
@@ -1914,12 +1919,7 @@ pub(super) fn refresh_rows_only(
         state.checked_ids.clone_from(&checked_ids);
     }
     let shown = projected_rows.len();
-    reconcile_model_rows_by(
-        &email_rows,
-        projected_rows,
-        |row| row.id,
-        same_email_row,
-    );
+    reconcile_model_rows_by(&email_rows, projected_rows, |row| row.id, same_email_row);
     reconcile_model_rows_by(
         &mail_list_entries,
         list_projection,

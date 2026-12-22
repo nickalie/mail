@@ -171,10 +171,12 @@ fn coverage(
                         .is_none()
             }
             // Graph keeps the state of its folders as Exchange does.
-            MailProtocol::Exchange | MailProtocol::Graph => repo::ews::synced_folders(conn, account_id)?
-                .iter()
-                .filter(|state| synced.iter().any(|folder| folder.id == state.id))
-                .any(|state| state.item_state.is_none() || state.listing),
+            MailProtocol::Exchange | MailProtocol::Graph => {
+                repo::ews::synced_folders(conn, account_id)?
+                    .iter()
+                    .filter(|state| synced.iter().any(|folder| folder.id == state.id))
+                    .any(|state| state.item_state.is_none() || state.listing)
+            }
             // A message that did not download, or that the mail history
             // now goes back to, is still on the server.
             MailProtocol::Pop3 => {

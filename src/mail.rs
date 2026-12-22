@@ -5775,11 +5775,11 @@ pub fn fixtures() -> Vec<EmailFixture> {
 mod tests {
     use super::{
         ComposeMessage, MailTarget, SidebarBadges, compose_args, detail_to_message,
-        display_thread_subject,
-        files_to_carry, mailbox_entries, mailbox_entries_with_counts, markdown_to_html,
-        markdown_to_plain_text, message_summary_to_message, readable_message_html, recipients_line,
-        resolve_scope, server_only_folders, shown_times, sidebar_badges, summary_to_message,
-        unified_mailbox_entries, validated_startup_scope, with_local_mail,
+        display_thread_subject, files_to_carry, mailbox_entries, mailbox_entries_with_counts,
+        markdown_to_html, markdown_to_plain_text, message_summary_to_message,
+        readable_message_html, recipients_line, resolve_scope, server_only_folders, shown_times,
+        sidebar_badges, summary_to_message, unified_mailbox_entries, validated_startup_scope,
+        with_local_mail,
     };
     use crate::mail_scope::{LabelKind, Scope, StandardMailbox};
     use flectar_mail_core::models::{
