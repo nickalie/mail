@@ -897,6 +897,76 @@ async fn a_copy_taken_back_does_not_return_with_a_later_move() {
     }
 }
 
+/// A move made before a copy, taken back after it, puts the mail back in the
+/// folders it left. The copy taken back then takes it out of none of those.
+#[tokio::test]
+async fn a_copy_taken_back_leaves_what_an_earlier_move_taken_back_restored() {
+    let archived = (ActionKind::Archive, (None, None));
+    let trashed = (ActionKind::Trash, (None, None));
+    let moved = (ActionKind::Move, (Some(INBOX), Some(RECEIPTS)));
+    // Where the mail is, how it moves, where it is copied to then, and where
+    // the move alone leaves it.
+    let cases: [(&[&str], _, &str, &[&str]); 4] = [
+        (&[INBOX, PROJECT], archived, INBOX, &[ARCHIVE, PROJECT]),
+        (&[PROJECT, RECEIPTS], moved, RECEIPTS, &[INBOX, PROJECT]),
+        // The copy goes to a folder that was not its main one.
+        (&[INBOX, PROJECT], trashed, PROJECT, &[TRASH]),
+        // The move did not take it out of the folder of the copy.
+        (&[INBOX], archived, RECEIPTS, &[ARCHIVE]),
+    ];
+    let ids: Vec<_> = (0..cases.len()).map(|index| format!("E{index}")).collect();
+    let mail: Vec<_> = ids
+        .iter()
+        .zip(&cases)
+        .map(|(id, case)| (id.as_str(), case.0))
+        .collect();
+    // How often the move is taken back and made again before the copy is taken
+    // back, and whether the copy and each of those reach the server first.
+    for (turns, sent) in [(1, true), (1, false), (2, true), (2, false), (3, true)] {
+        let (_dir, ctx, config, mock) = filed(MockJmap::default(), &mail).await;
+        for (id, (start, (kind, folders), copied_to, moved)) in ids.iter().zip(&cases) {
+            let what = format!("{kind:?} from {start:?}, turns: {turns}, sent: {sent}");
+            let mut last = act(&ctx, id, *kind, *folders).await;
+            run_due(&ctx, &config, &mock).await;
+            let copy = act(&ctx, id, ActionKind::Copy, (Some(copied_to), None)).await;
+            for _ in 0..turns {
+                if sent {
+                    run_due(&ctx, &config, &mock).await;
+                }
+                last = undo(&ctx, last).await;
+            }
+            undo(&ctx, copy).await;
+            let after = if turns % 2 == 1 { start } else { moved };
+            assert_eq!(here(&ctx, id).await, *after, "{what}");
+            run_due(&ctx, &config, &mock).await;
+            assert_eq!(there(&mock, id), *after, "{what}, on the server");
+            assert_eq!(here(&ctx, id).await, *after, "{what}, once it is there");
+        }
+        mock.task.abort();
+    }
+}
+
+/// A move into the folder of a copy, taken back and then made again, keeps the
+/// mail there once the copy is taken back.
+#[tokio::test]
+async fn a_copy_taken_back_leaves_mail_a_later_move_puts_there_again() {
+    let (_dir, ctx, config, mock) = filed(MockJmap::default(), &[("E1", &[INBOX])]).await;
+    let copy = act(&ctx, "E1", ActionKind::Copy, (Some(RECEIPTS), None)).await;
+    let into = (Some(RECEIPTS), Some(INBOX));
+    let mut last = act(&ctx, "E1", ActionKind::Move, into).await;
+    for _ in 0..2 {
+        run_due(&ctx, &config, &mock).await;
+        last = undo(&ctx, last).await;
+    }
+    undo(&ctx, copy).await;
+    assert_eq!(here(&ctx, "E1").await, [RECEIPTS]);
+    undo(&ctx, last).await;
+    assert_eq!(here(&ctx, "E1").await, [INBOX]);
+    run_due(&ctx, &config, &mock).await;
+    assert_eq!(there(&mock, "E1"), [INBOX]);
+    mock.task.abort();
+}
+
 /// A copy taken back while the server is asked for a later move, for the last
 /// time, does not return when that move fails.
 #[tokio::test]

@@ -20774,11 +20774,7 @@ fn revert_action_in(
                             "targetFolderId": src,
                         }));
                         if protocol == MailProtocol::Jmap {
-                            // A move that takes back one of these does its
-                            // move again, so it counts as a move of its own.
-                            if action.payload["takesBack"].is_null() {
-                                payload["takesBack"] = action.id.into();
-                            }
+                            payload["takesBack"] = action.id.into();
                             payload["srcFolderIds"] = folder_ids(tx, mid)?.into();
                             payload["targetFolderIds"] = before.clone().into();
                         }
@@ -20821,7 +20817,9 @@ fn revert_action_in(
                         "SELECT id, state, payload FROM pending_actions
                          WHERE message_id = ?1 AND id > ?2
                            AND kind IN ('archive','unarchive','trash','spam','not_spam','move')
-                           AND state IN ('pending','inflight','done')
+                           AND (state IN ('pending','inflight','done')
+                                OR (state = 'cancelled'
+                                    AND json_extract(payload, '$.serverMoved')))
                          ORDER BY id",
                     )?
                     .query_map(rusqlite::params![mid, action.id], |row| {
@@ -20844,20 +20842,39 @@ fn revert_action_in(
                     folders.retain(|folder| *folder != target);
                     folders.len() < count
                 };
+                // A move from before the copy that took the mail out of there
+                // puts it back when it is taken back.
+                let left_there = |id: i64| -> Result<bool> {
+                    Ok(repo::actions::get(tx, id)?.is_some_and(|older| {
+                        let [before, after] = repo::actions::move_sides(&older.payload);
+                        before.contains(&target) && !after.contains(&target)
+                    }))
+                };
+                // The moves that put the mail there and hold, and those that
+                // took one of them back. To take one of the latter back does
+                // its move again.
                 let mut moved_there = std::collections::HashSet::new();
+                let mut took_back = std::collections::HashSet::new();
                 let mut changed_waits = false;
                 for (id, state, mut payload) in later {
                     let mut changed =
                         moved_there.is_empty() && forget(&mut payload["srcFolderIds"]);
-                    if let Some(taken_back) = payload["takesBack"].as_i64() {
-                        moved_there.remove(&taken_back);
-                    } else if payload["targetFolderId"] == target {
+                    let puts_there = match payload["takesBack"].as_i64() {
+                        None => payload["targetFolderId"] == target,
+                        Some(taken) if moved_there.remove(&taken) => {
+                            took_back.insert(id);
+                            false
+                        }
+                        Some(taken) if taken < action.id => left_there(taken)?,
+                        Some(taken) => took_back.contains(&taken),
+                    };
+                    if puts_there {
                         moved_there.insert(id);
                     }
                     changed |= moved_there.is_empty() && forget(&mut payload["targetFolderIds"]);
                     if changed {
                         repo::actions::set_payload(tx, id, &payload)?;
-                        changed_waits |= state != "done";
+                        changed_waits |= matches!(state.as_str(), "pending" | "inflight");
                     }
                 }
                 let removed = !left.is_empty()
