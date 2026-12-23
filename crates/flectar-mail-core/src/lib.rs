@@ -20667,6 +20667,70 @@ fn revert_actions(conn: &mut rusqlite::Connection, ids: &[i64]) -> Result<Revert
     Ok(reverted)
 }
 
+/// The one of these folders that JMAP mail in all of them is at home in.
+fn main_folder(tx: &rusqlite::Transaction, ids: &[i64]) -> Result<Option<i64>> {
+    let mut folders = Vec::with_capacity(ids.len());
+    for &id in ids {
+        folders.extend(repo::folders::get(tx, id)?);
+    }
+    Ok(jmap::sync::primary(&folders).map(|folder| folder.id))
+}
+
+/// Take the folder of a copy that is taken back out of what the later moves of
+/// the message noted, so that taking one of them back does not bring the copy
+/// back. This ends at a move into that folder: from there on the mail is in it
+/// for that move. Returns whether a move that it changed still waits.
+fn forget_copy_in_moves(
+    tx: &rusqlite::Transaction,
+    copy: &repo::actions::PendingAction,
+    message_id: i64,
+    folder: i64,
+) -> Result<bool> {
+    let later = tx
+        .prepare(
+            "SELECT id FROM pending_actions
+             WHERE message_id = ?1 AND id > ?2
+               AND kind IN ('archive','unarchive','trash','spam','not_spam','move')
+               AND state IN ('pending','inflight','done')
+             ORDER BY id",
+        )?
+        .query_map(rusqlite::params![message_id, copy.id], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut one_waits = false;
+    for id in later {
+        let Some(mut later) = repo::actions::get(tx, id)? else {
+            continue;
+        };
+        let goes_there = later.payload["targetFolderId"].as_i64() == Some(folder);
+        let without = |side: &str| {
+            let ids = later.payload[side].as_array()?;
+            let ids: Vec<i64> = ids.iter().filter_map(|id| id.as_i64()).collect();
+            let kept: Vec<i64> = ids.iter().copied().filter(|&id| id != folder).collect();
+            // Mail is always in a folder.
+            (kept.len() < ids.len() && !kept.is_empty()).then_some(kept)
+        };
+        let before = without("srcFolderIds");
+        let after = without("targetFolderIds").filter(|_| !goes_there);
+        if before.is_some() || after.is_some() {
+            if let Some(before) = before {
+                if later.payload["srcFolderId"].as_i64() == Some(folder) {
+                    later.payload["srcFolderId"] = main_folder(tx, &before)?.into();
+                }
+                later.payload["srcFolderIds"] = before.into();
+            }
+            if let Some(after) = after {
+                later.payload["targetFolderIds"] = after.into();
+            }
+            repo::actions::set_payload(tx, id, &later.payload)?;
+            one_waits |= later.state != "done";
+        }
+        if goes_there {
+            break;
+        }
+    }
+    Ok(one_waits)
+}
+
 /// [`revert_action`] in a transaction the caller commits, once it has
 /// recomputed the action's conversation.
 fn revert_action_in(
@@ -20798,7 +20862,8 @@ fn revert_action_in(
         // later move goes there, or that folder is the only one it is in.
         // Its main folder alone cannot tell, as a sync makes the copy the main
         // folder of mail in Trash or Spam, and on JMAP a move keeps the other
-        // folders. The actions after it that go back with it are already back.
+        // folders, unless it goes to Trash or Spam. The actions after it that
+        // go back with it are already back.
         "copy" => {
             if let (Some(mid), Some(target)) =
                 (action.message_id, action.payload["targetFolderId"].as_i64())
@@ -20825,40 +20890,35 @@ fn revert_action_in(
                         "DELETE FROM message_folders WHERE message_id = ?1 AND folder_id = ?2",
                         rusqlite::params![mid, target],
                     )? > 0;
-                if removed {
-                    if repo::messages::get_row(tx, mid)?
+                if removed
+                    && repo::messages::get_row(tx, mid)?
                         .is_some_and(|row| row.folder_id == Some(target))
-                    {
-                        let folders = left
-                            .into_iter()
-                            .map(|id| repo::folders::get(tx, id))
-                            .collect::<Result<Vec<_>>>()?
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>();
-                        if let Some(main) = jmap::sync::primary(&folders) {
-                            tx.execute(
-                                "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
-                                rusqlite::params![mid, main.id],
-                            )?;
-                        }
-                    }
-                    // A copy that waits can be there all the same: see
-                    // `repo::actions::note_server_moved`.
-                    let server_moved = action.payload["serverMoved"].as_bool() == Some(true);
-                    if !was_pending || server_moved {
-                        // A copy tells the server if the mail is in its folder
-                        // here, so the same action takes the copy away.
-                        repo::actions::enqueue(
-                            tx,
-                            action.account_id,
-                            "copy",
-                            Some(mid),
-                            thread_id,
-                            &action.payload,
-                            None,
-                        )?;
-                    }
+                    && let Some(main) = main_folder(tx, &left)?
+                {
+                    tx.execute(
+                        "UPDATE messages SET folder_id = ?2 WHERE id = ?1",
+                        rusqlite::params![mid, main],
+                    )?;
+                }
+                let one_waits = (moved_later || !left.is_empty())
+                    && forget_copy_in_moves(tx, action, mid, target)?;
+                // A copy that waits can be there all the same: see
+                // `repo::actions::note_server_moved`.
+                let server_moved = action.payload["serverMoved"].as_bool() == Some(true);
+                // A move that waits no longer takes the mail out of there, and
+                // one that goes there can be taken back before it is sent.
+                if (removed || one_waits) && (!was_pending || server_moved) {
+                    // A copy tells the server if the mail is in its folder
+                    // here, so the same action takes the copy away.
+                    repo::actions::enqueue(
+                        tx,
+                        action.account_id,
+                        "copy",
+                        Some(mid),
+                        thread_id,
+                        &action.payload,
+                        None,
+                    )?;
                 }
             }
         }

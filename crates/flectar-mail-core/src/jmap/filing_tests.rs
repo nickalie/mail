@@ -822,6 +822,67 @@ async fn deleting_permanently_keeps_mail_that_is_elsewhere_too() {
     mock.task.abort();
 }
 
+/// A copy taken back before a move made after it stays taken back when that
+/// move is taken back too, here and on the server.
+#[tokio::test]
+async fn a_copy_taken_back_does_not_return_with_a_later_move() {
+    let trashed = (ActionKind::Trash, (None, None));
+    let spam = (ActionKind::Spam, (None, None));
+    let archived = (ActionKind::Archive, (None, None));
+    let moved_out = (ActionKind::Move, (Some(PROJECT), Some(RECEIPTS)));
+    let moved_in = (ActionKind::Move, (Some(RECEIPTS), Some(INBOX)));
+    let out_of_trash = (ActionKind::Move, (Some(RECEIPTS), Some(TRASH)));
+    // What is done to mail in the Inbox after its copy to Receipts, and where
+    // it is once the copy alone is taken back.
+    let cases: [(&[_], &[&str]); 7] = [
+        (&[trashed], &[TRASH]),
+        (&[spam], &[SPAM]),
+        (&[archived], &[ARCHIVE]),
+        (&[archived, trashed], &[TRASH]),
+        (&[moved_out], &[INBOX, PROJECT]),
+        // A move into Receipts puts the mail there for itself.
+        (&[moved_in], &[RECEIPTS]),
+        (&[trashed, out_of_trash], &[RECEIPTS]),
+    ];
+    let ids: Vec<_> = (0..cases.len()).map(|index| format!("E{index}")).collect();
+    let mail: Vec<(&str, &[&str])> = ids.iter().map(|id| (id.as_str(), &[INBOX][..])).collect();
+    // How many of the actions reach the server before the copy is taken back,
+    // and whether that does before the moves are.
+    for sent in ["none", "copy", "all"] {
+        for undo_sent in [false, true] {
+            let (_dir, ctx, config, mock) = filed(MockJmap::default(), &mail).await;
+            for (id, (later, after)) in ids.iter().zip(&cases) {
+                let what = format!("{later:?}, sent: {sent}, undo sent: {undo_sent}");
+                let copy = act(&ctx, id, ActionKind::Copy, (Some(RECEIPTS), None)).await;
+                if sent == "copy" {
+                    run_due(&ctx, &config, &mock).await;
+                }
+                let mut moves = Vec::new();
+                for (kind, folders) in *later {
+                    moves.push(act(&ctx, id, *kind, *folders).await);
+                }
+                if sent == "all" {
+                    run_due(&ctx, &config, &mock).await;
+                }
+                undo(&ctx, copy).await;
+                assert_eq!(here(&ctx, id).await, *after, "{what}");
+                if undo_sent {
+                    run_due(&ctx, &config, &mock).await;
+                    assert_eq!(there(&mock, id), *after, "{what}, on the server");
+                }
+                for later in moves.into_iter().rev() {
+                    undo(&ctx, later).await;
+                }
+                assert_eq!(here(&ctx, id).await, [INBOX], "{what}, all taken back");
+                run_due(&ctx, &config, &mock).await;
+                assert_eq!(there(&mock, id), [INBOX], "{what}, all taken back there");
+                assert_eq!(here(&ctx, id).await, [INBOX], "{what}, once it is there");
+            }
+            mock.task.abort();
+        }
+    }
+}
+
 /// Random numbers, the same in every run, from Knuth's linear congruential
 /// generator.
 struct Dice(u64);
