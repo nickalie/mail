@@ -20843,8 +20843,11 @@ fn revert_action_in(
                             )?;
                         }
                     }
-                    if !was_pending {
-                        // On the server a copy sets the folders the mail is in
+                    // A copy that waits can be there all the same: see
+                    // `repo::actions::note_server_moved`.
+                    let server_moved = action.payload["serverMoved"].as_bool() == Some(true);
+                    if !was_pending || server_moved {
+                        // A copy tells the server if the mail is in its folder
                         // here, so the same action takes the copy away.
                         repo::actions::enqueue(
                             tx,
@@ -24210,6 +24213,54 @@ mod move_undo_tests {
         )
         .unwrap();
         assert!(copy(&mut conn, 2).is_err());
+    }
+
+    /// The server hears of all the waiting moves and copies of a message at
+    /// once. Thus it can have a copy whose own action still waits.
+    #[test]
+    fn undo_of_a_waiting_copy_tells_a_server_that_may_have_it() {
+        for server_has_it in [false, true] {
+            let mut conn = testutil::conn();
+            testutil::seed_account(&conn);
+            conn.execute_batch(
+                "UPDATE accounts SET mail_protocol = 'jmap' WHERE id = 1;
+                 UPDATE folders SET jmap_id = 'inbox' WHERE id = 1;
+                 INSERT INTO folders (id, account_id, path, jmap_id)
+                   VALUES (2, 1, 'Receipts', 'receipts');",
+            )
+            .unwrap();
+            let (thread_id, message_id) =
+                testutil::seed_message(&conn, "a@example.com", "Order", false);
+            conn.execute(
+                "INSERT INTO message_folders (message_id, folder_id) VALUES (?1, 1)",
+                [message_id],
+            )
+            .unwrap();
+            let params = ActionParams {
+                target_folder_id: Some(2),
+                ..Default::default()
+            };
+            let queued =
+                apply_thread_action(&mut conn, thread_id, None, ActionKind::Copy, Some(&params))
+                    .unwrap();
+            if server_has_it {
+                repo::actions::note_server_moved(&conn, message_id).unwrap();
+            }
+            let action = repo::actions::get(&conn, queued[0].0).unwrap().unwrap();
+
+            revert_action(&mut conn, &action).unwrap();
+
+            assert_eq!(mailboxes(&conn, message_id), [1]);
+            let told: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_actions
+                     WHERE message_id = ?1 AND kind = 'copy' AND state = 'pending')",
+                    [message_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(told, server_has_it);
+        }
     }
 }
 
