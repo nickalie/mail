@@ -20774,6 +20774,11 @@ fn revert_action_in(
                             "targetFolderId": src,
                         }));
                         if protocol == MailProtocol::Jmap {
+                            // A move that takes back one of these does its
+                            // move again, so it counts as a move of its own.
+                            if action.payload["takesBack"].is_null() {
+                                payload["takesBack"] = action.id.into();
+                            }
                             payload["srcFolderIds"] = folder_ids(tx, mid)?.into();
                             payload["targetFolderIds"] = before.clone().into();
                         }
@@ -20795,7 +20800,7 @@ fn revert_action_in(
             }
         }
         // The copy leaves the folder, unless the mail moved there since: a
-        // later move goes there, or that folder is the only one it is in.
+        // later move that holds goes there, or it is in no other folder.
         // Its main folder alone cannot tell, as a sync makes the copy the main
         // folder of mail in Trash or Spam, and on JMAP a move keeps the other
         // folders, unless it goes to Trash or Spam. The actions after it that
@@ -20811,45 +20816,52 @@ fn revert_action_in(
                     )?
                     .query_map(rusqlite::params![mid, target], |row| row.get::<_, i64>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let moved_there: Option<i64> = tx.query_row(
-                    "SELECT MIN(id) FROM pending_actions
-                     WHERE message_id = ?1 AND id > ?2
-                       AND kind IN ('archive','unarchive','trash','spam','not_spam','move')
-                       AND state IN ('pending','inflight','done')
-                       AND json_extract(payload, '$.targetFolderId') = ?3",
-                    rusqlite::params![mid, action.id, target],
-                    |row| row.get(0),
-                )?;
-                if left.is_empty() && moved_there.is_none() {
-                    return Ok(());
-                }
-                // The later moves forget the copy, so that taking one back
-                // does not bring it back. From a move into that folder on, the
-                // mail is there for that move. Mail is always in a folder.
-                let changed_waits = tx
+                let later = tx
                     .prepare(
-                        "UPDATE pending_actions SET payload = json_set(payload,
-                           '$.srcFolderIds', json((
-                             SELECT json_group_array(value)
-                             FROM json_each(payload, '$.srcFolderIds') WHERE value <> ?3)),
-                           '$.targetFolderIds', json((
-                             SELECT json_group_array(value)
-                             FROM json_each(payload, '$.targetFolderIds')
-                             WHERE value <> ?3 OR pending_actions.id IS ?4)))
-                         WHERE message_id = ?1 AND id > ?2 AND id <= COALESCE(?4, id)
+                        "SELECT id, state, payload FROM pending_actions
+                         WHERE message_id = ?1 AND id > ?2
                            AND kind IN ('archive','unarchive','trash','spam','not_spam','move')
                            AND state IN ('pending','inflight','done')
-                           AND json_array_length(payload, '$.srcFolderIds') > 1
-                           AND ?3 IN (SELECT value FROM json_each(payload, '$.srcFolderIds'))
-                         RETURNING state <> 'done'",
+                         ORDER BY id",
                     )?
-                    .query_map(
-                        rusqlite::params![mid, action.id, target, moved_there],
-                        |row| row.get::<_, bool>(0),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                    .contains(&true);
-                let removed = moved_there.is_none()
+                    .query_map(rusqlite::params![mid, action.id], |row| {
+                        let payload = row.get::<_, String>(2)?;
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            repo::parse_json_column::<serde_json::Value>(&payload, 2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                // The later moves forget the copy, so that taking one back
+                // does not bring it back. While a move into that folder holds,
+                // the mail is there for that move. Mail is always in a folder.
+                let forget = |folders: &mut serde_json::Value| {
+                    let Some(folders) = folders.as_array_mut().filter(|ids| ids.len() > 1) else {
+                        return false;
+                    };
+                    let count = folders.len();
+                    folders.retain(|folder| *folder != target);
+                    folders.len() < count
+                };
+                let mut moved_there = std::collections::HashSet::new();
+                let mut changed_waits = false;
+                for (id, state, mut payload) in later {
+                    let mut changed =
+                        moved_there.is_empty() && forget(&mut payload["srcFolderIds"]);
+                    if let Some(taken_back) = payload["takesBack"].as_i64() {
+                        moved_there.remove(&taken_back);
+                    } else if payload["targetFolderId"] == target {
+                        moved_there.insert(id);
+                    }
+                    changed |= moved_there.is_empty() && forget(&mut payload["targetFolderIds"]);
+                    if changed {
+                        repo::actions::set_payload(tx, id, &payload)?;
+                        changed_waits |= state != "done";
+                    }
+                }
+                let removed = !left.is_empty()
+                    && moved_there.is_empty()
                     && tx.execute(
                         "DELETE FROM message_folders WHERE message_id = ?1 AND folder_id = ?2",
                         rusqlite::params![mid, target],

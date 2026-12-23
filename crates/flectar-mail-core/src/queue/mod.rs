@@ -484,6 +484,10 @@ fn mark_failed_and_rollback(
 ) -> Result<Option<i64>> {
     let tx = conn.transaction()?;
     repo::actions::set_state(&tx, failed.id, "failed", Some(message))?;
+    // The undo of a copy can change the folders that a move notes while the
+    // server is asked.
+    let current = repo::actions::get(&tx, failed.id)?;
+    let failed = current.as_ref().unwrap_or(failed);
     // A copy that failed leaves the mail where it was.
     if failed.kind == "copy" {
         let (Some(message_id), Some(target_folder)) =

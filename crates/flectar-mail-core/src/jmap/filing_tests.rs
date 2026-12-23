@@ -823,7 +823,8 @@ async fn deleting_permanently_keeps_mail_that_is_elsewhere_too() {
 }
 
 /// A copy taken back before a move made after it stays taken back when that
-/// move is taken back too, here and on the server.
+/// move is taken back too, here and on the server. Taken back after those
+/// moves, it leaves its folder too.
 #[tokio::test]
 async fn a_copy_taken_back_does_not_return_with_a_later_move() {
     let trashed = (ActionKind::Trash, (None, None));
@@ -846,13 +847,16 @@ async fn a_copy_taken_back_does_not_return_with_a_later_move() {
     ];
     let ids: Vec<_> = (0..cases.len()).map(|index| format!("E{index}")).collect();
     let mail: Vec<(&str, &[&str])> = ids.iter().map(|id| (id.as_str(), &[INBOX][..])).collect();
-    // How many of the actions reach the server before the copy is taken back,
-    // and whether that does before the moves are.
+    // How many of the actions reach the server before any is taken back, and
+    // whether what is taken back first does before the rest is.
     for sent in ["none", "copy", "all"] {
-        for undo_sent in [false, true] {
+        for (undo_sent, copy_last) in [(false, false), (true, false), (false, true), (true, true)] {
             let (_dir, ctx, config, mock) = filed(MockJmap::default(), &mail).await;
             for (id, (later, after)) in ids.iter().zip(&cases) {
-                let what = format!("{later:?}, sent: {sent}, undo sent: {undo_sent}");
+                let what = format!(
+                    "{later:?}, sent: {sent}, undo sent: {undo_sent}, copy last: {copy_last}"
+                );
+                let mut after = *after;
                 let copy = act(&ctx, id, ActionKind::Copy, (Some(RECEIPTS), None)).await;
                 if sent == "copy" {
                     run_due(&ctx, &config, &mock).await;
@@ -864,11 +868,21 @@ async fn a_copy_taken_back_does_not_return_with_a_later_move() {
                 if sent == "all" {
                     run_due(&ctx, &config, &mock).await;
                 }
+                if copy_last {
+                    for later in moves.drain(..).rev() {
+                        undo(&ctx, later).await;
+                    }
+                    assert_eq!(here(&ctx, id).await, [INBOX, RECEIPTS], "{what}");
+                    if undo_sent {
+                        run_due(&ctx, &config, &mock).await;
+                    }
+                    after = &[INBOX];
+                }
                 undo(&ctx, copy).await;
-                assert_eq!(here(&ctx, id).await, *after, "{what}");
+                assert_eq!(here(&ctx, id).await, after, "{what}");
                 if undo_sent {
                     run_due(&ctx, &config, &mock).await;
-                    assert_eq!(there(&mock, id), *after, "{what}, on the server");
+                    assert_eq!(there(&mock, id), after, "{what}, on the server");
                 }
                 for later in moves.into_iter().rev() {
                     undo(&ctx, later).await;
@@ -881,6 +895,35 @@ async fn a_copy_taken_back_does_not_return_with_a_later_move() {
             mock.task.abort();
         }
     }
+}
+
+/// A copy taken back while the server is asked for a later move, for the last
+/// time, does not return when that move fails.
+#[tokio::test]
+async fn a_copy_taken_back_does_not_return_with_a_move_that_fails() {
+    let (_dir, ctx, config, mock) = filed(MockJmap::default(), &[("E1", &[INBOX])]).await;
+    let copy = act(&ctx, "E1", ActionKind::Copy, (Some(RECEIPTS), None)).await;
+    run_due(&ctx, &config, &mock).await;
+    let trashed = act(&ctx, "E1", ActionKind::Trash, (None, None)).await;
+    let asked = ctx
+        .db
+        .read(move |conn| repo::actions::get(conn, trashed))
+        .await
+        .unwrap()
+        .unwrap();
+    undo(&ctx, copy).await;
+    ctx.db
+        .write(move |conn| {
+            crate::queue::rollback_failed_for_tests(conn, &asked, "refused");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(here(&ctx, "E1").await, [INBOX]);
+    run_due(&ctx, &config, &mock).await;
+    assert_eq!(there(&mock, "E1"), [INBOX]);
+    assert_eq!(here(&ctx, "E1").await, [INBOX]);
+    mock.task.abort();
 }
 
 /// Random numbers, the same in every run, from Knuth's linear congruential
