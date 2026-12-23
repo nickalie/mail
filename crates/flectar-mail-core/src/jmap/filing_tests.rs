@@ -164,6 +164,20 @@ async fn retry_at(ctx: &SyncCtx, id: i64, at: i64) {
         .unwrap();
 }
 
+/// Have cleanup forget action `id`, as if it finished long ago.
+async fn forget_finished(ctx: &SyncCtx, id: i64) {
+    ctx.db
+        .write(move |conn| {
+            let sql = "UPDATE pending_actions SET finished_at = 0 WHERE id = ?1";
+            conn.execute(sql, [id])?;
+            repo::actions::gc(conn, 1)?;
+            assert!(repo::actions::get(conn, id)?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Have every action that waits try again now, for the last time if `last`.
 async fn retry_now(ctx: &SyncCtx, last: bool) {
     let sql = "UPDATE pending_actions SET not_before = 0, attempts = IIF(?1, 7, attempts)
@@ -922,11 +936,16 @@ async fn a_copy_taken_back_leaves_what_an_earlier_move_taken_back_restored() {
         .collect();
     // How often the move is taken back and made again before the copy is taken
     // back, and whether the copy and each of those reach the server first.
-    for (turns, sent) in [(1, true), (1, false), (2, true), (2, false), (3, true)] {
+    let turns = [(1, true), (1, false), (2, true), (2, false), (3, true)];
+    // Whether cleanup forgets the move, which is older, before the copy.
+    let runs = turns.map(|(turns, sent)| [false, true].map(|gone| (turns, sent, gone)));
+    for (turns, sent, gone) in runs.into_iter().flatten() {
         let (_dir, ctx, config, mock) = filed(MockJmap::default(), &mail).await;
         for (id, (start, (kind, folders), copied_to, moved)) in ids.iter().zip(&cases) {
-            let what = format!("{kind:?} from {start:?}, turns: {turns}, sent: {sent}");
-            let mut last = act(&ctx, id, *kind, *folders).await;
+            let what =
+                format!("{kind:?} from {start:?}, turns: {turns}, sent: {sent}, gone: {gone}");
+            let first = act(&ctx, id, *kind, *folders).await;
+            let mut last = first;
             run_due(&ctx, &config, &mock).await;
             let copy = act(&ctx, id, ActionKind::Copy, (Some(copied_to), None)).await;
             for _ in 0..turns {
@@ -934,6 +953,9 @@ async fn a_copy_taken_back_leaves_what_an_earlier_move_taken_back_restored() {
                     run_due(&ctx, &config, &mock).await;
                 }
                 last = undo(&ctx, last).await;
+            }
+            if gone {
+                forget_finished(&ctx, first).await;
             }
             undo(&ctx, copy).await;
             let after = if turns % 2 == 1 { start } else { moved };

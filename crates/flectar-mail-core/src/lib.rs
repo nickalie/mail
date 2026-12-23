@@ -20774,7 +20774,12 @@ fn revert_action_in(
                             "targetFolderId": src,
                         }));
                         if protocol == MailProtocol::Jmap {
+                            // Cleanup can forget the action before a copy
+                            // that its undo has to know of this.
+                            let [left, joined] = repo::actions::move_sides(&action.payload);
+                            let puts_back: Vec<_> = (&left - &joined).into_iter().collect();
                             payload["takesBack"] = action.id.into();
+                            payload["putsBack"] = puts_back.into();
                             payload["srcFolderIds"] = folder_ids(tx, mid)?.into();
                             payload["targetFolderIds"] = before.clone().into();
                         }
@@ -20842,14 +20847,6 @@ fn revert_action_in(
                     folders.retain(|folder| *folder != target);
                     folders.len() < count
                 };
-                // A move from before the copy that took the mail out of there
-                // puts it back when it is taken back.
-                let left_there = |id: i64| -> Result<bool> {
-                    Ok(repo::actions::get(tx, id)?.is_some_and(|older| {
-                        let [before, after] = repo::actions::move_sides(&older.payload);
-                        before.contains(&target) && !after.contains(&target)
-                    }))
-                };
                 // The moves that put the mail there and hold, and those that
                 // took one of them back. To take one of the latter back does
                 // its move again.
@@ -20865,7 +20862,11 @@ fn revert_action_in(
                             took_back.insert(id);
                             false
                         }
-                        Some(taken) if taken < action.id => left_there(taken)?,
+                        // A move from before the copy that took the mail out
+                        // of there puts it back when it is taken back.
+                        Some(taken) if taken < action.id => payload["putsBack"]
+                            .as_array()
+                            .is_some_and(|folders| folders.iter().any(|id| *id == target)),
                         Some(taken) => took_back.contains(&taken),
                     };
                     if puts_there {
