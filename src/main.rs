@@ -939,7 +939,10 @@ enum MailDropDestination {
     Action(&'static str),
     /// Folder `id` of the mail's own account. Mail in several folders leaves
     /// `from`, the one it was listed in.
-    Folder { id: i64, from: Option<i64> },
+    Folder {
+        id: i64,
+        from: Option<i64>,
+    },
     /// A folder of another account.
     Transfer(i64),
     Label(i64),
