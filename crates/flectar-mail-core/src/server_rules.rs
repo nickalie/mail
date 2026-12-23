@@ -875,6 +875,7 @@ impl Core {
         account_id: i64,
         answer: Option<ServerRulesAnswer>,
     ) -> Result<Option<ServerRules>> {
+        self.credentials.ask_again();
         let config = self
             .db
             .read(move |conn| repo::accounts::get_config(conn, account_id))

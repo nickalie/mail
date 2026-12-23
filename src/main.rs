@@ -937,7 +937,9 @@ struct MailDragItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MailDropDestination {
     Action(&'static str),
-    Folder(i64),
+    /// Folder `id` of the mail's own account. Mail in several folders leaves
+    /// `from`, the one it was listed in.
+    Folder { id: i64, from: Option<i64> },
     /// A folder of another account.
     Transfer(i64),
     Label(i64),
@@ -1007,6 +1009,18 @@ fn standard_mailbox_folder(
         .map(|entry| entry.folder_id)
 }
 
+/// The folder of `message`'s account that the list `from` shows. Lists drawn
+/// from several folders, such as a label's, show none.
+fn listed_folder(state: &InboxState, message: &MailMessage, from: Scope) -> Option<i64> {
+    let mailbox = match from {
+        Scope::Folder(id) => return Some(id),
+        Scope::Unified(mailbox) | Scope::Account { mailbox, .. } => mailbox,
+        Scope::Important | Scope::Other => StandardMailbox::Inbox,
+        Scope::Snoozed | Scope::Scheduled | Scope::Label { .. } => return None,
+    };
+    standard_mailbox_folder(state, message.account_id, mailbox)
+}
+
 fn resolve_single_mail_drop(
     state: &InboxState,
     item: &MailDragItem,
@@ -1050,6 +1064,10 @@ fn resolve_mail_move(
     if from == target_scope {
         return Err("message is already in this destination".to_owned());
     }
+    let folder = |id| MailDropDestination::Folder {
+        id,
+        from: listed_folder(state, message, from),
+    };
 
     let destination = match target_scope {
         Scope::Important => MailDropDestination::Route("important".to_owned()),
@@ -1086,18 +1104,14 @@ fn resolve_mail_move(
         Scope::Unified(StandardMailbox::Inbox) if message.folder == "Archive" => {
             MailDropDestination::Action("unarchive")
         }
-        Scope::Unified(StandardMailbox::Inbox) if message.folder != "Inbox" => {
-            MailDropDestination::Folder(
-                standard_mailbox_folder(state, message.account_id, StandardMailbox::Inbox)
-                    .ok_or_else(|| "this account has no inbox destination".to_owned())?,
-            )
-        }
-        Scope::Unified(StandardMailbox::Archive) if message.folder != "Archive" => {
-            MailDropDestination::Folder(
-                standard_mailbox_folder(state, message.account_id, StandardMailbox::Archive)
-                    .ok_or_else(|| "this account has no archive destination".to_owned())?,
-            )
-        }
+        Scope::Unified(StandardMailbox::Inbox) if message.folder != "Inbox" => folder(
+            standard_mailbox_folder(state, message.account_id, StandardMailbox::Inbox)
+                .ok_or_else(|| "this account has no inbox destination".to_owned())?,
+        ),
+        Scope::Unified(StandardMailbox::Archive) if message.folder != "Archive" => folder(
+            standard_mailbox_folder(state, message.account_id, StandardMailbox::Archive)
+                .ok_or_else(|| "this account has no archive destination".to_owned())?,
+        ),
         Scope::Unified(StandardMailbox::Spam) if message.folder != "Spam" => {
             standard_mailbox_folder(state, message.account_id, StandardMailbox::Spam)
                 .ok_or_else(|| "this account has no spam destination".to_owned())?;
@@ -1169,7 +1183,7 @@ fn resolve_mail_move(
                 Some(StandardMailbox::Inbox) if message.folder == "Archive" => {
                     MailDropDestination::Action("unarchive")
                 }
-                Some(StandardMailbox::Archive) => MailDropDestination::Folder(target.folder_id),
+                Some(StandardMailbox::Archive) => folder(target.folder_id),
                 Some(StandardMailbox::Spam) => MailDropDestination::Action("spam"),
                 Some(StandardMailbox::Trash) => MailDropDestination::Action("trash"),
                 Some(
@@ -1178,7 +1192,7 @@ fn resolve_mail_move(
                     return Err("this mailbox is not a drop destination".to_owned());
                 }
                 Some(StandardMailbox::Inbox) | None if target.folder_id >= 0 => {
-                    MailDropDestination::Folder(target.folder_id)
+                    folder(target.folder_id)
                 }
                 Some(StandardMailbox::Inbox) | None => {
                     return Err("mailbox destination is unavailable".to_owned());
@@ -7474,6 +7488,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             let Some(core) = state.borrow().core.clone() else {
                 return;
             };
+            core.file_core().ask_for_credentials_again();
             let folder_id = i64::from(folder_id);
             runtime.spawn(async move {
                 if let Err(error) = core.check_folder(folder_id).await {
@@ -9851,6 +9866,12 @@ async fn send_contact_connections(core: &CoreMailSource, updates: &UiSender<Star
     }
 }
 
+/// The bundled outline emoji font, for the UI and a phone's composer.
+static NOTO_EMOJI: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/fonts/noto-emoji/NotoEmoji[wght].ttf"
+));
+
 /// Put the bundled outline emoji face in Parley's dedicated emoji slot.
 ///
 /// Slint's software renderer does not reliably rasterize the color emoji fonts
@@ -9859,11 +9880,6 @@ async fn send_contact_connections(core: &CoreMailSource, updates: &UiSender<Star
 /// font and emoji font separate without rewriting folder names into image runs.
 fn configure_emoji_font_fallback() -> Result<(), Box<dyn std::error::Error>> {
     use slint::fontique_012::fontique::{Blob, GenericFamily};
-
-    const NOTO_EMOJI: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/resources/fonts/noto-emoji/NotoEmoji[wght].ttf"
-    ));
 
     let mut fonts = slint::fontique_012::shared_collection();
     let noto_emoji = fonts

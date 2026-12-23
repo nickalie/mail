@@ -14,6 +14,7 @@
 //! it is downloaded.
 
 use crate::db::repo;
+use crate::db::repo::accounts::IS_SHARED;
 use crate::error::{CoreError, Result};
 use crate::models::{
     ActionKind, ActionParams, Address, MailProtocol, MailRule, MessageCursor, RuleAction,
@@ -752,9 +753,9 @@ fn apply(
     }
     let params = |target_folder_id, label_id| {
         Some(ActionParams {
-            wake_at: None,
             target_folder_id,
             label_id,
+            ..Default::default()
         })
     };
     let (kind, params) = match action {
@@ -862,10 +863,10 @@ pub struct InboxMatches {
     pub unknown: usize,
 }
 
-/// The incoming mail in the Inbox of `rule`'s account, or of every account,
-/// that `rule` matches now, with what is kept here. Peers run rules on
-/// existing mail without counting first; the count lets the user see what a
-/// rule would do before it does it.
+/// The incoming mail in the Inbox of `rule`'s account, or of every account
+/// but the shared mailboxes, which others use too, that `rule` matches now,
+/// with what is kept here. Peers run rules on existing mail without counting
+/// first; the count lets the user see what a rule would do before it does it.
 pub(crate) fn inbox_matches(conn: &Connection, rule: &MailRule) -> Result<InboxMatches> {
     let (found, unknown) = inbox_matches_within(conn, rule, None, None)?;
     Ok(InboxMatches {
@@ -897,10 +898,11 @@ pub(crate) fn inbox_matches_within(
             .any(|condition| condition.field == field)
     };
     let (needs_body, needs_headers) = (uses(RuleField::Body), uses(RuleField::Header));
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT m.id, m.account_id, m.body_state, m.raw_path, a.mail_protocol, m.date
          FROM messages m JOIN accounts a ON a.id = m.account_id
-         WHERE (?1 IS NULL OR m.account_id = ?1) AND a.mail_protocol <> 'local'
+         WHERE (m.account_id = ?1 OR (?1 IS NULL AND NOT {IS_SHARED}))
+           AND a.mail_protocol <> 'local'
            AND m.is_draft = 0 AND m.is_outgoing = 0 AND m.thread_id IS NOT NULL
            AND (EXISTS (SELECT 1 FROM folders f WHERE f.id = m.folder_id AND f.role = 'inbox')
                 OR EXISTS (SELECT 1 FROM message_folders mf
@@ -908,8 +910,8 @@ pub(crate) fn inbox_matches_within(
                            WHERE mf.message_id = m.id AND f.role = 'inbox'))
            AND (?3 IS NULL OR (m.date, m.id) < (?3, ?4))
          ORDER BY m.date DESC, m.id DESC
-         LIMIT ?2",
-    )?;
+         LIMIT ?2"
+    ))?;
     let candidates = stmt
         .query_map(
             params![

@@ -908,7 +908,7 @@ export component MailReadingPane inherits FocusScope {
         { id: "copy", title: @tr("Copy to…"), icon: Icons.copy, shortcut: Shortcuts.menu-text(Shortcuts.copy-to), group: 4, hidden: root.menu-draft },
         { id: "unsubscribe", title: @tr("Unsubscribe…"), icon: Icons.mail-x, group: 5, hidden: root.menu-draft || root.menu-local, disabled: !Unsubscribe.available },
         { id: "spam", title: @tr("Move to spam"), icon: Icons.alert, shortcut: Shortcuts.menu-text(Shortcuts.spam), group: 5, hidden: root.menu-draft || root.menu-local },
-        { id: "block", title: BlockSender.blocked ? @tr("Unblock sender") : @tr("Block sender…"), icon: Icons.ban, group: 5, hidden: root.menu-draft || root.menu-local, disabled: !BlockSender.available },
+        { id: "block", title: BlockSender.blocked ? @tr("Unblock sender") : @tr("Block sender…"), icon: Icons.ban, group: 5, hidden: root.menu-draft || root.menu-local || !BlockSender.offered, disabled: !BlockSender.available },
         { id: "rule", title: @tr("Create rule…"), icon: Icons.list-filter-plus, group: 5, hidden: root.menu-draft || root.menu-local },
         { id: root.trash_view ? "delete_permanently" : "trash", title: root.trash_view ? @tr("Delete permanently…") : @tr("Move to trash"), icon: Icons.trash, shortcut: Shortcuts.menu-text(Shortcuts.trash), group: 6, destructive: true },
     ];
@@ -1312,22 +1312,8 @@ export component MailReadingPane inherits FocusScope {
 
     private property <bool> viewport-pending: false;
     private property <int> transition-message-id: EmailReader.message-id;
-    private property <float> animated-content-reveal: 1;
-    private property <float> content-reveal: MotionSettings.enabled ? root.animated-content-reveal : 1;
-    private property <bool> content-reveal-pending: false;
-
-    function restart-content-reveal() {
-        if MotionSettings.enabled {
-            root.animated-content-reveal = 0;
-            root.content-reveal-pending = true;
-        } else {
-            root.animated-content-reveal = 1;
-            root.content-reveal-pending = false;
-        }
-    }
 
     changed transition-message-id => {
-        root.restart-content-reveal();
         root.show-message-header();
     }
     // Where the scroll stops to show a message from its header. It stops one
@@ -1391,7 +1377,6 @@ export component MailReadingPane inherits FocusScope {
         root.sync-email-scroll();
     }
     changed selected-thread-index => {
-        root.restart-content-reveal();
         root.show-message-header();
     }
     // The card can scroll through the sender and toolbar while the body's
@@ -1476,14 +1461,6 @@ export component MailReadingPane inherits FocusScope {
         root.viewport-pending = false;
         if EmailReader.available { EmailReader.command("viewport"); }
     } }
-    Timer {
-        interval: 16ms;
-        running: MotionSettings.enabled && root.content-reveal-pending;
-        triggered => {
-            root.content-reveal-pending = false;
-            root.animated-content-reveal = 1;
-        }
-    }
     private property <bool> selecting: false;
     private property <bool> touch-pending: false;
     private property <float> touch-x: 0;
@@ -2063,12 +2040,6 @@ export component MailReadingPane inherits FocusScope {
                     // left it.
                     message-content := Rectangle {
                         vertical-stretch: 1;
-                        opacity: 0.28 + root.content-reveal * 0.72;
-                        animate opacity {
-                            duration: 190ms;
-                            easing: ease-out;
-                            enabled: MotionSettings.enabled && root.content-reveal > 0;
-                        }
 
                         VerticalLayout {
                             email-surface := Rectangle {
@@ -2247,8 +2218,20 @@ export component MailReadingPane inherits FocusScope {
                                                     ? min(root.kept-open-height(row), self.view-top + email-scroll.visible-height - self.body-top)
                                                     : 0px;
                                                 property <length> region-height: max(0px, self.region-end - self.region-start);
-                                                changed region-start => { OpenMessages.region(row.index, self.region-start, self.region-height); }
-                                                changed region-height => { OpenMessages.region(row.index, self.region-start, self.region-height); }
+                                                // Only the pane on screen tells the app. The other
+                                                // one has its own width and scroll, and would have
+                                                // another part painted in place of the one in view.
+                                                property <bool> on-screen: root.shown;
+                                                function report-region() {
+                                                    if self.on-screen {
+                                                        OpenMessages.region(row.index, self.region-start, self.region-height);
+                                                    }
+                                                }
+                                                // A change callback isn't called for the first value.
+                                                init => { self.report-region(); }
+                                                changed on-screen => { self.report-region(); }
+                                                changed region-start => { self.report-region(); }
+                                                changed region-height => { self.report-region(); }
 
                                                 // A plain rectangle the size of the body clips it,
                                                 // since a rounded clip is drawn through an offscreen

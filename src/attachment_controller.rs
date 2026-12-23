@@ -677,6 +677,7 @@ pub(crate) fn register(
             session.borrow_mut().selected = Some(selected.clone());
             watch_message(&core, message);
             if action != "page" {
+                core.ask_for_credentials_again();
                 ui.set_name(
                     selected
                         .filename

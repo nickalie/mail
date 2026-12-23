@@ -480,6 +480,12 @@ impl Scope {
             .find(|account| account.id == account_id)
     }
 
+    /// Whether agents may see the calendar events of the account: one's own
+    /// events on this device alone, account 0, always.
+    fn shows_events_of(&self, account_id: i64) -> bool {
+        account_id == 0 || self.account(account_id).is_some()
+    }
+
     fn folder(&self, folder_id: i64) -> Option<&FolderInfo> {
         self.folders.iter().find(|folder| folder.id == folder_id)
     }
@@ -1668,9 +1674,8 @@ async fn move_messages(
             kind,
             target: ActionTarget::Messages(ids.clone()),
             params: folder.map(|folder| ActionParams {
-                wake_at: None,
                 target_folder_id: Some(folder.id),
-                label_id: None,
+                ..Default::default()
             }),
         })
         .await?;
@@ -1758,9 +1763,8 @@ async fn label_messages(
                 },
                 target: ActionTarget::Messages(changing.clone()),
                 params: Some(ActionParams {
-                    wake_at: None,
-                    target_folder_id: None,
                     label_id: Some(label_id),
+                    ..Default::default()
                 }),
             })
             .await?;
@@ -1838,7 +1842,7 @@ async fn list_events(
         .list_events(start, end)
         .await?
         .into_iter()
-        .filter(|event| event.is_local || scope.account(event.account_id).is_some())
+        .filter(|event| scope.shows_events_of(event.account_id))
         .collect::<Vec<_>>();
     events.sort_by_key(|event| (event.starts_at, event.id));
     let more = events.len().saturating_sub(limit);
@@ -2337,6 +2341,7 @@ mod tests {
             send_state: None,
             send_error: None,
             in_spam: false,
+            in_shared_mailbox: false,
             sender_blocked: false,
             receipt_request: None,
             returned_receipts: Vec::new(),
@@ -2384,6 +2389,8 @@ mod tests {
             ],
             own_folders: HashSet::from([1, 2, 3, 4, 5, 6]),
         };
+        assert!(scope.shows_events_of(1) && scope.shows_events_of(0));
+        assert!(!scope.shows_events_of(2), "whoever made the event");
         let mail = message("");
         assert!(scope.shows_message(&mail, &[1]));
         assert!(scope.shows_message(&mail, &[2]));
