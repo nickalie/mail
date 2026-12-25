@@ -69,7 +69,7 @@ fn settings(width: u32, height: u32) -> (AppWindow, impl Fn()) {
 /// What opens over Settings: its name, what opens it and whether it is open.
 type Overlay = (&'static str, fn(&AppWindow), fn(&AppWindow) -> bool);
 
-const OVERLAYS: [Overlay; 11] = [
+const OVERLAYS: [Overlay; 12] = [
     (
         "account form",
         |app| app.set_account_form_open(true),
@@ -94,6 +94,11 @@ const OVERLAYS: [Overlay; 11] = [
         "rule editor",
         |app| app.global::<MailRules>().set_editing(true),
         |app| app.global::<MailRules>().get_editing(),
+    ),
+    (
+        "rule details",
+        |app| app.global::<MailRules>().set_details_open(true),
+        |app| app.global::<MailRules>().get_details_open(),
     ),
     (
         "sender picker",
@@ -413,6 +418,85 @@ fn back_closes_the_address_books_and_a_name_asked_over_them() {
     draw();
     assert!(shown(&app, list).is_none(), "Back closes them next");
     assert_eq!(app.get_active_view(), "settings");
+    app.hide().unwrap();
+}
+
+/// Deleting an address book asks first. A server that refuses has it ask
+/// again with the reason, also for the same reason twice and for one that
+/// comes at once. Back leaves the question first.
+#[test]
+fn a_refused_deletion_asks_again_and_back_leaves_the_question_first() {
+    let (app, draw) = settings(390, 844);
+    app.set_connected_accounts(ModelRc::new(VecModel::from(vec![AccountRow {
+        id: 1,
+        email: "person@example.com".into(),
+        jmap_contacts: true,
+        jmap_contacts_enabled: true,
+        ..Default::default()
+    }])));
+    app.set_settings_tab("Accounts".into());
+    draw();
+    labelled(&app, "Address books")
+        .expect("a JMAP account offers its address books")
+        .accessible_action(&AccessibilityAction::Default);
+    draw();
+    let list = "Address books of person@example.com";
+    let question = "Delete address book?";
+    let refused = "The server is busy.";
+
+    let books = app.global::<AddressBooksUi>();
+    let at_once = Rc::new(Cell::new(false));
+    let sent = Rc::new(Cell::new(0));
+    let (weak, answers, count) = (app.as_weak(), Rc::clone(&at_once), Rc::clone(&sent));
+    books.on_submit_step(move |_, _| {
+        count.set(count.get() + 1);
+        // As the app does it (src/address_books.rs).
+        let app = weak.unwrap();
+        let books = app.global::<AddressBooksUi>();
+        books.set_step_error(SharedString::default());
+        if answers.get() {
+            books.set_step_error(refused.into());
+        }
+    });
+    books.set_step_name("Customers".into());
+    books.set_step("delete".into());
+    draw();
+    assert!(shown(&app, question).is_some(), "it asks first");
+    assert!(shown(&app, refused).is_none());
+
+    let delete = |app: &AppWindow| {
+        shown(app, "Delete")
+            .expect("the question offers Delete")
+            .accessible_action(&AccessibilityAction::Default);
+    };
+    for times in 1..=2 {
+        delete(&app);
+        draw();
+        assert_eq!(sent.get(), times);
+        assert!(shown(&app, question).is_none(), "it goes with the answer");
+        books.set_step_error(refused.into());
+        draw();
+        assert!(shown(&app, question).is_some(), "a refusal asks again");
+        assert!(shown(&app, refused).is_some(), "and says why");
+    }
+    at_once.set(true);
+    delete(&app);
+    draw();
+    assert_eq!(sent.get(), 3);
+    assert!(
+        shown(&app, question).is_some(),
+        "so does one that comes at once"
+    );
+
+    assert!(app.invoke_navigate_back());
+    draw();
+    assert!(
+        books.get_step().is_empty(),
+        "Back leaves the question first"
+    );
+    assert!(shown(&app, question).is_none());
+    assert!(shown(&app, list).is_some(), "and keeps the address books");
+    assert_eq!(sent.get(), 3, "without deleting anything");
     app.hide().unwrap();
 }
 

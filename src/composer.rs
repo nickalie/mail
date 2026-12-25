@@ -99,8 +99,6 @@ pub(super) struct ComposeSession {
     pub(super) editor: RefCell<LazyComposeEditor>,
     /// Where a finger pressed in the editor, while it's down.
     touch_down: Cell<Option<(f32, f32)>>,
-    /// Whether the button of a mouse is down in the editor.
-    mouse_down: Cell<bool>,
     /// Whether the system's magnifier shows the text under a finger.
     magnifying: Cell<bool>,
     contacts: RefCell<Vec<Address>>,
@@ -250,28 +248,28 @@ impl Host {
 }
 
 impl HostRef {
-    pub(super) fn ui(&self) -> ComposerUi<'_> {
+    /// One of the globals of the composer's window.
+    pub(super) fn global<'a, T>(&'a self) -> T
+    where
+        T: slint::Global<'a, AppWindow> + slint::Global<'a, ComposerWindow>,
+    {
         match self {
-            HostRef::Main(app) => app.global::<ComposerUi>(),
+            HostRef::Main(app) => app.global::<T>(),
             #[cfg(desktop)]
-            HostRef::Window(window) => window.global::<ComposerUi>(),
+            HostRef::Window(window) => window.global::<T>(),
         }
+    }
+
+    pub(super) fn ui(&self) -> ComposerUi<'_> {
+        self.global()
     }
 
     pub(super) fn preferences(&self) -> AccountMailPreferences<'_> {
-        match self {
-            HostRef::Main(app) => app.global::<AccountMailPreferences>(),
-            #[cfg(desktop)]
-            HostRef::Window(window) => window.global::<AccountMailPreferences>(),
-        }
+        self.global()
     }
 
     pub(super) fn recipient_chips(&self) -> RecipientChips<'_> {
-        match self {
-            HostRef::Main(app) => app.global::<RecipientChips>(),
-            #[cfg(desktop)]
-            HostRef::Window(window) => window.global::<RecipientChips>(),
-        }
+        self.global()
     }
 
     fn window(&self) -> &slint::Window {
@@ -507,6 +505,32 @@ pub(super) fn with_composers<R>(f: impl FnOnce(&Rc<Composers>) -> R) -> Option<R
     COMPOSERS.with(|slot| slot.borrow().as_ref().map(f))
 }
 
+/// Start a new message in a window of its own, as from the menu bar while
+/// another window than the main one is in front.
+#[cfg(any(target_os = "macos", all(test, desktop)))]
+pub(super) fn open_new_window(app: &AppWindow) {
+    with_composers(|composers| {
+        if let Some(session) = composers.open_new_window(app) {
+            session.show_window();
+        }
+    });
+}
+
+/// The windows messages are written in on their own.
+#[cfg(target_os = "macos")]
+pub(super) fn message_windows() -> Vec<ComposerWindow> {
+    with_composers(|composers| {
+        let sessions = composers.sessions.borrow();
+        let open = sessions.iter().filter(|session| !session.disposed.get());
+        open.filter_map(|session| match session.host()? {
+            HostRef::Window(window) => Some(window),
+            HostRef::Main(_) => None,
+        })
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// Composer windows still open on the desktop.
 pub(super) fn open_windows() -> usize {
     with_composers(|composers| {
@@ -667,6 +691,7 @@ pub(super) fn save_open_messages() {
             let Some(host) = session.host() else {
                 continue;
             };
+            crate::input_method::finish_word(host.window());
             let ui = host.ui();
             let body = ui.get_body();
             if !session.should_save_on_quit(&ui, &body) {
@@ -775,7 +800,10 @@ fn new_window(app: &AppWindow) -> Option<Host> {
         .global::<crate::KeyboardKeys>()
         .on_chord(crate::keyboard_keys::chord);
     #[cfg(system_symbols)]
-    crate::look::apple::show(&window);
+    {
+        crate::look::apple::show(&window);
+        crate::look::apple::serve(&window);
+    }
     crate::date_fields_ui::install(&window, crate::date_format::current);
     crate::date_fields_ui::set_today(&window, chrono::Local::now().date_naive());
     crate::installed_fonts::connect(&window);
@@ -885,6 +913,8 @@ fn copy_composer(from: &ComposerUi<'_>, to: &ComposerUi<'_>) {
     to.set_active_size(from.get_active_size());
     to.set_active_family(from.get_active_family());
     to.set_active_align(from.get_active_align());
+    to.set_active_direction(from.get_active_direction());
+    to.set_auto_align_right(from.get_auto_align_right());
     to.set_active_list(from.get_active_list());
     to.set_active_indent(from.get_active_indent());
     to.set_active_heading(from.get_active_heading());
@@ -916,6 +946,12 @@ fn copy_preferences(from: &AccountMailPreferences<'_>, to: &AccountMailPreferenc
 #[cfg(desktop)]
 fn copy_appearance(app: &AppWindow, window: &ComposerWindow) {
     crate::theme::copy_look(app, window);
+    #[cfg(system_material)]
+    crate::look::windows::settings::copy(app, window);
+    #[cfg(appkit_look)]
+    crate::look::apple::settings::copy(window);
+    #[cfg(target_os = "windows")]
+    crate::window_chrome::follow_theme(window.window());
     window.set_theme(app.get_theme_mode());
     window.set_interface_text_size(app.get_interface_text_size());
 }
@@ -1039,7 +1075,6 @@ impl Composers {
             document: RefCell::default(),
             editor: RefCell::default(),
             touch_down: Cell::new(None),
-            mouse_down: Cell::new(false),
             magnifying: Cell::new(false),
             contacts: RefCell::default(),
             contact_lookup: company_directory::Lookup::default(),
@@ -2249,6 +2284,18 @@ impl ComposeSession {
                 }
                 _ => {}
             }
+            #[cfg(appkit_look)]
+            if let WindowEvent::Focused(focused) = event
+                && let Some(window) = help.upgrade()
+            {
+                crate::look::apple::settings::set_in_front(&window, *focused);
+            }
+            #[cfg(system_material)]
+            if let WindowEvent::CursorMoved { .. } = event
+                && let Some(window) = help.upgrade()
+            {
+                crate::look::windows::settings::pointer_moved(&window);
+            }
             if matches!(event, WindowEvent::Resized(_))
                 && let Some(window) = help.upgrade()
             {
@@ -2687,7 +2734,7 @@ impl ComposeSession {
         let weak = self.reference();
         ui.on_editor_key_event(move |key, control, shift, alt, meta| {
             weak.upgrade()
-                .is_some_and(|session| session.navigate(&key, control, shift, alt, meta))
+                .is_some_and(|session| session.editor_key(&key, control, shift, alt, meta))
         });
         let weak = self.reference();
         ui.on_editor_layout_changed(move || {
@@ -3732,6 +3779,10 @@ impl ComposeSession {
                 )
             });
         self.magnify(&host, kind, touch, dragged, (x, y), window);
+        #[cfg(mobile)]
+        if kind == "up" {
+            crate::input_method::show_keyboard_again(host.window());
+        }
     }
 
     /// Shows the system's magnifier while a finger drags the selection, as
@@ -3749,11 +3800,7 @@ impl ComposeSession {
     ) {
         match kind {
             "down" => {
-                // Android and HarmonyOS report the button of a mouse as a
-                // finger as well, which can press after the mouse does.
-                let mouse = !touch || self.mouse_down.get();
-                self.mouse_down.set(mouse);
-                self.touch_down.set((!mouse).then_some((x, y)));
+                self.touch_down.set(touch.then_some((x, y)));
                 self.dismiss_magnifier();
             }
             "move" if dragged => {
@@ -3776,7 +3823,6 @@ impl ComposeSession {
                 crate::platform::show_magnifier(window_x * scale, line_middle * scale);
             }
             "up" | "cancel" => {
-                self.mouse_down.set(false);
                 self.touch_down.set(None);
                 self.dismiss_magnifier();
             }
@@ -3790,10 +3836,17 @@ impl ComposeSession {
         }
     }
 
-    fn navigate(&self, key: &str, control: bool, shift: bool, alt: bool, meta: bool) -> bool {
+    fn editor_key(&self, key: &str, control: bool, shift: bool, alt: bool, meta: bool) -> bool {
         let Some(host) = self.host() else {
             return false;
         };
+        if !host.ui().get_editor_preedit_text().is_empty() {
+            return false;
+        }
+        if let Some(backward) = crate::compose_editor::delete_key(key, control, shift, alt, meta) {
+            self.edit(|document| document.delete_beside_caret(backward));
+            return true;
+        }
         self.select_from_surface(&host, |editor, document, width, scale, style, preedit| {
             editor.handle_navigation(
                 document,
@@ -4458,10 +4511,18 @@ impl ComposeSession {
             // Blank lines at the end give way to the one above the quote, in
             // both parts, so a reopened draft finds where the quote starts.
             // Photos go out shrunk when the message's photos do.
+            let purpose = if send {
+                crate::rich_compose::HtmlPurpose::Outgoing
+            } else {
+                crate::rich_compose::HtmlPurpose::Editable
+            };
             let html = document
-                .body_html_with(self.quote.borrow().is_some(), html_block, |image| {
-                    self.photos.shrunk(image)
-                })
+                .body_html_with(
+                    purpose,
+                    self.quote.borrow().is_some(),
+                    html_block,
+                    |image| self.photos.shrunk(image),
+                )
                 .or_else(|| html_block.map(|(_, html)| html.to_owned()));
             // Mail read as plain text has each link's address and each image's name in
             // its place. So does a draft's, as servers, other mail apps and saved files
@@ -5845,6 +5906,146 @@ mod tests {
         assert_eq!(document.body_html(), written.body_html());
     }
 
+    #[test]
+    fn paragraph_controls_preserve_selection_across_windows_and_respect_plain_text_and_ime() {
+        let setup = setup();
+        setup.app.invoke_open_compose("ana@example.test".into());
+        let session = setup.composers.in_app().unwrap();
+        let main = setup.app.global::<ComposerUi>();
+        let text = "Ada 👩🏽‍💻\nمَوعد";
+        let end = text.find('\n').unwrap() as i32;
+        main.invoke_edit_body(text.into(), end, 0, "".into());
+        main.invoke_format("direction:rtl".into(), text.into(), end, 0);
+        assert_eq!(main.get_active_direction(), "rtl");
+        assert_eq!(main.get_active_align(), "auto");
+        assert!(main.get_auto_align_right());
+        main.invoke_format("align:left".into(), text.into(), end, 0);
+        main.invoke_pop_out();
+        let window = session.host().unwrap();
+        let ui = window.ui();
+        assert_eq!(ui.get_active_direction(), "rtl");
+        assert_eq!(ui.get_active_align(), "left");
+        assert_eq!((ui.get_selection_start(), ui.get_selection_end()), (end, 0));
+        ui.invoke_update_selection(text.into(), end + 1, end + 1);
+        assert_eq!(ui.get_active_direction(), "auto");
+        assert!(ui.get_auto_align_right());
+        ui.invoke_update_selection(text.into(), end, end);
+        let backspace = || {
+            ui.invoke_editor_key_event(
+                slint::platform::Key::Backspace.into(),
+                false,
+                false,
+                false,
+                false,
+            )
+        };
+        ui.set_editor_preedit_text("ش".into());
+        assert!(!backspace());
+        assert_eq!(ui.get_body(), text);
+        ui.set_editor_preedit_text("".into());
+        assert!(backspace());
+        assert_eq!(ui.get_body(), "Ada \nمَوعد");
+        assert_eq!((ui.get_selection_start(), ui.get_selection_end()), (4, 4));
+        ui.invoke_history("undo".into());
+        assert_eq!(ui.get_body(), text);
+        assert_eq!(ui.get_active_direction(), "rtl");
+        ui.invoke_plain_text_chosen(true);
+        ui.invoke_format("direction:ltr".into(), text.into(), end, end);
+        assert_eq!(ui.get_active_direction(), "auto");
+        assert_eq!(ui.get_active_align(), "auto");
+        assert_eq!(session.saved_parts(text, true), (text.to_owned(), None));
+        ui.invoke_history("undo".into());
+        assert!(!ui.get_plain_text());
+        assert_eq!(ui.get_active_direction(), "rtl");
+        assert_eq!(ui.get_active_align(), "left");
+    }
+
+    #[test]
+    fn saved_parts_keep_auto_in_drafts_resolve_it_for_mime_and_leave_plain_mail_plain() {
+        use crate::rich_compose::ParagraphDirection;
+        use flectar_mail_core::mime::{OutgoingMessage, build_message, parse_message};
+
+        let setup = setup();
+        setup.app.invoke_open_compose("ana@example.test".into());
+        let session = setup.composers.in_app().unwrap();
+        let text = "می\u{200c}روم\nשלום 👩\u{200d}💻\nAda موعد";
+        let second = text.find("שלום").unwrap() as i32;
+        let third = text.find("Ada").unwrap() as i32;
+        session.edit(|document| {
+            document.load(text, 0, 0);
+            document.format("direction:ltr", text, second, second);
+            document.format("direction:rtl", text, third, third)
+        });
+        let (draft, html) = session.saved_parts(text, false);
+        assert_eq!(draft, text);
+        let html = html.unwrap();
+        assert!(html.contains(r#"<div dir="auto">"#));
+        let mut reopened = RichComposeDocument::default();
+        reopened.load_html(&html, &draft).unwrap();
+        assert_eq!(
+            reopened.paragraph_style(0).direction,
+            ParagraphDirection::Auto
+        );
+        assert_eq!(
+            reopened.paragraph_style(second as usize).direction,
+            ParagraphDirection::Ltr
+        );
+        assert_eq!(
+            reopened.paragraph_style(third as usize).direction,
+            ParagraphDirection::Rtl
+        );
+
+        let (plain, rich) = session.saved_parts(text, true);
+        assert_eq!(plain, text);
+        let rich = rich.unwrap();
+        assert_eq!(rich, html.replace(r#"dir="auto""#, r#"dir="rtl""#));
+        let address = |email: &str| Address {
+            name: None,
+            email: email.to_owned(),
+        };
+        let (_, raw) = build_message(&OutgoingMessage {
+            from: address("me@example.test"),
+            reply_to: None,
+            to: &[address("ana@example.test")],
+            cc: &[],
+            bcc: &[],
+            subject: "Paragraph direction",
+            body_text: &plain,
+            body_html: Some(&rich),
+            in_reply_to: None,
+            references: &[],
+            message_id: None,
+            message_id_domain: "example.test",
+            attachments: vec![],
+            receipt_to: &[],
+            importance: Default::default(),
+        })
+        .unwrap();
+        let decoded = parse_message(&raw).unwrap();
+        assert_eq!(
+            decoded
+                .text
+                .unwrap()
+                .replace("\r\n", "\n")
+                .trim_end_matches('\n'),
+            text
+        );
+        assert!(decoded.html.unwrap().contains(&rich));
+
+        session.set_plain_text(true);
+        for send in [false, true] {
+            let (body, html) = session.saved_parts(text, send);
+            assert_eq!(body, text);
+            assert!(html.is_none());
+            let mut plain = RichComposeDocument::default();
+            plain.load(&body, 0, 0);
+            assert_eq!(
+                plain.paragraph_style(third as usize).direction,
+                ParagraphDirection::Auto
+            );
+        }
+    }
+
     /// A draft's plain text reads as mail does, as servers, other mail apps and saved files
     /// show it: no placeholder where a picture is, each link's address written out and quote
     /// blocks as plain-text quotes. The draft still reopens as it was written.
@@ -6302,6 +6503,44 @@ mod tests {
         assert_eq!(ui.get_body(), ">Buy milk and! eggs\n• y");
     }
 
+    /// Every Korean text has one at its end.
+    #[test]
+    fn quitting_keeps_a_word_the_input_method_is_still_at() {
+        use i_slint_core::input::{FocusReason, InternalKeyEvent, KeyEventType};
+        use i_slint_core::{items::TextInput, window::WindowInner};
+        let Setup {
+            app,
+            composers,
+            _runtime,
+            _dir,
+        } = setup();
+        app.set_compose_in_window(true);
+        app.invoke_open_compose("first@example.com".into());
+        let session = composers.sessions.borrow()[0].clone();
+        let host = session.host().unwrap();
+        let (window, ui) = (host.window(), host.ui());
+        window.set_size(slint::PhysicalSize::new(1400, 900));
+        window.take_snapshot().unwrap();
+        ui.invoke_edit_body("안".into(), 3, 3, "".into());
+        let message = find_item(window, |item| {
+            item.downcast::<TextInput>()
+                .is_some_and(|input| input.as_pin_ref().text() == "안")
+        })
+        .expect("the message's text input");
+        WindowInner::from_pub(window).set_focus_item(&message, true, FocusReason::PointerClick);
+        press_key(window, slint::platform::Key::End);
+
+        window.dispatch_event(WindowEvent::internal(InternalKeyEvent {
+            event_type: KeyEventType::UpdateComposition,
+            preedit_text: "녕".into(),
+            ..InternalKeyEvent::default()
+        }));
+        assert_eq!(ui.get_body(), "안");
+        save_open_messages();
+        assert_eq!(ui.get_body(), "안녕");
+        assert_eq!(session.document.borrow().text(), "안녕");
+    }
+
     #[test]
     fn a_draft_an_agent_asks_to_send_opens_in_a_window_of_its_own() {
         let Setup {
@@ -6559,11 +6798,16 @@ mod tests {
         });
 
         // What the message knows goes in, and what it doesn't stays for the writer.
+        session.edit(|document| document.format("direction:rtl", "", 0, 0));
         assert!(session.use_template(7));
         assert_eq!(ui.get_subject(), "Thanks, Ana");
         assert_eq!(
             session.document.borrow().text(),
             "Hi Ana, about {{company}}. me@example.test"
+        );
+        assert_eq!(
+            session.document.borrow().paragraph_style(0).direction,
+            crate::rich_compose::ParagraphDirection::Rtl
         );
         let notice = ui.get_message();
         assert_eq!(notice.key, "Fill in {} before sending.");
@@ -6920,8 +7164,8 @@ mod tests {
         let original = || {
             ComposeQuote::reply(
                 "Maya wrote:",
-                "First line",
-                Some("<p>First <b>line</b></p><p>Second</p>"),
+                "مرحبا\nFirst line",
+                Some("<body dir=rtl><p>مرحبا</p><p dir=ltr>First <b>line</b></p></body>"),
             )
         };
 
@@ -6952,15 +7196,27 @@ mod tests {
                 .document
                 .borrow()
                 .text()
-                .ends_with("Maya wrote:\n│ First line")
+                .ends_with("Maya wrote:\n│ مرحبا\n│ First line")
         };
         assert!(edited());
+        let body = session.document.borrow().text().to_owned();
+        let (text, html) = session.saved_parts(&body, false);
+        let html = html.unwrap();
+        assert!(text.ends_with("Maya wrote:\n> مرحبا\n> First line"));
+        assert!(html.contains(
+            r#"<blockquote><div dir="auto">مرحبا</div><div>First line</div></blockquote>"#
+        ));
+        let mut reopened = crate::rich_compose::RichComposeDocument::default();
+        reopened.load_html(&html, &text).unwrap();
+        assert_eq!(reopened.text(), body);
+        assert_eq!(reopened.body_html().as_deref(), Some(html.as_str()));
 
         // Undoing that puts the drawn original back as it was, and redoing
         // moves it into the text again.
         session.history("undo");
         assert!(!edited());
         assert_eq!(ui.get_quote(), "reply");
+        assert_eq!(session.quote.borrow().as_ref(), Some(&original()));
         assert!(ui.get_quote_expanded());
         assert!(ui.get_quote_tiles().row_count() > 0);
         session.history("redo");
@@ -7122,13 +7378,6 @@ mod tests {
         pointer("move", false, 60.0, 40.0);
         pointer("up", false, 60.0, 40.0);
         assert!(taken().is_empty(), "a mouse drag shows no magnifier");
-
-        pointer("down", false, 4.0, 4.0);
-        pointer("down", true, 4.0, 4.0);
-        pointer("move", true, 60.0, 40.0);
-        pointer("up", false, 60.0, 40.0);
-        pointer("up", true, 60.0, 40.0);
-        assert!(taken().is_empty(), "nor one reported as a finger as well");
 
         pointer("down", true, 300.0, 4.0);
         pointer("move", true, 305.0, 9.0);

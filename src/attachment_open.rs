@@ -151,7 +151,7 @@ const COPY_PREFIX: &str = "opened-";
 /// The name the other app gets a file under: the one the user sees. The system
 /// picks the app by the extension, so without one the stored name counts.
 fn copy_name(shown: &str, path: &Path) -> String {
-    let name = flectar_mail_core::safe_filename(shown);
+    let name = flectar_mail_core::attachment_file_name(shown, None);
     match path.file_name() {
         Some(stored) if Path::new(&name).extension().is_none() => {
             stored.to_string_lossy().into_owned()

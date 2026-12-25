@@ -123,11 +123,15 @@ opened in tabs, forwarded as attachments or snoozed.
 In the minimal layout, arrow keys highlight messages and **Enter** opens them;
 **Escape** or **F6** returns to the list.
 
-Android's back gesture or button goes back one step: from a message to the
-list, out of Settings, a drawer or a dialog, or up a folder in Files. From the
-list it leaves the app, as Android apps do. A mouse's back button does the
-same on a desktop and closes the open message, and its forward button opens
-that message again.
+Android's back gesture or button goes back one step: out of a selection, from
+a message to the list, out of Settings, a drawer or a dialog, or up a folder in
+Files. From the list it leaves the app, as Android apps do. A mouse's back
+button does the same on a desktop and closes the open message, and its forward
+button opens that message again.
+
+On an iPhone, swipe in from the left edge of the screen to go back from a
+message, a contact, a file or an event's details, or up a folder in Files. In
+the mail list the swipe brings in the folders, and in Settings its sections.
 
 Lists start with the newest mail. To read a mailbox from its oldest mail
 instead, choose **Oldest first** from the filter button next to the search
@@ -850,11 +854,23 @@ inbox more room when you need it.
 Message appearance can follow the app theme or stay light or dark independently.
 It uses your selected color palette for HTML, plain text, and Reader mode.
 
+Formatted mail follows the sender's reading direction and alignment. When
+the sender asks for automatic direction, a paragraph or table cell can
+start on either side. An isolated name or link keeps its punctuation
+together, and right-to-left lists put bullets and numbers on the right.
+
+When a selection crosses from Arabic into English, the highlight can split
+into two areas on the same line. Copy keeps the letters in reading order.
+On the desktop, **Copy formatted selection** also keeps the direction of
+each paragraph and isolated phrase in the HTML it puts on the clipboard.
+
 Plain-text mail written as format=flowed (RFC 3676) shows each paragraph as
 one, wrapping with the window rather than at the sender's line length. Mail
 downloaded before this was supported reads its text again when it's opened.
-Plain-text mail shows each quote level as a colored bar beside the quoted
-text, links web and email addresses, and sets the signature apart. **Plain
+Each plain-text paragraph follows its own reading direction. An Arabic reply
+can start on the right and the English text it quotes on the left. Each
+quote level has a colored bar on the side where that quote starts.
+Plain-text mail links web and email addresses and sets the signature apart. **Plain
 text in a fixed-width font** in Settings → General → Reading keeps the columns
 senders lined up. It's on by default on the desktop and off on phones, and each
 device keeps its own choice.
@@ -993,6 +1009,7 @@ New repeating events keep their local time zone across daylight-saving changes.
 The description supports fonts, sizes, bold, italic, underline, strikethrough,
 colors, lists and links, with undo and redo. These fields, including reminders,
 stay in the dialog until **Save** or **Create**; **Cancel** discards them.
+Flectar Mail asks before it closes with changes that aren't saved.
 Changing only reminders is private: it does not reschedule the meeting or
 send guests an updated invitation. Outlook calendars support one reminder
 and up to 999 counted occurrences; unsupported values show an error instead
@@ -1042,6 +1059,16 @@ The Files view browses JMAP and WebDAV storage, searches mail attachments, keeps
 files offline, and previews PDFs, images and text. Under the name of each file
 and folder in your storage it says what that is, such as **PDF document** or
 **PNG image**, and the day it last changed.
+
+A file you download from a message or from the Files view gets a name that works
+on every system. The characters `< > : " / \ | ? *` become `_`, so
+`FT 2026/00123.pdf` is offered as `FT 2026_00123.pdf`. A long gap becomes one
+space, characters that change the direction of text are taken out, and so are
+invisible ones that no word or emoji needs, and dots at the start and the end.
+Names that Windows keeps for devices, such as `NUL.txt`, start with `_`. A name
+over 200 bytes gets shorter and keeps its extension. An attachment of a common
+type, such as a PDF or a PNG image, gets its usual extension if it has none. On
+Windows, a shell file such as a `.lnk` or a `.url` gets `.download` added.
 
 Outlook sometimes sends a message's files packed in one `winmail.dat`
 attachment. Opening the message unpacks it, up to 16 MB in all, and lists the
@@ -1213,6 +1240,13 @@ elsewhere, and Esc followed by Tab or Shift+Tab always moves the focus out of
 the text. **Horizontal line** under **Insert** in the toolbar puts a line
 across the message on a line of its own.
 
+**Alignment and direction** lets you set the reading direction and alignment
+of each paragraph separately. **Automatic direction** follows the first
+strong letter. If an Arabic paragraph starts with an English name, choose
+**Right to left** to keep it reading from the right. **Automatic alignment**
+follows the reading direction. You can also align the paragraph left, center
+or right. Plain-text messages use automatic direction and alignment.
+
 Text pasted from web pages, documents and other messages keeps the formatting
 the composer has: bold and the other marks, links, lists, quotes, headings,
 colors and highlights. Its usual font, size and color give way to the message's,
@@ -1286,6 +1320,16 @@ A reply quotes the original without its signature, the lines after `-- `, and
 each quote level takes one more `>`. **Start replies below the quote**, in the
 same tab, puts the original into the reply as text to answer between its
 lines, with the reply written below it and the signature after that.
+
+In formatted replies and forwards, the original keeps its reading direction.
+Each header line and each paragraph you write follows its own text. The bar
+beside a right-to-left quote appears on the right, even inside a left-to-right
+conversation. **Edit as text** takes the original's words into the editor,
+where each line follows its first strong character.
+
+When you use the arrow keys inside an English address in an Arabic
+paragraph, Left and Right move along the address. Hold Shift to select
+it in the same order you would type it.
 
 The plain text of every message, on its own or beside the formatted one, goes
 out as format=flowed (RFC 3676). Lines wrap at 72 characters, quotes are
@@ -1488,6 +1532,8 @@ Mail asks first and says how the list takes the request.
 - If the sender signed a one-click request (RFC 8058), Flectar Mail sends it to
   the list's website itself. It does so only when your mail server reports a
   passing DKIM signature that covers the request, as the standard requires.
+  Flectar Mail accepts such a report only in
+  [Gmail and Microsoft accounts](#remote-images).
 - Otherwise, if the list takes requests by email, Flectar Mail sends one from
   the address the list writes to, and it appears in Sent. **Review email**
   opens it as a new message to look over before sending.
@@ -1663,7 +1709,8 @@ unanswered. **Ask each time** shows the request above the message, with **Send
 receipt** and **Ignore**. **Always send** sends one when you open the message,
 but still asks first when a request looks unusual: the receipt would go
 somewhere other than where the message came from, or to several addresses, or
-the receiving server couldn't confirm who sent the message. Mail in Spam,
+the receiving server couldn't confirm who sent the message, which only
+[Gmail and Microsoft accounts](#remote-images) can. Mail in Spam,
 mailing lists and other automated mail, and your drafts and sent mail never
 get one.
 
@@ -1709,6 +1756,13 @@ Microsoft's own check, which still shows as verified. This check can't tell
 which person at that domain sent the message. A mail that carries other
 messages, such as a forward sent as an attachment or a digest, keeps its
 images blocked too, since others wrote those messages.
+
+Flectar Mail can verify senders only in Gmail and Microsoft accounts, so
+**Always load…** appears only there. It relies on the result their servers add
+at the top of each message they receive. On other servers, that result could
+come from the sender instead. A Microsoft mailbox added through Exchange can't
+verify senders either. In your other accounts, mail from an allowed sender keeps
+its images blocked until you choose **Load images**.
 
 Open **Allowed senders** under Settings → General → Reading → Remote images
 to search or remove them. You can have up to 512 addresses and domains in
@@ -1773,6 +1827,7 @@ invitations join your calendar as they arrive: **From everyone**, **Only from
 people I know** (the default), or **Only when I answer**. People you know are
 those you've emailed or saved as contacts, when your mail server confirms the
 message really comes from them, since a sender's address alone is easy to forge.
+Only [Gmail and Microsoft accounts](#remote-images) can confirm that.
 Any other invitation waits in its message, and answering it adds it. An event
 only shared with you, rather than an invitation, has **Add to calendar**, and
 invitations in imported mail wait for an answer too.
@@ -1911,13 +1966,13 @@ adds one at the same time. It doesn't save in hidden folders, in the folders
 where apps keep their settings, in the folders where the system finds programs
 (the folders on PATH and the autostart folders), or in its own. The new file
 never gets permission to run as a program. Windows has no such permission, so
-there a program such as an `.exe` or a `.bat` gets `.download` added. The name
-also follows the rules of the files you save: characters that change the
-direction of text are taken out, and on Windows a shell file such as a `.lnk`
-or a `.url` gets `.download` added. The attachments of drafts and encrypted
-messages are withheld. A saved file comes from the sender, so examine
-it before you open it. The Flatpak can save only in folders that you share with
-it, and its error tells the agent how you share a folder.
+there a program such as an `.exe` or a `.bat` gets `.download` added, and so
+does a shell file such as a `.lnk` or a `.url`. Characters that change the
+direction of text are taken out of the name. The agent chose the rest of it, so
+it stays as it is, and a name that no file can have is refused. The attachments
+of drafts and encrypted messages are withheld. A saved file comes from the
+sender, so examine it before you open it. The Flatpak can save only in folders
+that you share with it, and its error tells the agent how you share a folder.
 
 With Write drafts on, agents can also save plain-text drafts, new messages or
 replies, in Drafts for you to check and send yourself. An agent can change its

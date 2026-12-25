@@ -16,17 +16,21 @@ use std::{cell::Cell, cell::RefCell, ops::ControlFlow, rc::Rc, time::Duration};
 slint::slint! {
     #[edition = "1.19"]
     #[library_path(look) = "ui/looks/flectar"]
+    import { Palette } from "std-widgets.slint";
     import { EmailComposer } from "../ui/components/email-composer.slint";
     import { BoundReadingPane } from "../ui/reader-ui.slint";
     import { AttachmentOpenDialog } from "../ui/dialogs/attachment-open-dialog.slint";
     import { ComposeAttachment } from "../ui/models.slint";
     export { MailAttachments, MailAttachment } from "../ui/models.slint";
+    import { AppTheme } from "../ui/design-system.slint";
     export { MotionSettings } from "../ui/design-system.slint";
     export { AccountMailPreferences } from "../ui/components/account-mail-preferences.slint";
 
     export component ComposerHarness inherits Window {
         preferred-width: 900px;
         preferred-height: 640px;
+        in property <bool> dark;
+        changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
         in-out property <[ComposeAttachment]> attachments;
         in-out property <bool> open-confirmation;
         in-out property <string> open-name;
@@ -42,6 +46,9 @@ slint::slint! {
             selected-account-id: 1;
             to: "ada@example.com";
             subject: "Plans";
+            title-color: AppTheme.title;
+            body-color: AppTheme.body;
+            muted-color: AppTheme.secondary;
             attachments: root.attachments;
             open-confirmation <=> root.open-confirmation;
             open-name: root.open-name;
@@ -55,6 +62,8 @@ slint::slint! {
     export component ReaderHarness inherits Window {
         preferred-width: 1000px;
         preferred-height: 720px;
+        in property <bool> dark;
+        changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
 
         BoundReadingPane {
             width: parent.width;
@@ -103,6 +112,41 @@ impl Screen {
 
     /// Lets time pass and draws, which also creates what `if` shows.
     fn settle(&self, window: &slint::Window) {
+        self.draw(window);
+    }
+
+    /// Pictures of the window in light and dark at a desktop's and a phone's
+    /// size. For a look at them: FLECTAR_SCREENSHOT_DIR=<folder>.
+    fn shoot(&self, window: &slint::Window, name: &str, set_dark: impl Fn(bool)) {
+        let Some(folder) = std::env::var_os("FLECTAR_SCREENSHOT_DIR") else {
+            return;
+        };
+        let before = window.size();
+        for (size, width, height) in [("desktop", 1000, 720), ("phone", 390, 844)] {
+            window.set_size(slint::PhysicalSize::new(width, height));
+            for (theme, dark) in [("light", false), ("dark", true)] {
+                set_dark(dark);
+                self.draw(window);
+                let pixels = self.draw(window);
+                let bytes = pixels
+                    .iter()
+                    .flat_map(|pixel| [pixel.r, pixel.g, pixel.b])
+                    .collect::<Vec<_>>();
+                image::RgbImage::from_raw(width, height, bytes)
+                    .unwrap()
+                    .save(
+                        std::path::Path::new(&folder)
+                            .join(format!("attachment-{name}-{size}-{theme}.png")),
+                    )
+                    .unwrap();
+            }
+        }
+        set_dark(false);
+        window.set_size(before);
+        self.draw(window);
+    }
+
+    fn draw(&self, window: &slint::Window) -> Vec<Rgb8Pixel> {
         self.clock.set(self.clock.get() + Duration::from_secs(1));
         slint::platform::update_timers_and_animations();
         window.request_redraw();
@@ -111,6 +155,7 @@ impl Screen {
         self.window.draw_if_needed(|renderer| {
             renderer.render(&mut pixels, size.width as usize);
         });
+        pixels
     }
 
     fn click(&self, window: &slint::Window, item: &ItemRc) {
@@ -266,6 +311,8 @@ fn a_draft_program_asks_first_and_names_its_type() {
         ".exe files are programs or scripts. Opening one can run code on this device."
     ));
 
+    screen.shoot(ui.window(), "draft-question", |dark| ui.set_dark(dark));
+
     // Cancel leaves the file closed.
     screen.click(ui.window(), &find_last(ui.window(), "Cancel").unwrap());
     assert!(!ui.get_open_confirmation());
@@ -395,6 +442,7 @@ fn a_message_program_asks_first_and_a_file_that_did_not_open_says_why() {
         ui.window(),
         ".exe files are programs or scripts. Opening one can run code on this device."
     ));
+    screen.shoot(ui.window(), "question", |dark| ui.set_dark(dark));
     screen.click(ui.window(), &find_last(ui.window(), "Open").unwrap());
     assert_eq!(said(&commands), [command("open-confirmed", "")]);
 
@@ -413,6 +461,7 @@ fn a_message_program_asks_first_and_a_file_that_did_not_open_says_why() {
     assert!(find(ui.window(), "Could not open the file").is_some());
     assert!(shows(ui.window(), "Site plans.zip"));
     assert!(shows(ui.window(), "No app opened it"));
+    screen.shoot(ui.window(), "error", |dark| ui.set_dark(dark));
     // Close is its only button, so Tab and Enter close it too.
     screen.press(ui.window(), Key::Tab);
     screen.press(ui.window(), Key::Return);

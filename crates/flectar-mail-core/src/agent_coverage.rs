@@ -141,8 +141,12 @@ fn coverage(
                 !state.backfill_done || state.history_page_token.is_some()
             }
             MailProtocol::Imap => {
+                // A row without attempts is another copy of a message that is
+                // here. The sync gets it only if it wants it: its time is 0
+                // then (`repo::sync_failures::want_copies`).
                 let mut failed = conn.prepare(
-                    "SELECT 1 FROM sync_failures WHERE stage = 'header' AND folder_id = ?1",
+                    "SELECT 1 FROM sync_failures WHERE stage = 'header' AND folder_id = ?1
+                       AND (attempts > 0 OR next_retry_at = 0)",
                 )?;
                 let mut waits = false;
                 for folder in &synced {
@@ -336,6 +340,17 @@ mod tests {
             assert_eq!(after.state, CoverageState::UpToDate, "{protocol}");
             assert_eq!(after.inbox_server_only_unread, Some(Some(3)), "{protocol}");
         }
+    }
+
+    /// Another copy of a message that is here is no mail to wait for, until
+    /// the message leaves its folder and the sync wants the copy.
+    #[test]
+    fn another_copy_of_a_message_counts_only_when_the_sync_wants_it() {
+        let conn = account("imap");
+        repo::sync_failures::note_copy(&conn, 1, 7, "one@test.dev").unwrap();
+        assert_eq!(inbox_coverage(&conn).state, CoverageState::UpToDate);
+        repo::sync_failures::want_copies(&conn, 1, &["one@test.dev".into()]).unwrap();
+        assert_eq!(inbox_coverage(&conn).state, CoverageState::Syncing);
     }
 
     /// A POP3 message older than the mail history is on the server only.

@@ -495,16 +495,10 @@ pub(super) fn show_tiles(
 }
 
 pub(super) fn compose_editor_style(ui: &ComposerUi<'_>) -> ComposeEditorStyle {
-    let selection = ui.get_editor_selection_color();
     ComposeEditorStyle {
         text: ui.get_editor_text_color(),
         link: ui.get_editor_link_color(),
-        selection: slint::Color::from_argb_u8(
-            140,
-            selection.red(),
-            selection.green(),
-            selection.blue(),
-        ),
+        selection: ui.get_editor_selection_color(),
         selected_text: ui.get_editor_selected_text_color(),
         misspelling: ui.get_editor_misspelling_color(),
         // Plain text is written in the font it's read in (#544).
@@ -538,6 +532,8 @@ pub(super) fn apply_rich_compose_state(
             .into(),
     );
     ui.set_active_align(active.align.name().into());
+    ui.set_active_direction(active.direction.name().into());
+    ui.set_auto_align_right(active.auto_align_right);
     ui.set_active_list(active.list);
     ui.set_active_indent(i32::try_from(active.indent).unwrap_or(0));
     ui.set_active_heading(i32::from(active.heading));
@@ -568,6 +564,22 @@ fn color_choice(color: Option<Option<rich_compose::Rgb>>) -> slint::SharedString
     }
 }
 
+/// A suggested contact's row. Its address shows as in an open message; the
+/// row chosen adds `contact` itself.
+pub(super) fn suggested_contact(
+    contact: &flectar_mail_core::models::Address,
+    directory: bool,
+) -> ComposeContact {
+    let name = contact.name.as_deref().unwrap_or_default();
+    ComposeContact {
+        directory,
+        name: crate::recipient_chips::shown_label(name).into(),
+        email: flectar_mail_core::link_safety::shown_email(&contact.email).into(),
+        initials: contact_initials(contact).into(),
+        avatar_tone: crate::avatar_tone::avatar_tone(&contact.email),
+    }
+}
+
 pub(super) fn apply_compose_contacts(
     ui: &ComposerUi<'_>,
     contacts: &[flectar_mail_core::models::Address],
@@ -576,13 +588,7 @@ pub(super) fn apply_compose_contacts(
     let rows = contacts
         .iter()
         .enumerate()
-        .map(|(index, contact)| ComposeContact {
-            directory: index >= local_count,
-            name: contact.name.clone().unwrap_or_default().into(),
-            email: contact.email.clone().into(),
-            initials: contact_initials(contact).into(),
-            avatar_tone: crate::avatar_tone::avatar_tone(&contact.email),
-        })
+        .map(|(index, contact)| suggested_contact(contact, index >= local_count))
         .collect::<Vec<_>>();
     ui.set_contact_suggestions(ModelRc::new(VecModel::from(rows)));
 }
