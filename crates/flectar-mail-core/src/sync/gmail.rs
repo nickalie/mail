@@ -12,6 +12,7 @@ use super::body_failures::BodyFailure;
 use super::engine::{
     PauseEnd, PriorityFetchCmd, SERVER_SEARCH_PAGES, ServerHits, SyncCmd, SyncCtx, caught_up,
     check_interval, note_limit, set_state, set_state_error, wait_for_turn, wait_out_pause,
+    while_awaited,
 };
 use super::{drop_agent_save, pacing};
 use crate::db::repo::{self, messages::NewMessage};
@@ -5911,9 +5912,9 @@ async fn answer_reader_command(
             tree,
             cursor,
             limit,
-            complete,
+            mut complete,
         } => {
-            let result = while_not_paused(ctx, config.id, || {
+            let search = while_not_paused(ctx, config.id, || {
                 search_server(
                     ctx,
                     config,
@@ -5923,9 +5924,10 @@ async fn answer_reader_command(
                     &cursor,
                     limit,
                 )
-            })
-            .await;
-            let _ = complete.send(result);
+            });
+            if let Some(result) = while_awaited(&mut complete, search).await {
+                let _ = complete.send(result);
+            }
         }
         PriorityFetchCmd::Body(_) => {}
     }

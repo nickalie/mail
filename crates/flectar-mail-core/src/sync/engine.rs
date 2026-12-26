@@ -250,6 +250,20 @@ pub(crate) struct ServerHits {
     pub next: Option<ServerSearchCursor>,
 }
 
+/// Runs `search` while somebody waits for its answer on `complete`. It stops,
+/// or doesn't start, once nobody does, so that the reader goes on with the
+/// messages and files that others wait for. `None` then.
+pub(crate) async fn while_awaited<Found, Answer>(
+    complete: &mut oneshot::Sender<Answer>,
+    search: impl std::future::Future<Output = Found>,
+) -> Option<Found> {
+    tokio::select! {
+        biased;
+        () = complete.closed() => None,
+        found = search => Some(found),
+    }
+}
+
 /// How long a server search may take, a slow server's whole folder list
 /// included.
 const SERVER_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -930,43 +944,54 @@ async fn run_body_fetcher(
                 tree,
                 cursor,
                 limit,
-                complete,
+                mut complete,
             } => {
-                let mut result = Err(CoreError::Other("the server search did not run".into()));
-                for _ in 0..2 {
-                    if session.is_none() {
-                        match connect(&ctx, &config).await {
-                            Ok(value) => session = Some(value),
-                            Err(error) => {
-                                note_limit(&ctx, account_id, &error);
+                let search = async {
+                    let mut result = Err(CoreError::Other("the server search did not run".into()));
+                    for _ in 0..2 {
+                        if session.is_none() {
+                            match connect(&ctx, &config).await {
+                                Ok(value) => session = Some(value),
+                                Err(error) => {
+                                    note_limit(&ctx, account_id, &error);
+                                    result = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(active_session) = session.as_mut() else {
+                            break;
+                        };
+                        match search_server(&ctx, &config, active_session, &tree, &cursor, limit)
+                            .await
+                        {
+                            Ok(hits) => {
+                                result = Ok(hits);
+                                break;
+                            }
+                            // The server refused the search itself: asking again won't help.
+                            Err(error @ CoreError::ImapRefused(_)) => {
                                 result = Err(error);
                                 break;
                             }
-                        }
-                    }
-                    let Some(active_session) = session.as_mut() else {
-                        break;
-                    };
-                    match search_server(&ctx, &config, active_session, &tree, &cursor, limit).await
-                    {
-                        Ok(hits) => {
-                            result = Ok(hits);
-                            break;
-                        }
-                        // The server refused the search itself: asking again won't help.
-                        Err(error @ CoreError::ImapRefused(_)) => {
-                            result = Err(error);
-                            break;
-                        }
-                        Err(error) => {
-                            result = Err(error);
-                            if let Some(value) = session.take() {
-                                imap::logout(value).await;
+                            Err(error) => {
+                                result = Err(error);
+                                if let Some(value) = session.take() {
+                                    imap::logout(value).await;
+                                }
                             }
                         }
                     }
+                    result
+                };
+                match while_awaited(&mut complete, search).await {
+                    Some(result) => {
+                        let _ = complete.send(result.map_err(|error| error.to_string()));
+                    }
+                    // The server can still answer the command that the search
+                    // stopped in, so the session can't be used again.
+                    None => session = None,
                 }
-                let _ = complete.send(result.map_err(|error| error.to_string()));
                 continue;
             }
             PriorityFetchCmd::Body(first) => first,
@@ -4688,32 +4713,29 @@ async fn search_server(
     }
 
     // What the page passed in each folder: all of it once nothing new is
-    // left there, else down to the last new message it took. The matches
-    // kept here among that come with the page.
+    // left there, else down to the next new message, which the page didn't
+    // take. The matches kept here among that come with the page, also when it
+    // took nothing new there: they can be the newest of all.
     let mut message_ids = Vec::new();
     let mut below = cursor.below.clone();
     let mut more = false;
     for ((folder, found), uids) in folders.iter().zip(&matches).zip(&taken) {
-        let exhausted = found.queue.is_empty() && !found.truncated;
-        more |= !exhausted;
-        let lowest = if exhausted {
-            found
-                .kept
-                .iter()
-                .map(|(uid, _)| *uid)
-                .chain(uids.iter().copied())
-                .min()
-        } else {
-            uids.last().copied()
+        let next = found.queue.front().map(|(uid, _)| *uid);
+        more |= next.is_some() || found.truncated;
+        let passed = |uid: u32| match next {
+            Some(next) => uid > next,
+            // The next new one is below those the queue held.
+            None if found.truncated => uids.last().is_some_and(|last| uid > *last),
+            None => true,
         };
+        let kept = found.kept.iter().filter(|(uid, _)| passed(*uid));
+        let lowest = kept
+            .clone()
+            .map(|(uid, _)| *uid)
+            .chain(uids.iter().copied())
+            .min();
         let Some(lowest) = lowest else { continue };
-        message_ids.extend(
-            found
-                .kept
-                .iter()
-                .filter(|(uid, _)| *uid >= lowest)
-                .map(|(_, message_id)| *message_id),
-        );
+        message_ids.extend(kept.map(|(_, message_id)| *message_id));
         match below.iter_mut().find(|(id, _)| *id == folder.id) {
             Some((_, uid)) => *uid = (*uid).min(lowest),
             None => below.push((folder.id, lowest)),

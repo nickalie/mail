@@ -4215,21 +4215,17 @@ async fn a_server_search_stops_where_the_server_cant_search_in_utf8() {
     assert_eq!(searches, 1, "{commands:?}");
 }
 
-/// A server search brings a page of mail not kept here at a time, newest
-/// first across the folders it covers, with the matches kept here that the
-/// page passes. A page stops in each folder at one UID and the next goes on
-/// below it, so no match is missed or found twice. Found mail isn't new
-/// mail: the folders' sync positions stay where they were.
-#[tokio::test]
-async fn a_server_search_pages_through_the_folders_newest_first() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+/// Serves an Inbox and an Archive with invoices from Ana, which a search has
+/// to look for.
+fn serve_invoices(
+    listener: tokio::net::TcpListener,
+    commands: Arc<Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
     // Each folder's matches and the day in March 2020 the server got them.
     let inbox: &[(u32, u32)] = &[(30, 5), (20, 3), (10, 1)];
     let archive: &[(u32, u32)] = &[(7, 4), (5, 2)];
     let mut selected = "";
-    let server = serve(listener, commands.clone(), move |command, fields| {
+    serve(listener, commands, move |command, fields| {
         let tag = fields[0];
         match fields[1] {
             "LOGIN" => format!("{tag} OK logged in\r\n"),
@@ -4293,7 +4289,20 @@ async fn a_server_search_pages_through_the_folders_newest_first() {
             }
             other => panic!("unexpected command {other}: {command:?}"),
         }
-    });
+    })
+}
+
+/// A server search brings a page of mail not kept here at a time, newest
+/// first across the folders it covers, with the matches kept here that the
+/// page passes. A page stops in each folder at one UID and the next goes on
+/// below it, so no match is missed or found twice. Found mail isn't new
+/// mail: the folders' sync positions stay where they were.
+#[tokio::test]
+async fn a_server_search_pages_through_the_folders_newest_first() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let server = serve_invoices(listener, commands.clone());
 
     let (_dir, ctx, config, inbox_folder) = deleted_mail_context(port).await;
     let account_id = config.id;
@@ -4397,6 +4406,155 @@ async fn a_server_search_pages_through_the_folders_newest_first() {
         archive_seen, 0,
         "found mail moved the folder's sync position"
     );
+}
+
+/// A page has the newest matches also when it takes no new mail from the
+/// folder they are in, as they are kept here already.
+#[tokio::test]
+async fn a_server_search_page_has_the_newest_mail_kept_here() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = serve_invoices(listener, Arc::default());
+    let (_dir, ctx, config, inbox) = deleted_mail_context(port).await;
+    let (account_id, inbox_id) = (config.id, inbox.id);
+    let (archive_id, kept_id) = ctx
+        .db
+        .write(move |conn| {
+            let archive_id = repo::folders::upsert(
+                conn,
+                account_id,
+                "Archive",
+                Some("/"),
+                Some(roles::ARCHIVE),
+            )?;
+            Ok((archive_id, seed_unread(conn, account_id, inbox_id, 30)?))
+        })
+        .await
+        .unwrap();
+    let tree = crate::search::parse("invoice from:ana").tree.unwrap();
+    let mut session = connect(&ctx, &config).await.unwrap();
+    let mut pages = Vec::new();
+    let mut cursor = ServerSearchCursor::default();
+    loop {
+        let hits = search_server(&ctx, &config, &mut session, &tree, &cursor, 1)
+            .await
+            .unwrap();
+        pages.push(hits.message_ids);
+        match hits.next {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    imap::logout(session).await;
+    server.await.unwrap();
+
+    // The new mail of the first page is the Archive's.
+    assert_eq!(pages[0].len(), 2);
+    assert!(pages[0].contains(&kept_id));
+    // Each match comes once.
+    let places = ctx
+        .db
+        .read(move |conn| {
+            pages
+                .concat()
+                .into_iter()
+                .map(|id| {
+                    let row = repo::messages::get_row(conn, id)?.unwrap();
+                    Ok((row.folder_id.unwrap(), row.uid.unwrap()))
+                })
+                .collect::<crate::Result<Vec<_>>>()
+        })
+        .await
+        .unwrap();
+    let mut places = places;
+    places.sort_unstable();
+    let mut expected = vec![
+        (inbox_id, 10),
+        (inbox_id, 20),
+        (inbox_id, 30),
+        (archive_id, 5),
+        (archive_id, 7),
+    ];
+    expected.sort_unstable();
+    assert_eq!(places, expected);
+}
+
+/// The reader also downloads what the user opens. A search that nobody waits
+/// for any more stops, one that waits its turn doesn't start, and the reader
+/// goes on over a new connection.
+#[tokio::test]
+async fn a_server_search_stops_when_nobody_waits_for_it() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_dir, ctx, config, _) = deleted_mail_context(port).await;
+    let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reply = |command: &str, fields: &[&str]| {
+        let tag = fields[0];
+        match fields[1] {
+            "LOGIN" => format!("{tag} OK logged in\r\n"),
+            "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK capability\r\n"),
+            "SELECT" => format!(
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n{tag} OK [READ-WRITE] selected\r\n"
+            ),
+            "UID" if fields[2] == "SEARCH" => format!("* SEARCH\r\n{tag} OK searched\r\n"),
+            other => panic!("unexpected command {other}: {command:?}"),
+        }
+    };
+    let (searching, search_came) = oneshot::channel();
+    let logged = Arc::clone(&commands);
+    let server = tokio::spawn(async move {
+        // The first connection never gets an answer to its search.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(tls_acceptor().accept(tcp).await.unwrap());
+        stream.write_all(b"* OK fixture ready\r\n").await.unwrap();
+        loop {
+            let command = read_command(&mut stream).await;
+            logged.lock().unwrap().push(command.clone());
+            let fields = command.split_whitespace().collect::<Vec<_>>();
+            if fields.get(2) == Some(&"SEARCH") {
+                break;
+            }
+            let answer = reply(&command, &fields);
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+        searching.send(()).unwrap();
+        serve(listener, logged, reply).await.unwrap();
+    });
+
+    let (commands_tx, rx) = mpsc::channel(8);
+    let reader = tokio::spawn(run_body_fetcher(ctx, config, rx));
+    let search = |words: &str| {
+        let (complete, answer) = oneshot::channel();
+        let search = PriorityFetchCmd::Search {
+            tree: crate::search::parse(words).tree.unwrap(),
+            cursor: ServerSearchCursor::default(),
+            limit: 3,
+            complete,
+        };
+        commands_tx.try_send(search).unwrap();
+        answer
+    };
+    let first = search("first");
+    search_came.await.unwrap();
+    drop(search("second"));
+    let third = search("third");
+    drop(first);
+    let hits = tokio::time::timeout(std::time::Duration::from_secs(10), third)
+        .await
+        .expect("the reader still does the first search")
+        .unwrap()
+        .unwrap();
+    assert!(hits.message_ids.is_empty());
+    reader.abort();
+    server.abort();
+
+    let commands = commands.lock().unwrap().clone();
+    let searches = commands
+        .iter()
+        .filter_map(|command| command.split_once("SEARCH "))
+        .map(|(_, criteria)| criteria.trim_end())
+        .collect::<Vec<_>>();
+    assert_eq!(searches, ["TEXT \"first\"", "TEXT \"third\""]);
 }
 
 /// Issue #371: a server can list thousands of shared folders. With

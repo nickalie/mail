@@ -18,7 +18,7 @@ use crate::queue::{batch::in_parts, note_each};
 use crate::sync::engine::{
     FolderChecks, PauseEnd, PriorityFetchCmd, SERVER_SEARCH_PAGES, ServerHits, SyncCmd, SyncCtx,
     caught_up, check_interval, current_settings, note_limit, set_state, set_state_error,
-    wait_for_turn, wait_out_pause,
+    wait_for_turn, wait_out_pause, while_awaited,
 };
 use crate::sync::pacing;
 use crate::waiting::large_step;
@@ -5246,14 +5246,17 @@ async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<
                 tree,
                 cursor,
                 limit,
-                complete,
+                mut complete,
             } => {
                 let search = search_server(&ctx, &config, &mut session, &tree, &cursor, limit);
-                let result = large_step(search).await.map_err(|error| {
-                    session = None;
-                    error.to_string()
-                });
-                let _ = complete.send(result);
+                let search = while_awaited(&mut complete, large_step(search));
+                if let Some(result) = search.await {
+                    let result = result.map_err(|error| {
+                        session = None;
+                        error.to_string()
+                    });
+                    let _ = complete.send(result);
+                }
             }
         }
     }
@@ -5271,7 +5274,7 @@ async fn search_server(
     cursor: &ServerSearchCursor,
     limit: usize,
 ) -> Result<ServerHits> {
-    use crate::search::server::{JmapSearch, jmap};
+    use crate::search::server::{JmapFilter, JmapSearch, jmap};
     let account_id = config.id;
     let folders = ctx
         .db
@@ -5290,14 +5293,30 @@ async fn search_server(
         }
         JmapSearch::Filter(filter) => filter,
     };
+    // The search goes on from the second that the last page ended in, without
+    // the results given before. A count of those would skip or repeat mail:
+    // since then some can have left the results, as when they were moved or
+    // read, and new mail can have come.
+    let filter = match cursor.received_until {
+        Some(second) => {
+            let before = jmap_client::email::query::Filter::before(second.saturating_add(1));
+            Some(match filter {
+                Some(filter) => JmapFilter::and([filter, before.into()]),
+                None => before.into(),
+            })
+        }
+        None => filter,
+    };
     let c = body_session(ctx, config, session).await?;
     // The server's results a page at a time, until a page of them isn't kept
     // here or they end.
-    let mut position = cursor.position;
+    let mut position = 0;
     let mut ids = Vec::new();
+    let mut last_page = Vec::new();
     let mut missing = Vec::new();
     let mut more = true;
-    for _ in 0..SERVER_SEARCH_PAGES {
+    let mut pages = 0;
+    while pages < SERVER_SEARCH_PAGES {
         let at = i32::try_from(position)
             .map_err(|_| CoreError::Jmap("the search went past its last result".into()))?;
         let mut request = c.request();
@@ -5314,9 +5333,16 @@ async fn search_server(
             c.send_single(request).await.map_err(client::map_error)?;
         // A server whose most is fewer gives that many and says so.
         let page = response.limit().map_or(limit, |most| most.min(limit));
-        let batch = response.take_ids();
-        position += batch.len() as u64;
+        let mut batch = response.take_ids();
+        position += batch.len();
         let ended = batch.is_empty() || batch.len() < page;
+        batch.retain(|id| !cursor.given.contains(id));
+        // Mail that came in one second can fill pages with results given
+        // before. They don't count, or the search could stay there.
+        if !batch.is_empty() {
+            pages += 1;
+            last_page.clone_from(&batch);
+        }
         let wanted = batch.clone();
         missing.extend(
             ctx.db
@@ -5348,6 +5374,24 @@ async fn search_server(
         // leave it as it is.
         persist_emails(ctx, config, emails, false, None, i64::MAX, None).await?;
     }
+    let next = if more {
+        // When every result of the last page is gone, its second isn't known,
+        // and the search goes on from where it was, past those given.
+        let received_until = earliest_received(c, &last_page)
+            .await?
+            .or(cursor.received_until);
+        let mut given = ids.clone();
+        if received_until == cursor.received_until {
+            given.extend_from_slice(&cursor.given);
+        }
+        Some(ServerSearchCursor {
+            received_until,
+            given,
+            ..ServerSearchCursor::default()
+        })
+    } else {
+        None
+    };
     let message_ids = ctx
         .db
         .read(move |conn| {
@@ -5360,13 +5404,31 @@ async fn search_server(
             Ok(message_ids)
         })
         .await?;
-    Ok(ServerHits {
-        message_ids,
-        next: more.then(|| ServerSearchCursor {
-            position,
-            ..ServerSearchCursor::default()
-        }),
-    })
+    Ok(ServerHits { message_ids, next })
+}
+
+/// When the server got the oldest of `ids`, in seconds since the epoch, or
+/// `None` when it has none of them any more.
+async fn earliest_received(c: &ConnectedClient, ids: &[String]) -> Result<Option<i64>> {
+    let mut earliest = None;
+    for chunk in ids.chunks(max_objects_in_get(c).max(1)) {
+        let mut request = c.request();
+        request
+            .get_email()
+            .account_id(&c.account_id)
+            .ids(chunk.iter().cloned())
+            .properties([EmailProperty::Id, EmailProperty::ReceivedAt]);
+        let mut found: EmailGetResponse =
+            c.send_single(request).await.map_err(client::map_error)?;
+        for received in found
+            .take_list()
+            .iter()
+            .filter_map(|email| email.received_at())
+        {
+            earliest = Some(earliest.map_or(received, |known: i64| known.min(received)));
+        }
+    }
+    Ok(earliest)
 }
 
 /// The body worker's session: connected when first needed, and again after a

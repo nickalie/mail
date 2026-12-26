@@ -2974,14 +2974,21 @@ pub struct SearchPage {
 }
 
 /// Where a server search of one account goes on from: Gmail's page token or
-/// the link to Microsoft Graph's next page, how many results JMAP or this run
-/// of Graph's gave already, or for IMAP each folder with the UID its next
-/// results are below.
+/// the link to Microsoft Graph's next page, for JMAP the second its last
+/// results are from, or for IMAP each folder with the UID its next results
+/// are below.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSearchCursor {
     pub page_token: Option<String>,
+    /// How many messages this run of Graph's results gave already.
     pub position: u64,
+    /// When the JMAP server got the oldest result it gave, in seconds since
+    /// the epoch.
+    pub received_until: Option<i64>,
+    /// The JMAP ids of the results given already, all of those from that
+    /// second among them.
+    pub given: Vec<String>,
     pub below: Vec<(i64, u32)>,
     /// The last day, as `2026-01-31`, of the mail this run of Graph's
     /// results is from. One run ends after 1,000 messages, and the next goes

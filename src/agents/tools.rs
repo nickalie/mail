@@ -119,7 +119,8 @@ returns the same fields. It is slower, and agents can call it only 10 times a mi
 search_messages first. not_fully_searched in the result names the accounts whose server was not \
 searched to the end, with the reason: tell the user. Some servers can't look for attachments or \
 file names, and then return other mail too. Pass the cursor from the result, with the same query \
-and account_id, to get older matches. coverage is about the mail on this device, and this search \
+and account_id, to get more matches: a later page can have mail that is newer than some of this \
+one. coverage is about the mail on this device, and this search \
 doesn't make that mail complete.",
         input_schema: search_mail_server,
         effect: READS,

@@ -294,9 +294,9 @@ mod tests {
         (Scope::UNIFIED_INBOX, "invoice".to_owned())
     }
 
-    fn cursor(position: u64) -> ServerSearchCursor {
+    fn cursor(second: i64) -> ServerSearchCursor {
         ServerSearchCursor {
-            position,
+            received_until: Some(second),
             ..ServerSearchCursor::default()
         }
     }
@@ -373,7 +373,7 @@ mod tests {
         let new_rows = search.take(&asked(), Ok(found), &HashSet::from([10]));
         assert_eq!((new_rows, search.found), (2, 2));
         assert_eq!(search.stage(&list()), "more");
-        assert!(matches!(&search.accounts[0].1, Progress::From(next) if next.position == 25));
+        assert!(matches!(&search.accounts[0].1, Progress::From(next) if *next == cursor(25)));
         assert!(matches!(search.accounts[1].1, Progress::Done));
 
         // The next page of account 1 has nothing past it.

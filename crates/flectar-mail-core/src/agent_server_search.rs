@@ -356,6 +356,9 @@ where
             }
         }
     }
+    // A later page of a server can have mail that is newer than some of an
+    // earlier one, such as an old match that was here already.
+    found.sort_by_key(|message| std::cmp::Reverse((message.date, message.id)));
     let later = found.split_off(found.len().min(limit));
     progress.waiting = later.iter().map(|message| message.id).collect();
     Ok(Gathered {
@@ -401,9 +404,9 @@ mod tests {
         messages.iter().map(|message| message.id).collect()
     }
 
-    fn at(position: u64) -> ServerSearchCursor {
+    fn at(second: i64) -> ServerSearchCursor {
         ServerSearchCursor {
-            position,
+            received_until: Some(second),
             ..ServerSearchCursor::default()
         }
     }
@@ -415,7 +418,7 @@ mod tests {
         waiting: &[MessageSummary],
         limit: usize,
         pages: Vec<Asked>,
-    ) -> (Gathered, Vec<u64>) {
+    ) -> (Gathered, Vec<i64>) {
         let pages = RefCell::new(VecDeque::from(pages));
         let asked = RefCell::new(Vec::new());
         let gathered = gather(
@@ -424,7 +427,7 @@ mod tests {
             limit,
             Instant::now() + TIME_LIMIT,
             |cursor| {
-                asked.borrow_mut().push(cursor.position);
+                asked.borrow_mut().push(cursor.received_until.unwrap_or(0));
                 let page = pages.borrow_mut().pop_front().expect("one page too many");
                 async move { Ok(page) }
             },
@@ -434,7 +437,7 @@ mod tests {
         (gathered, asked.into_inner())
     }
 
-    fn page(messages: &[MessageSummary], next: Option<u64>) -> Asked {
+    fn page(messages: &[MessageSummary], next: Option<i64>) -> Asked {
         Asked::Found {
             messages: messages.to_vec(),
             next: next.map(at),
@@ -497,14 +500,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_newest_mail_comes_first_whichever_page_of_the_server_had_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = core(directory.path()).await;
+        core.db
+            .write(|conn| {
+                testutil::seed_account(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mail = messages_in(&core, vec![1; 4]).await;
+        // The first page passed an old match that was here already.
+        let pages = vec![page(&mail[3..], Some(1)), page(&mail[..3], None)];
+        let (gathered, _) = gathered(AccountProgress::default(), &[], 2, pages).await;
+        assert_eq!(ids(&gathered.messages), ids(&mail[..2]));
+        assert_eq!(gathered.progress.waiting, ids(&mail[2..]));
+    }
+
+    #[tokio::test]
     async fn one_call_asks_a_server_a_limited_number_of_times() {
-        let pages = (1..=SERVER_PAGES as u64)
+        let pages = (1..=SERVER_PAGES as i64)
             .map(|index| page(&[], Some(index)))
             .collect();
         let (gathered, asked) = gathered(AccountProgress::default(), &[], 5, pages).await;
         assert_eq!(asked.len(), SERVER_PAGES);
         assert!(gathered.has_more());
-        assert_eq!(gathered.progress.cursor, Some(at(SERVER_PAGES as u64)));
+        assert_eq!(gathered.progress.cursor, Some(at(SERVER_PAGES as i64)));
     }
 
     #[tokio::test(start_paused = true)]
