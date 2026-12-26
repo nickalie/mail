@@ -40,7 +40,7 @@ export component QuestionAnswers inherits VerticalLayout {
     private property <length> button-height: root.phone ? 48px : LayoutMetrics.control-height;
     // What Return presses until Tab moves: the one that confirms, the
     // alternative where that is the safe way on, or none.
-    out property <int> default-answer: root.confirm-label == "" ? 0 : !root.destructive && !root.safe-default ? 2 : root.alternative-first && root.alternative-label != "" ? 1 : -1;
+    out property <int> default-answer: !root.destructive && !root.safe-default ? 2 : root.alternative-first && root.alternative-label != "" ? 1 : -1;
     // The one that confirms comes before Cancel, as they are seen.
     out property <bool> confirm-first: root.stacked;
 

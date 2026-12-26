@@ -95,10 +95,12 @@ mod asked_by_the_system {
             in-out property <bool> open;
             in-out property <string> answer;
             in property <bool> ready: true;
+            in property <string> confirm: "Confirm";
 
             ConfirmationDialog {
                 open <=> root.open;
                 title: "Question";
+                confirm-label: root.confirm;
                 can-confirm: root.ready;
                 cancelled => { root.answer = "Cancel"; }
                 confirmed => { root.answer = "Confirm"; }
@@ -479,7 +481,7 @@ fn a_dialog_with_one_button_in_the_apple_look() {
 
 #[test]
 fn a_dialog_with_one_button_in_the_material_look() {
-    one_button_closes!(material, &[Key::Backtab, Key::Return]);
+    one_button_closes!(material, &[Key::Return]);
 }
 
 #[test]
@@ -562,4 +564,18 @@ fn an_alert_of_the_systems_comes_back_until_it_is_answered() {
     ui.set_open(true);
     draw();
     assert_eq!(hear(4, 0), heard(4, false, "Cancel"));
+
+    // The app draws a dialog with one button itself, so that Return and Escape
+    // both close it.
+    ui.set_confirm("".into());
+    for key in [Key::Return, Key::Escape] {
+        ui.set_answer("".into());
+        ui.set_open(true);
+        draw();
+        assert_eq!(shown.get(), 4, "the system has no alert for it");
+        press(ui.window(), key);
+        assert_eq!(ui.get_answer(), "Cancel");
+        assert!(!ui.get_open());
+        draw();
+    }
 }

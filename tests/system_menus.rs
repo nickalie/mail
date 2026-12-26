@@ -316,15 +316,9 @@ fn return_gives_the_first_answer_only_where_nothing_is_lost() {
     assert_eq!(answers(&destroys), [(CONFIRM, "destroys")]);
     let asks_for_care = AlertRequest {
         safe_default: true,
-        ..ask.clone()
-    };
-    assert_eq!(answers(&asks_for_care), [(CONFIRM, "")]);
-    // One that only says something has the button that cancels alone.
-    let says = AlertRequest {
-        confirm_label: "".into(),
         ..ask
     };
-    assert_eq!(answers(&says), []);
+    assert_eq!(answers(&asks_for_care), [(CONFIRM, "")]);
 
     assert_eq!(answers(&three), [(CONFIRM, "return"), (ALTERNATIVE, "")]);
     let safe_way_on = AlertRequest {

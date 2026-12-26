@@ -344,6 +344,16 @@ fn a_conversations_window_acts_on_its_own_conversation() {
     assert!(command("find").is_some());
     assert!(!command("view:mail").unwrap().checked);
 
+    // A question about a file, or why it did not open, covers the conversation.
+    let shown = reader_window::host(1).unwrap().upgrade().unwrap();
+    let files = shown.global::<MailAttachments>();
+    files.set_open_confirmation(true);
+    assert!(command("archive").is_none());
+    files.set_open_confirmation(false);
+    files.set_open_error("no app for this type".into());
+    assert!(command("archive").is_none());
+    files.set_open_error("".into());
+
     (command("archive").unwrap().run)();
     assert_eq!(reader_window::open_windows(), 0);
 }

@@ -757,12 +757,12 @@ before that the look draws its menus.
 
 `src/look/apple/alerts.rs` asks a question with an `NSAlert`, a sheet of the
 window, or with a `UIAlertController`. A question that has a step before its
-answers (`action-label`) is drawn by the look on both. Quitting takes a sheet
-away before AppKit asks the app whether it can end, so a question that nobody
-has answered comes back if the app stays open. Both systems dim the window
-themselves while they ask. `SystemQuestion.open` says so, and the app's own
-backdrop stays away then but for the one around a form that is open under the
-question (`DialogArea.form`).
+answers (`action-label`) or has only one button is drawn by the look on both.
+Quitting takes a sheet away before AppKit asks the app whether it can end, so a
+question that nobody has answered comes back if the app stays open. Both systems
+dim the window themselves while they ask. `SystemQuestion.open` says so, and the
+app's own backdrop stays away then but for the one around a form that is open
+under the question (`DialogArea.form`).
 
 In the looks of Windows, macOS and iOS a right click's menu leaves out what
 can't be chosen now and doesn't dim it (`MenuMetrics.context-leaves-out`), as

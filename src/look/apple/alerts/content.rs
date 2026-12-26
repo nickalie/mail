@@ -47,13 +47,9 @@ pub(super) fn buttons(request: &AlertRequest) -> Vec<Button<'_>> {
         destructive: false,
         preferred: request.alternative_first,
     };
-    // A question without it only says something, and has the one that cancels.
-    let mut buttons = Vec::new();
-    if !confirm.label.is_empty() {
-        buttons.push(confirm);
-    }
+    let mut buttons = vec![confirm];
     if !alternative.label.is_empty() {
-        let place = usize::from(!request.alternative_first).min(buttons.len());
+        let place = usize::from(!request.alternative_first);
         buttons.insert(place, alternative);
     }
     buttons
