@@ -7,6 +7,8 @@ use flectar_mail_core::models::MailHistory;
 use std::sync::Mutex;
 use tokio::net::TcpListener;
 
+mod mail_servers;
+
 /// What the server says when it turns an account away. Agents must never
 /// get these words.
 const SERVER_WORDS: &str = "Mailbox QA-7731 is closed for maintenance, call the desk at 0100";
@@ -463,6 +465,10 @@ impl ImapServer {
                 }
                 "CHARSET" => {
                     words.next();
+                }
+                "TEXT" => {
+                    let word = unquote(words.next().unwrap_or_default()).to_lowercase();
+                    hits.retain(|(_, m)| m.subject.to_lowercase().contains(&word));
                 }
                 _ => {}
             }

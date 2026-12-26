@@ -1948,16 +1948,17 @@ stays off until you turn it on. The agent's app starts `flectar-mail mcp`, which
 Flectar Mail while it runs, so mail still syncs in one place.
 
 Agents can list your accounts, folders and labels, list and search messages,
-read messages and conversations as plain text, search contacts, list
-calendar events and list your mail rules, and nothing more unless you allow it. You choose which
-accounts they can read, mail imported to this device among them, and for each
-account which folders. Spam and Trash stay out until you add them, since junk
-mail is where hostile instructions are most likely to hide. A message stays
+search the mail servers, read messages and conversations as plain text, search
+contacts, list calendar events and list your mail rules, and nothing more
+unless you allow it. You choose which accounts they can read, mail imported to
+this device among them, and for each account which folders. Spam and Trash stay
+out until you add them, since junk mail is where hostile instructions are most
+likely to hide. A message stays
 out when any folder or label it's in is hidden from agents, even if it's also
 in one they can read, such as Gmail's All Mail. Encrypted messages are
 withheld, and passwords, sign-in tokens and keys never reach an agent.
 
-Agents see only the mail on this device, and each list and search tells them if
+Lists and searches give agents the mail on this device, and each tells them if
 that mail is complete. It says if the account is up to date, still syncing or
 unknown, for example offline or waiting for you to sign in, and when it was last
 up to date. An account counts as syncing from the start of Flectar Mail until
@@ -1967,6 +1968,14 @@ server. This number is unknown until the account is up to date. It's also unknow
 while a folder or label is hidden from agents, in accounts where a message can
 be in more than one, because the number could tell of hidden mail. Spam and
 Trash don't count for this.
+
+For mail that isn't on this device, an agent can search the mail servers, as
+**Search on server** does. It gets up to 25 messages of each account at a time,
+only from the accounts and folders it can read, and nothing tells it that a
+server found other mail. The messages it finds stay on this device as their
+headers. The answer names the accounts it couldn't search, such as POP3
+accounts, mail kept only on this device, and accounts that are offline or wait
+for you to sign in. Together agents can search the servers 10 times a minute.
 
 With Save attachments on, an agent can save an attachment of a message it can
 read as a new file on your computer, for example to file invoices. It gives the

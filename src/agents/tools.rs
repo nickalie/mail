@@ -3,7 +3,7 @@
 //! accounts, folders or labels, which could carry instructions of their own.
 
 use super::rule_words;
-use flectar_mail_core::MAX_DRAFT_ATTACHMENTS;
+use flectar_mail_core::{MAX_DRAFT_ATTACHMENTS, agent_server_search::MAX_PER_ACCOUNT};
 use serde_json::{Value, json};
 
 /// What every agent is told about the server.
@@ -105,8 +105,23 @@ with YYYY/MM/DD dates, newer_than: and older_than: with 7d, 2m or 1y, and larger
 smaller: with sizes such as 5M, as in Gmail. Pass the cursor from the result to get older \
 matches. Only mail on this device is searched. Read coverage in the result before you report a \
 count or say that the matches are complete: while its state is syncing or unknown, the mail \
-server can have more. Tell the user what can be missing.",
+server can have more. Tell the user what can be missing. When the user looks for mail that \
+isn't here, such as mail from before the history_from date in coverage, use search_mail_server.",
         input_schema: search_messages,
+        effect: READS,
+    },
+    Tool {
+        name: "search_mail_server",
+        title: "Search the mail servers",
+        description: "Finds messages on the mail servers of the accounts agents may read, newest \
+first, also mail that isn't on this device yet. It takes the same query as search_messages, and \
+returns the same fields. It is slower, and agents can call it only 10 times a minute, so use \
+search_messages first. not_fully_searched in the result names the accounts whose server was not \
+searched to the end, with the reason: tell the user. Some servers can't look for attachments or \
+file names, and then return other mail too. Pass the cursor from the result, with the same query \
+and account_id, to get older matches. coverage is about the mail on this device, and this search \
+doesn't make that mail complete.",
+        input_schema: search_mail_server,
         effect: READS,
     },
     Tool {
@@ -448,6 +463,25 @@ fn search_messages() -> Value {
     })
 }
 
+fn search_mail_server() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string", "minLength": 1 },
+            "account_id": { "type": "integer", "description": "Only this account's server." },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_PER_ACCOUNT,
+                "description": "How many to return for each account, 10 unless given.",
+            },
+            "cursor": cursor(),
+        },
+        "required": ["query"],
+        "additionalProperties": false,
+    })
+}
+
 fn read_message() -> Value {
     json!({
         "type": "object",
@@ -565,7 +599,8 @@ fn message_ids() -> Value {
         "items": { "type": "integer" },
         "minItems": 1,
         "maxItems": 100,
-        "description": "Ids from list_messages, search_messages or read_conversation.",
+        "description": "Ids from list_messages, search_messages, search_mail_server or \
+    read_conversation.",
     })
 }
 
