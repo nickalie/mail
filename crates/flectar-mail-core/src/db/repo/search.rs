@@ -333,7 +333,15 @@ fn match_clause(
                 | Filter::Smaller(_)
                 | Filter::MessageId(_)
         ) {
-            found.push(filter_clause(filter, bind));
+            let clause = filter_clause(filter, bind);
+            // Microsoft Graph tells no size, so the server's word counts
+            // until the message is downloaded.
+            found.push(match filter {
+                Filter::Larger(_) | Filter::Smaller(_) => {
+                    format!("(m.size IS NULL OR {clause})")
+                }
+                _ => clause,
+            });
         }
     }
     if !q.names_folder() && q.folder_ids.is_none() {

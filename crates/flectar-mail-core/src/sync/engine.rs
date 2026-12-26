@@ -4574,7 +4574,7 @@ async fn search_server(
     } else {
         imap::Literals::default()
     };
-    let scope = server::imap_folders(tree);
+    let scope = server::search_folders(tree);
     let account_id = config.id;
     let folders = ctx
         .db

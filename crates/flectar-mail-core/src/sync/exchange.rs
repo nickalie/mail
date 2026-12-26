@@ -20,6 +20,7 @@
 //! [`push`]).
 
 mod push;
+mod search;
 
 use crate::accounts::credentials::{self, CredentialStoreHandle, Slot};
 use crate::db::repo::{
@@ -1397,72 +1398,22 @@ async fn apply_page(
                         else {
                             continue;
                         };
-                        // The copy in Drafts of a draft sent from here,
-                        // which goes.
-                        if repo::ews::deletion_queued(&tx, account_id, &id)?
-                            || (item.is_draft && repo::ews::uploading_draft(&tx, account_id, &id)?)
-                        {
-                            continue;
-                        }
-                        let headers = item.headers();
-                        // The copy the server filed of mail sent from here
-                        // is that mail, found by its Message-ID.
-                        if role.as_deref() == Some(roles::SENT)
-                            && let Some(original) =
-                                headers
-                                    .message_id
-                                    .as_deref()
-                                    .map_or(Ok(None), |message_id| {
-                                        repo::ews::sent_original(
-                                            &tx, account_id, folder.id, message_id,
-                                        )
-                                    })?
-                        {
-                            repo::ews::set_message_id(&tx, original, &id)?;
-                            if let Some(kept) = repo::ews::message(&tx, account_id, &id)? {
-                                repo::ews::keep_message(
-                                    &tx,
-                                    &kept,
-                                    *target,
-                                    item.is_read,
-                                    item.flagged(),
-                                )?;
-                                touched.extend(kept.thread_id);
-                            }
-                            continue;
-                        }
-                        let imported = importer.insert(
+                        let (headers, imported) = match store_new(
                             &tx,
-                            &headers,
-                            &Delivery {
-                                folder_id: *target,
-                                folder_role: role.as_deref(),
-                                uid: None,
-                                received_ms: item.received_ms,
-                                seen: item.is_read,
-                                flagged: item.flagged(),
-                                draft: item.is_draft,
-                                has_attachments: item.has_attachments,
-                                size: item.size,
-                                // Answered by another client, the receipt
-                                // isn't asked about here.
-                                receipt_handled: item.receipt_answered(),
-                            },
-                        )?;
-                        repo::ews::set_message_id(&tx, imported.message_id, &id)?;
-                        if let Some(key) = &item.graph_draft_key {
-                            tx.execute(
-                                "UPDATE messages SET graph_draft_key = ?2 WHERE id = ?1",
-                                params![imported.message_id, key],
-                            )?;
-                        }
-                        repo::threads::recompute(&tx, imported.thread_id)?;
-                        repo::search::index_message(&tx, imported.message_id)?;
-                        // Mail from a blocked sender goes to Spam as it
-                        // arrives, silently.
-                        if crate::turn_away(&tx, imported.message_id)? {
-                            continue;
-                        }
+                            &mut importer,
+                            account_id,
+                            &id,
+                            item,
+                            *target,
+                            role.as_deref(),
+                        )? {
+                            Stored::New(headers, imported) => (headers, imported),
+                            Stored::SentHere(thread_id) => {
+                                touched.extend(thread_id);
+                                continue;
+                            }
+                            Stored::Leaving | Stored::Unwanted => continue,
+                        };
                         // Then rules sort it. What they file away or mark
                         // read stays silent.
                         let sorted = match &sorter {
@@ -1548,6 +1499,84 @@ async fn apply_page(
         });
     }
     fetch_waiting_bodies(ctx, config, client, waiting).await
+}
+
+/// What became of a message of the server's that wasn't here.
+enum Stored {
+    New(
+        Box<crate::mime::ParsedHeaders>,
+        crate::sync::ingest::Imported,
+    ),
+    /// It's the server's copy of mail sent from here, in this thread.
+    SentHere(Option<i64>),
+    /// It's a draft sent from here, whose copy in Drafts goes.
+    Leaving,
+    /// Its sender is blocked, so it went to Spam.
+    Unwanted,
+}
+
+/// Keeps `item`, which the server has as `id` in the account's folder
+/// `folder_id` for `role` and which isn't here, as its headers.
+fn store_new(
+    tx: &rusqlite::Transaction,
+    importer: &mut Importer,
+    account_id: i64,
+    id: &str,
+    item: &crate::exchange::mail::Item,
+    folder_id: i64,
+    role: Option<&str>,
+) -> Result<Stored> {
+    if repo::ews::deletion_queued(tx, account_id, id)?
+        || (item.is_draft && repo::ews::uploading_draft(tx, account_id, id)?)
+    {
+        return Ok(Stored::Leaving);
+    }
+    let headers = item.headers();
+    // The copy the server filed of mail sent from here is that mail, found
+    // by its Message-ID.
+    if role == Some(roles::SENT)
+        && let Some(message_id) = headers.message_id.as_deref()
+        && let Some(original) = repo::ews::sent_original(tx, account_id, folder_id, message_id)?
+    {
+        repo::ews::set_message_id(tx, original, id)?;
+        let kept = repo::ews::message(tx, account_id, id)?;
+        if let Some(kept) = &kept {
+            repo::ews::keep_message(tx, kept, folder_id, item.is_read, item.flagged())?;
+        }
+        return Ok(Stored::SentHere(kept.and_then(|kept| kept.thread_id)));
+    }
+    let imported = importer.insert(
+        tx,
+        &headers,
+        &Delivery {
+            folder_id,
+            folder_role: role,
+            uid: None,
+            received_ms: item.received_ms,
+            seen: item.is_read,
+            flagged: item.flagged(),
+            draft: item.is_draft,
+            has_attachments: item.has_attachments,
+            size: item.size,
+            // Answered by another client, the receipt isn't asked about
+            // here.
+            receipt_handled: item.receipt_answered(),
+        },
+    )?;
+    repo::ews::set_message_id(tx, imported.message_id, id)?;
+    if let Some(key) = &item.graph_draft_key {
+        tx.execute(
+            "UPDATE messages SET graph_draft_key = ?2 WHERE id = ?1",
+            params![imported.message_id, key],
+        )?;
+    }
+    repo::threads::recompute(tx, imported.thread_id)?;
+    repo::search::index_message(tx, imported.message_id)?;
+    // Mail from a blocked sender goes to Spam as it arrives, silently.
+    if crate::turn_away(tx, imported.message_id)? {
+        return Ok(Stored::Unwanted);
+    }
+    Ok(Stored::New(Box::new(headers), imported))
 }
 
 /// Fetches, now, the bodies that new mail's rules wait for (#238). Storing
@@ -1963,10 +1992,11 @@ fn about_the_message(error: &CoreError) -> bool {
     )
 }
 
-/// Opens messages and their attachments with a client of its own, so they
-/// never wait behind a sync.
+/// Opens messages and their attachments, and searches the server, with a
+/// client of its own, so they never wait behind a sync.
 async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<PriorityFetchCmd>) {
     let mut client = None;
+    let mut elsewhere = HashSet::new();
     while let Some(command) = rx.recv().await {
         match command {
             PriorityFetchCmd::Body(message_id) => {
@@ -2005,12 +2035,43 @@ async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<
                 });
                 let _ = complete.send(result);
             }
-            // Exchange accounts aren't searched on their servers yet, which
-            // the app knows (see `search_server`).
-            PriorityFetchCmd::Search { complete, .. } => {
-                let _ = complete.send(Err(
-                    "Flectar Mail doesn't search Exchange servers yet".into()
-                ));
+            PriorityFetchCmd::Search {
+                tree,
+                cursor,
+                limit,
+                complete,
+            } => {
+                let result = match ctx.pace.account(config.id).paused() {
+                    // The server asked to wait.
+                    Some(pause) => Err(pause.reason),
+                    None => large_step(async {
+                        let connected = body_client(&ctx, &config, &mut client).await?;
+                        // The app doesn't ask it of an Exchange server (see
+                        // `Core::search_server`).
+                        let Mailbox::Graph(graph) = connected else {
+                            return Err(CoreError::Other(
+                                "Flectar Mail doesn't search Exchange servers yet".into(),
+                            ));
+                        };
+                        search::search_server(
+                            &ctx,
+                            &config,
+                            graph,
+                            &tree,
+                            &cursor,
+                            limit,
+                            &mut elsewhere,
+                        )
+                        .await
+                    })
+                    .await
+                    .map_err(|error| {
+                        note_limit(&ctx, config.id, &error);
+                        client = None;
+                        error.to_string()
+                    }),
+                };
+                let _ = complete.send(result);
             }
         }
     }
