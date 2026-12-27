@@ -577,6 +577,7 @@ fn a_message_in_a_window_of_its_own_keeps_the_user() {
         &Rc::new(RefCell::new(state)),
         opened.runtime.handle(),
         crate::documents::default_provider(),
+        crate::ExternalUrlOpener::default(),
         opened.dir.path().into(),
         true,
     );

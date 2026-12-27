@@ -2726,9 +2726,12 @@ mod tests {
         };
         let scope = Scope {
             every_account: true,
+            every_receiving_account: true,
             accounts: vec![account(1, None), account(2, Some(1))],
             folders: Vec::new(),
             own_folders: HashSet::new(),
+            hidden_folders: HashSet::new(),
+            hidden_inboxes: HashSet::new(),
         };
         let event = |account_id| CalendarEvent {
             id: 7,

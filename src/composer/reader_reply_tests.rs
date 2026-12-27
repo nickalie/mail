@@ -61,6 +61,7 @@ fn reading() -> Reading {
         &inbox.state,
         handle,
         documents::default_provider(),
+        crate::ExternalUrlOpener::default(),
         inbox._dir.path().into(),
         true,
     );

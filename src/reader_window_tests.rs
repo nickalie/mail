@@ -1418,6 +1418,7 @@ fn each_draft_has_its_own_send(
         &inbox.state,
         runtime.handle(),
         documents::default_provider(),
+        crate::ExternalUrlOpener::default(),
         inbox._dir.path().into(),
         false,
     );
@@ -2450,6 +2451,7 @@ fn cancel_send_opens_the_draft_it_cancels_while_the_conversation_loads() {
         &inbox.state,
         inbox.runtime.handle(),
         documents::default_provider(),
+        crate::ExternalUrlOpener::default(),
         inbox._dir.path().into(),
         false,
     );
