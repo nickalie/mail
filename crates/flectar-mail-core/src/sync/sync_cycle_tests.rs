@@ -2005,8 +2005,7 @@ async fn a_header_fetch_the_server_turns_down_skips_no_mail() {
 }
 
 /// A pass that reads all new mail records the folder as read up to UIDNEXT,
-/// also when the newest UIDs are gone. Agents are told that the folder is
-/// complete only then.
+/// also when the newest UIDs are gone.
 #[tokio::test]
 async fn a_folder_read_to_its_end_is_seen_up_to_uidnext() {
     let (port, _commands, server) = cutting_short_server("43 44", |set, tag| {

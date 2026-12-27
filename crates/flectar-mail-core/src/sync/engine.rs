@@ -3498,11 +3498,13 @@ async fn sync_folder(
             // The exact UID batch was scanned successfully. Advance even when
             // messages disappeared between SEARCH and FETCH, or every row was
             // already present; parse failures and the messages a cut-short
-            // FETCH left out are persisted for retry. When SEARCH had no more
-            // UIDs, the folder is read up to UIDNEXT, past expunged UIDs at
-            // the top: agents are told it is complete only then.
+            // FETCH left out are persisted for retry. After the last batch the
+            // folder is read up to UIDNEXT, past expunged UIDs at the top, so
+            // that the next cycle can tell that nothing changed.
             let read_through = match selected_high {
-                Some(high) if !forward_remaining => scanned_through.max(high),
+                Some(high) if new_uids.last() == Some(&scanned_through) => {
+                    scanned_through.max(high)
+                }
                 _ => scanned_through,
             };
             let fid = fresh_folder.id;
