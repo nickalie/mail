@@ -79,13 +79,6 @@ impl Core {
     }
 }
 
-/// Whether `host` is the IMAP server of Gmail.
-pub(crate) fn is_gmail_imap(host: &str) -> bool {
-    ["imap.gmail.com", "imap.googlemail.com"]
-        .iter()
-        .any(|gmail| host.eq_ignore_ascii_case(gmail))
-}
-
 fn coverage(
     conn: &Connection,
     account_id: i64,
@@ -128,7 +121,9 @@ fn coverage(
     let all_mail = |folder: &repo::folders::Folder| {
         protocol == MailProtocol::Imap && folder.role.as_deref() == Some(roles::ALL)
     };
-    let gmail = is_gmail_imap(&config.incoming_host);
+    let gmail = ["imap.gmail.com", "imap.googlemail.com"]
+        .iter()
+        .any(|host| config.incoming_host.eq_ignore_ascii_case(host));
     let refused = repo::folders::sync_refusals(conn, Some(account_id))?;
     let (synced, left_out): (Vec<_>, Vec<_>) = folders.iter().copied().partition(|folder| {
         !all_mail(folder)

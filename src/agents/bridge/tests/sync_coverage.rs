@@ -20,6 +20,9 @@ struct ServerMessage {
     subject: &'static str,
     date: chrono::DateTime<chrono::Utc>,
     seen: bool,
+    /// The Message-ID of a message with copies in more folders, or "" for
+    /// none. Else the folder and the UID make it.
+    message_id: Option<&'static str>,
 }
 
 impl ServerMessage {
@@ -29,19 +32,27 @@ impl ServerMessage {
             subject,
             date: chrono::Utc::now() - chrono::Duration::days(days_old),
             seen,
+            message_id: None,
         }
     }
 
     fn header(&self, folder: &str) -> String {
+        let message_id = match self.message_id {
+            Some("") => String::new(),
+            Some(id) => format!("Message-ID: <{id}@coverage.example>\r\n"),
+            None => format!(
+                "Message-ID: <{}-{}@coverage.example>\r\n",
+                folder.to_ascii_lowercase(),
+                self.uid
+            ),
+        };
         format!(
-            "Message-ID: <{}-{}@coverage.example>\r\n\
+            "{message_id}\
              From: Ana Ruiz <ana@coverage.example>\r\n\
              To: reader@coverage.example\r\n\
              Subject: {}\r\n\
              Date: {}\r\n\
              Content-Type: text/plain; charset=utf-8\r\n\r\n",
-            folder.to_ascii_lowercase(),
-            self.uid,
             self.subject,
             self.date.to_rfc2822()
         )
@@ -442,6 +453,8 @@ impl ImapServer {
         let highest_uid = messages.last().map_or(0, |(_, m)| m.uid);
         let mut words = criteria.split_whitespace();
         let mut hits = messages.clone();
+        // The keys of one search for headers are joined by OR.
+        let mut headers = None::<Vec<String>>;
         while let Some(word) = words.next() {
             match word.to_ascii_uppercase().as_str() {
                 "UID" => {
@@ -459,9 +472,11 @@ impl ImapServer {
                 "UNSEEN" => hits.retain(|(_, m)| !m.seen),
                 "SEEN" => hits.retain(|(_, m)| m.seen),
                 "HEADER" => {
-                    words.next();
-                    words.next();
-                    hits.clear();
+                    let name = words.next().unwrap_or_default();
+                    let value = unquote(words.next().unwrap_or_default());
+                    headers
+                        .get_or_insert_default()
+                        .push(format!("{name}: {value}"));
                 }
                 "CHARSET" => {
                     words.next();
@@ -472,6 +487,12 @@ impl ImapServer {
                 }
                 _ => {}
             }
+        }
+        if let Some(headers) = headers {
+            hits.retain(|(_, m)| {
+                let header = m.header(selected.unwrap_or_default());
+                headers.iter().any(|wanted| header.contains(wanted))
+            });
         }
         let numbers = hits
             .iter()

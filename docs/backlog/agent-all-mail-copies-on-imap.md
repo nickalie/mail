@@ -3,19 +3,25 @@ worth: yes
 where: crates/flectar-mail-core/src/db/repo/messages.rs (`DECIDES_FOR_AGENTS`)
 added: 2026-12-27
 ---
-# A stored All Mail copy on IMAP can show agents mail of a hidden folder
+# On IMAP, the mail on this device can show agents a copy of a message in a hidden folder
 
-An IMAP message has one folder in the database. The sync does not store All Mail, but a search on the server does. If a
-search finds a message in All Mail first, the message is stored there, and nothing shows that a different folder also has
-it.
+On IMAP, a message in more than one folder is a copy in each. The database has one folder for it: the first folder where
+the sync or a search on the server found it. Nothing there shows that a different folder also has the message. This is
+usual on Gmail over IMAP, where each label, the Inbox, Sent and All Mail have a copy.
 
-A possible failure: the user searches the server of an IMAP account in the app window. The match is an old message of
-the folder "Private", and it is stored in All Mail. "Private" is hidden from agents, and All Mail is not. Then
-`search_messages` and `read_message` give the message to an agent. The same occurs if an agent finds the message while
-"Private" is not hidden, and the user hides it later.
+A possible failure: a message is in "Private" and in "Work", and it is stored in "Work". "Private" is hidden from agents,
+and "Work" is not. Then `search_messages`, `list_messages` and `read_message` give the message to an agent. The user guide
+says that a message stays out when any of its folders is hidden from agents. The sync did this before the server search
+of agents came.
 
-`search_mail_server` does not give such a copy: `without_copies_of_hidden_mail` in `agent_server_search.rs` leaves out All
-Mail while it can repeat hidden mail. To correct the other tools, use the same rule for the folders that all tools can
-read (`Scope` in `src/agents/server.rs`). Examine what `list_folders`, the moves and the coverage do then.
+`search_mail_server` does not give such a copy: `leave_out_copies` in `sync/engine.rs` looks for the Message-IDs in the
+hidden folders on the server. It does not remove a copy that is already on this device, and it cannot find one of these:
+
+- A message without a Message-ID, or with characters outside ASCII in it. It stays out while the user hides a folder. If
+  only Spam and Trash are hidden, the agent gets it.
+- A copy that goes to a hidden folder while results wait for the next page.
+
+To correct the other tools, keep the other folders of an IMAP message, as `message_folders` does for Gmail and JMAP. As
+an alternative, tell the limit in `docs/features.md`.
 
 This is from a read of the code only. No test confirms it.

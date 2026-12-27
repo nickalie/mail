@@ -2992,6 +2992,9 @@ pub struct ServerSearchCursor {
     /// the epoch.
     #[serde(default)]
     pub oldest_sent: Option<i64>,
+    /// Folders that an IMAP search leaves out, with each message that is in
+    /// one of them and in another folder too.
+    pub left_out: Vec<i64>,
 }
 
 /// A page of what accounts' servers found for a search, past what this

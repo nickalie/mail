@@ -169,52 +169,105 @@ async fn a_server_search_tells_nothing_of_mail_that_agents_cannot_read() {
     assert_eq!(subjects(&shown), ["Old contract"]);
 }
 
-/// All Mail repeats the mail of the other folders. A copy there must not give
-/// an agent what is in a hidden folder.
+/// On IMAP a message in more than one folder is a copy in each, and nothing in
+/// a copy tells of the others. The copy in a folder that agents can read must
+/// not give them a message that is in a hidden folder too, and mail that is in
+/// no hidden folder must not get lost.
 #[tokio::test(flavor = "multi_thread")]
-async fn all_mail_gives_agents_no_copy_of_hidden_mail() {
+async fn copies_give_agents_no_mail_of_a_hidden_folder() {
     let server = ImapServer::start().await;
-    let contracts = || {
-        vec![
-            ServerMessage::new(1, "Old contract", 400, false),
-            ServerMessage::new(2, "New contract", 390, false),
-        ]
+    let copy = |uid, subject, days_old, message_id| ServerMessage {
+        message_id: Some(message_id),
+        ..ServerMessage::new(uid, subject, days_old, false)
     };
-    server.replace("Archive", contracts());
-    server.mail.lock().unwrap().folders.push(ServerFolder {
-        name: "All Mail",
-        attributes: "\\HasNoChildren \\All",
-        messages: contracts(),
-    });
+    let new = || copy(4, "New contract", 390, "new");
+    let old = || copy(3, "Old contract", 400, "old");
+    server.replace("Archive", vec![old()]);
+    for (name, attributes, messages) in [
+        (
+            "All Mail",
+            "\\HasNoChildren \\All",
+            vec![new(), old(), copy(2, "Loose contract", 410, "loose")],
+        ),
+        (
+            "Work",
+            "\\HasNoChildren",
+            vec![new(), old(), copy(1, "Faxed contract", 420, "")],
+        ),
+    ] {
+        server.mail.lock().unwrap().folders.push(ServerFolder {
+            name,
+            attributes,
+            messages,
+        });
+    }
     let profile = tempfile::tempdir().unwrap();
     let (core, mut host) = app_with(profile.path(), &server, &["reader"]).await;
     let archive = folder_id(&core, host.account_id, "Archive").await;
+    let all_mail = folder_id(&core, host.account_id, "All Mail").await;
+    let work = folder_id(&core, host.account_id, "Work").await;
     let hide = |folders: Vec<i64>| {
         core.update_agent_access(move |access| {
             access.hidden_folders = folders.into_iter().collect();
         })
     };
+    let all = json!({ "query": "contract" });
 
+    // Nothing tells if the message without a Message-ID is in the Archive.
     hide(vec![archive]).await.unwrap();
-    let nothing = search(&mut host, json!({ "query": "zebra" })).await;
-    let hidden = search(&mut host, json!({ "query": "contract" })).await;
-    assert_eq!(hidden, nothing);
+    let found = search(&mut host, all.clone()).await;
+    assert_eq!(subjects(&found), ["New contract", "Loose contract"]);
+    assert_eq!(found["next_cursor"], Value::Null);
+    assert_eq!(found["not_fully_searched"], json!([]));
     assert_eq!(stored(&core, "Old contract").await, 0);
+    assert_eq!(stored(&core, "Faxed contract").await, 0);
 
-    // The user hides the folder while copies wait for the next page.
+    // The user hides the folder while results wait for the next page.
     hide(Vec::new()).await.unwrap();
-    let query = json!({ "query": "contract", "limit": 1 });
-    let first = search(&mut host, query.clone()).await;
+    let mut one = json!({ "query": "contract", "limit": 1 });
+    let first = search(&mut host, one.clone()).await;
     assert_eq!(subjects(&first), ["New contract"]);
-    // The Archive and All Mail are both searched now.
-    assert_eq!(stored(&core, "Old contract").await, 2);
+    assert_eq!(stored(&core, "Old contract").await, 1);
     hide(vec![archive]).await.unwrap();
-    let mut next = query;
-    next["cursor"] = first["next_cursor"].clone();
-    assert!(next["cursor"].is_string());
-    let hidden = search(&mut host, next).await;
-    assert_eq!(hidden["messages"], json!([]));
-    assert_eq!(hidden["next_cursor"], Value::Null);
+    one["cursor"] = first["next_cursor"].clone();
+    assert!(one["cursor"].is_string());
+    let second = search(&mut host, one).await;
+    assert_eq!(subjects(&second), ["Loose contract"]);
+    assert_eq!(second["next_cursor"], Value::Null);
+
+    // Each message is in All Mail, so that hides only what is just there.
+    hide(vec![all_mail]).await.unwrap();
+    let found = search(&mut host, all.clone()).await;
+    assert_eq!(
+        subjects(&found),
+        ["New contract", "Old contract", "Faxed contract"]
+    );
+
+    // An earlier search can have kept a message as its copy in All Mail.
+    core.db
+        .write(move |conn| {
+            let moved = conn.execute(
+                "UPDATE messages SET folder_id = ?1
+                 WHERE subject = 'New contract' AND folder_id = ?2",
+                [all_mail, work],
+            )?;
+            assert_eq!(moved, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    hide(vec![archive]).await.unwrap();
+    let found = search(&mut host, all.clone()).await;
+    assert_eq!(subjects(&found), ["New contract", "Loose contract"]);
+
+    // The server does not open the hidden folder, so nothing is sure.
+    {
+        let mut mail = server.mail.lock().unwrap();
+        mail.folders.retain(|folder| folder.name != "Archive");
+    }
+    let found = search(&mut host, all).await;
+    assert_eq!(found["messages"], json!([]));
+    assert_eq!(found["not_fully_searched"][0]["reason"], "failed");
 }
 
 #[tokio::test(flavor = "multi_thread")]

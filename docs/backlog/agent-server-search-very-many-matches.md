@@ -5,7 +5,8 @@ added: 2026-12-26
 ---
 # A server search with more than 32,766 local matches fails for all accounts
 
-When an IMAP folder has no new matches, `search_server` gives each match that is on this device. The ids go to
+When no folder of an IMAP account is hidden from the agent, a page has no limit for matches on this device. If a folder
+has no new matches, `search_server` then gives each match that is on this device. The ids go to
 `get_message_summaries` and `get_summaries`, which bind one variable for each id. SQLite permits 32,766 variables.
 
 A possible failure: an IMAP account keeps 40,000 messages here, and an agent searches for a very common word. The

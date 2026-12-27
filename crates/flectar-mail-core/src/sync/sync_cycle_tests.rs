@@ -4216,7 +4216,7 @@ async fn a_server_search_stops_where_the_server_cant_search_in_utf8() {
 }
 
 /// Serves an Inbox and an Archive with invoices from Ana, which a search has
-/// to look for.
+/// to look for, and an empty Trash.
 fn serve_invoices(
     listener: tokio::net::TcpListener,
     commands: Arc<Mutex<Vec<String>>>,
@@ -4231,7 +4231,7 @@ fn serve_invoices(
             "LOGIN" => format!("{tag} OK logged in\r\n"),
             "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK capability\r\n"),
             "SELECT" => {
-                selected = ["INBOX", "Archive"]
+                selected = ["INBOX", "Archive", "Trash"]
                     .into_iter()
                     .find(|name| command.contains(&format!("\"{name}\"")))
                     .unwrap_or_else(|| panic!("searched another folder: {command:?}"));
@@ -4239,6 +4239,13 @@ fn serve_invoices(
                     "* 40 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n\
                      * OK [UIDNEXT 41] next\r\n{tag} OK [READ-WRITE] selected\r\n"
                 )
+            }
+            "UID" if fields[2] == "SEARCH" && selected == "Trash" => {
+                assert!(
+                    command.contains(" UID SEARCH ") && command.contains("HEADER Message-ID \"<"),
+                    "{command:?}"
+                );
+                format!("* SEARCH\r\n{tag} OK searched\r\n")
             }
             "UID" if fields[2] == "SEARCH" => {
                 assert_eq!(
@@ -4409,21 +4416,23 @@ async fn a_server_search_pages_through_the_folders_newest_first() {
 }
 
 /// Pages through a search for the invoices, with one new message a page, when
-/// the messages in the Inbox with the UIDs `kept` are here already. Each match
-/// is its folder and UID.
-async fn invoice_pages(kept: &'static [i64]) -> Vec<Vec<String>> {
+/// the messages in the Inbox with the UIDs `kept` are here already. The search
+/// leaves out the Trash if `leaves_out`. Each match is its folder and UID.
+async fn invoice_pages(kept: &'static [i64], leaves_out: bool) -> Vec<Vec<String>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = serve_invoices(listener, Arc::default());
     let (_dir, ctx, config, inbox) = deleted_mail_context(port).await;
     let (account_id, inbox_id) = (config.id, inbox.id);
-    ctx.db
+    let trash_id = ctx
+        .db
         .write(move |conn| {
             for uid in kept {
                 seed_unread(conn, account_id, inbox_id, *uid)?;
             }
             let role = Some(roles::ARCHIVE);
-            repo::folders::upsert(conn, account_id, "Archive", Some("/"), role)
+            repo::folders::upsert(conn, account_id, "Archive", Some("/"), role)?;
+            repo::folders::upsert(conn, account_id, "Trash", Some("/"), Some(roles::TRASH))
         })
         .await
         .unwrap();
@@ -4431,7 +4440,8 @@ async fn invoice_pages(kept: &'static [i64]) -> Vec<Vec<String>> {
     let mut session = connect(&ctx, &config).await.unwrap();
     let mut pages = Vec::new();
     let mut next = Some(ServerSearchCursor::default());
-    while let Some(cursor) = next {
+    while let Some(mut cursor) = next {
+        cursor.left_out.extend(leaves_out.then_some(trash_id));
         let hits = search_server(&ctx, &config, &mut session, &tree, &cursor, 1)
             .await
             .unwrap();
@@ -4465,7 +4475,7 @@ async fn invoice_pages(kept: &'static [i64]) -> Vec<Vec<String>> {
 async fn a_server_search_page_has_the_mail_kept_here_that_it_passes() {
     // The new mail of the first page is the Archive's.
     assert_eq!(
-        invoice_pages(&[30, 10]).await,
+        invoice_pages(&[30, 10], false).await,
         [
             vec!["Archive 7", "Inbox 30"],
             vec!["Inbox 10", "Inbox 20"],
@@ -4474,12 +4484,21 @@ async fn a_server_search_page_has_the_mail_kept_here_that_it_passes() {
     );
     // The first page takes one of two new messages above the one kept here.
     assert_eq!(
-        invoice_pages(&[10]).await,
+        invoice_pages(&[10], false).await,
         [
             vec!["Inbox 30"],
             vec!["Archive 7"],
             vec!["Inbox 10", "Inbox 20"],
             vec!["Archive 5"],
+        ]
+    );
+    // With a folder left out, a page has one match of each folder at most.
+    assert_eq!(
+        invoice_pages(&[30, 10], true).await,
+        [
+            vec!["Archive 7", "Inbox 30"],
+            vec!["Inbox 20"],
+            vec!["Archive 5", "Inbox 10"],
         ]
     );
 }
