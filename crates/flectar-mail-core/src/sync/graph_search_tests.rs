@@ -393,14 +393,25 @@ async fn a_search_while_a_folder_is_still_listed_tells_only_of_mail_that_just_ca
 
 #[tokio::test]
 async fn mail_a_search_finds_in_an_ignored_conversation_stays_quiet() {
-    let answer = |id: &str, days| {
+    // Headers count only when they name the message, and a new subject would
+    // start a conversation of its own.
+    let answer = |id: &str, subject: &str, days| {
         let mut value = listed(id, "inbox", days);
-        value["internetMessageHeaders"] =
-            json!([{"name": "References", "value": "<stable@example.com>"}]);
+        value["subject"] = json!(subject);
+        value["internetMessageHeaders"] = json!([
+            {"name": "Message-ID", "value": format!("<{id}@example.com>")},
+            {"name": "References", "value": "<stable@example.com>"},
+        ]);
         value
     };
     let mut f = searched(vec![
-        page(None, vec![answer("new", 0), answer("history", 90)]),
+        page(
+            None,
+            vec![
+                answer("new", "Re: Subject stable", 0),
+                answer("history", "Fwd: Subject stable", 90),
+            ],
+        ),
         page(None, vec![]),
     ])
     .await;
@@ -425,8 +436,8 @@ async fn mail_a_search_finds_in_an_ignored_conversation_stays_quiet() {
     assert_eq!(
         f.messages().await,
         [
-            kept("Inbox", "Subject history", false, true),
-            kept("Inbox", "Subject new", true, true),
+            kept("Inbox", "Fwd: Subject stable", false, true),
+            kept("Inbox", "Re: Subject stable", true, true),
             kept("Inbox", "Subject stable", false, true),
         ]
     );
