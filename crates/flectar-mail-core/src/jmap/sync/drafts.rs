@@ -351,12 +351,12 @@ impl Content {
             if let Some(name) = &file.content_id {
                 html = html.replace(&format!("cid:{name}"), &format!("cid:{place}"));
             }
-            let (bytes, _) = crate::mime::extract_attachment(raw, &file.part_id)?;
+            let (found, _) = crate::mime::extract_attachment(raw, &file.part_id)?;
             files.push(File {
                 name: file.filename,
                 mime_type: file.mime_type,
                 inline: file.is_inline,
-                bytes,
+                bytes: found.bytes,
             });
         }
         let headers = parsed.headers;

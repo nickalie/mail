@@ -137,7 +137,7 @@ impl Core {
                     Some(Err(error)) => Err(error),
                     None => Err(CoreError::NotFound("the original message".into())),
                 },
-                Ok(Found::Attachment(id)) => self.original_attachment(id, &file).await,
+                Ok(Found::Attachment(id)) => self.files_of_original(id, &file).await,
                 Err(error) => Err(error),
             };
             fetched.push((file, result));
@@ -145,7 +145,7 @@ impl Core {
         fetched
     }
 
-    async fn original_attachment(&self, id: i64, file: &MissingFile) -> Result<Vec<FetchedFile>> {
+    async fn files_of_original(&self, id: i64, file: &MissingFile) -> Result<Vec<FetchedFile>> {
         let listed = if id < 0 {
             Vec::new()
         } else {
