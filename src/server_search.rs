@@ -117,10 +117,7 @@ fn searchable_accounts(state: &InboxState) -> Vec<i64> {
         .filter(|account| {
             matches!(
                 account.mail_protocol,
-                MailProtocol::Imap
-                    | MailProtocol::Jmap
-                    | MailProtocol::Gmail
-                    | MailProtocol::Graph
+                MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Gmail | MailProtocol::Graph
             )
         })
         .filter(|account| in_view.as_ref().is_none_or(|ids| ids.contains(&account.id)))
