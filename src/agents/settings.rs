@@ -548,8 +548,8 @@ fn activity_row(
             let messages = UiMessage::detail("{} messages", entry.items);
             detail.push(translated(app, &messages).into());
         }
-        // Like a read, it is about one message, or one rule.
-        AgentOutcome::Done if entry.tool == "save_attachment" || writes_rules(&entry.tool) => {}
+        // Like a read, it is about one message.
+        AgentOutcome::Done if entry.tool == "save_attachment" => {}
         AgentOutcome::Done if !entry.tool.starts_with("read_") => {
             let results = UiMessage::detail("{} results", entry.items);
             detail.push(translated(app, &results).into());

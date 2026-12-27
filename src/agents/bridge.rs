@@ -4654,7 +4654,7 @@ mod tests {
         for message in &conversation.messages {
             let mut files = Vec::new();
             for file in &message.attachments {
-                let path = source.attachment_path(file.id).await.unwrap();
+                let path = source.file_core().get_attachment(file.id).await.unwrap();
                 let name = file.filename.clone().unwrap_or_default();
                 files.push((name, std::fs::read(path).unwrap()));
             }
