@@ -729,7 +729,8 @@ async fn add_account(
     account.id
 }
 
-/// Whether the account has its two folders and is up to date within 30 s.
+/// Whether the account has its folders, two or more, and is up to date within
+/// 30 s.
 async fn synced(core: &flectar_mail_core::Core, account_id: i64) -> bool {
     for _ in 0..300 {
         let folders = core
@@ -743,7 +744,7 @@ async fn synced(core: &flectar_mail_core::Core, account_id: i64) -> bool {
             .agent_mail_coverage(account_id, folders.clone(), folders.clone())
             .await
             .unwrap();
-        if folders.len() == 2
+        if folders.len() >= 2
             && coverage.state == flectar_mail_core::agent_coverage::CoverageState::UpToDate
             && matches!(coverage.inbox_server_only_unread, Some(Some(_)))
         {

@@ -169,6 +169,54 @@ async fn a_server_search_tells_nothing_of_mail_that_agents_cannot_read() {
     assert_eq!(subjects(&shown), ["Old contract"]);
 }
 
+/// All Mail repeats the mail of the other folders. A copy there must not give
+/// an agent what is in a hidden folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_mail_gives_agents_no_copy_of_hidden_mail() {
+    let server = ImapServer::start().await;
+    let contracts = || {
+        vec![
+            ServerMessage::new(1, "Old contract", 400, false),
+            ServerMessage::new(2, "New contract", 390, false),
+        ]
+    };
+    server.replace("Archive", contracts());
+    server.mail.lock().unwrap().folders.push(ServerFolder {
+        name: "All Mail",
+        attributes: "\\HasNoChildren \\All",
+        messages: contracts(),
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let (core, mut host) = app_with(profile.path(), &server, &["reader"]).await;
+    let archive = folder_id(&core, host.account_id, "Archive").await;
+    let hide = |folders: Vec<i64>| {
+        core.update_agent_access(move |access| {
+            access.hidden_folders = folders.into_iter().collect();
+        })
+    };
+
+    hide(vec![archive]).await.unwrap();
+    let nothing = search(&mut host, json!({ "query": "zebra" })).await;
+    let hidden = search(&mut host, json!({ "query": "contract" })).await;
+    assert_eq!(hidden, nothing);
+    assert_eq!(stored(&core, "Old contract").await, 0);
+
+    // The user hides the folder while copies wait for the next page.
+    hide(Vec::new()).await.unwrap();
+    let query = json!({ "query": "contract", "limit": 1 });
+    let first = search(&mut host, query.clone()).await;
+    assert_eq!(subjects(&first), ["New contract"]);
+    // The Archive and All Mail are both searched now.
+    assert_eq!(stored(&core, "Old contract").await, 2);
+    hide(vec![archive]).await.unwrap();
+    let mut next = query;
+    next["cursor"] = first["next_cursor"].clone();
+    assert!(next["cursor"].is_string());
+    let hidden = search(&mut host, next).await;
+    assert_eq!(hidden["messages"], json!([]));
+    assert_eq!(hidden["next_cursor"], Value::Null);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_page_through_a_server_search() {
     let server = ImapServer::start().await;

@@ -6,8 +6,9 @@
 use crate::Core;
 use crate::db::repo;
 use crate::error::Result;
-use crate::models::{MessageSummary, ServerSearchCursor, ServerSearchPage, roles};
+use crate::models::{MailProtocol, MessageSummary, ServerSearchCursor, ServerSearchPage, roles};
 use crate::search::{Expr, Filter};
+use rusqlite::Connection;
 use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
@@ -158,6 +159,11 @@ impl Core {
         deadline: Instant,
     ) -> Result<Gathered> {
         // The folders can change between two pages, so this reads them again.
+        let folders = readable.to_vec();
+        let readable = &self
+            .db
+            .read(move |conn| without_copies_of_hidden_mail(conn, account_id, folders))
+            .await?;
         let waiting = self
             .agent_found_messages(query, progress.waiting.clone(), readable)
             .await?;
@@ -288,6 +294,39 @@ impl Core {
             .read(move |conn| repo::search::found_page(conn, &parsed))
             .await
     }
+}
+
+/// The folders `readable` of an agent, without the All Mail of the IMAP account
+/// `account_id` while that can repeat mail of a folder that the agent may not
+/// read. IMAP does not tell which other folders have a message, so a copy that
+/// is found in All Mail does not show that it is hidden.
+fn without_copies_of_hidden_mail(
+    conn: &Connection,
+    account_id: i64,
+    mut readable: Vec<i64>,
+) -> Result<Vec<i64>> {
+    let config = repo::accounts::get_config(conn, account_id)?;
+    let Some(config) = config.filter(|config| config.mail_protocol == MailProtocol::Imap) else {
+        return Ok(readable);
+    };
+    // Gmail's All Mail has no Spam or Trash. Archived mail with no label is
+    // only there, so it stays while just those two are hidden.
+    let gmail = crate::agent_coverage::is_gmail_imap(&config.incoming_host);
+    let folders = repo::folders::list(conn, Some(account_id))?;
+    let repeats_hidden = folders.iter().any(|folder| {
+        let role = folder.role.as_deref();
+        folder.selectable
+            && !readable.contains(&folder.id)
+            && !(gmail && matches!(role, Some(roles::SPAM | roles::TRASH)))
+    });
+    if repeats_hidden {
+        readable.retain(|id| {
+            !folders
+                .iter()
+                .any(|folder| folder.id == *id && folder.role.as_deref() == Some(roles::ALL))
+        });
+    }
+    Ok(readable)
 }
 
 /// What to ask a server for `query`, when the agent may not read the folders
@@ -646,6 +685,43 @@ mod tests {
         // Gmail has no archive folder to leave out.
         assert_eq!(gmail("plan", &[roles::ARCHIVE]), "in:anywhere plan");
         assert_eq!(agent_tree("  ", &[roles::TRASH]), None);
+    }
+
+    #[tokio::test]
+    async fn all_mail_stays_out_while_it_can_repeat_hidden_mail() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = core(directory.path()).await;
+        core.db
+            .write(|conn| {
+                testutil::seed_account(conn);
+                conn.execute_batch(
+                    "INSERT INTO folders (id, account_id, path, role, selectable) VALUES
+                        (2, 1, 'Private', NULL, 1), (3, 1, '[Gmail]/All Mail', 'all', 1),
+                        (4, 1, '[Gmail]/Trash', 'trash', 1), (5, 1, '[Gmail]', NULL, 0);",
+                )?;
+                for (protocol, host, readable, searched) in [
+                    ("imap", "mail.example", vec![1, 2, 3, 4], vec![1, 2, 3, 4]),
+                    ("imap", "mail.example", vec![1, 2, 3], vec![1, 2]),
+                    ("imap", "mail.example", vec![1, 3, 4], vec![1, 4]),
+                    // Only Gmail's All Mail is known to have no Trash.
+                    ("imap", "imap.gmail.com", vec![1, 2, 3], vec![1, 2, 3]),
+                    ("imap", "imap.gmail.com", vec![1, 3], vec![1]),
+                    // These servers tell each folder of a message.
+                    ("gmail", "imap.gmail.com", vec![1, 3], vec![1, 3]),
+                    ("jmap", "mail.example", vec![1, 3], vec![1, 3]),
+                ] {
+                    conn.execute(
+                        "UPDATE accounts SET mail_protocol = ?1, incoming_host = ?2,
+                            provider = IIF(?1 = 'gmail', 'gmail', 'generic')",
+                        [protocol, host],
+                    )?;
+                    let left = without_copies_of_hidden_mail(conn, 1, readable.clone())?;
+                    assert_eq!(left, searched, "{protocol} {host} {readable:?}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     /// What a server found follows the rules of a search on this device.

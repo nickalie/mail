@@ -1972,10 +1972,13 @@ Trash don't count for this.
 For mail that isn't on this device, an agent can search the mail servers, as
 **Search on server** does. It gets up to 25 messages of each account at a time,
 only from the accounts and folders it can read, and nothing tells it that a
-server found other mail. The messages it finds stay on this device as their
-headers. The answer names the accounts it couldn't search, such as POP3
-accounts, mail kept only on this device, and accounts that are offline or wait
-for you to sign in. Together agents can search the servers 10 times a minute.
+server found other mail. On an IMAP account, the search leaves out All Mail
+while a folder is hidden from agents, because All Mail can have copies of its
+mail. On Gmail, a hidden Spam or Trash doesn't count for this. The messages an
+agent finds stay on this device as their headers. The answer names the accounts
+it couldn't search, such as POP3 accounts, mail kept only on this device, and
+accounts that are offline or wait for you to sign in. Together agents can search
+the servers 10 times a minute.
 
 With Save attachments on, an agent can save an attachment of a message it can
 read as a new file on your computer, for example to file invoices. It gives the
