@@ -946,7 +946,12 @@ async fn run_body_fetcher(
                 limit,
                 mut complete,
             } => {
+                let kept_session = &mut session;
                 let search = async {
+                    // The search has the session while it runs. The server can
+                    // still answer the command that a search stops in, so the
+                    // session goes with a search that stops.
+                    let mut session = kept_session.take();
                     let mut result = Err(CoreError::Other("the server search did not run".into()));
                     for _ in 0..2 {
                         if session.is_none() {
@@ -982,15 +987,11 @@ async fn run_body_fetcher(
                             }
                         }
                     }
+                    *kept_session = session;
                     result
                 };
-                match while_awaited(&mut complete, search).await {
-                    Some(result) => {
-                        let _ = complete.send(result.map_err(|error| error.to_string()));
-                    }
-                    // The server can still answer the command that the search
-                    // stopped in, so the session can't be used again.
-                    None => session = None,
+                if let Some(result) = while_awaited(&mut complete, search).await {
+                    let _ = complete.send(result.map_err(|error| error.to_string()));
                 }
                 continue;
             }
@@ -4580,6 +4581,10 @@ struct FolderMatches {
     truncated: bool,
     /// Those kept here, as (UID, message id), newest first.
     kept: Vec<(u32, i64)>,
+    /// The UID that all of them are below. Mail that comes into the folder
+    /// later is not below it, such as a result that was moved there. `None`
+    /// when the server didn't say.
+    below: Option<u32>,
 }
 
 /// Searches the account's folders on its IMAP server for `tree`, below where
@@ -4639,8 +4644,8 @@ async fn search_server(
             .iter()
             .find(|(id, _)| *id == folder.id)
             .map(|(_, uid)| *uid);
-        match imap::select(session, &folder.path).await {
-            Ok(_) => {}
+        let selected = match imap::select(session, &folder.path).await {
+            Ok(selected) => selected,
             // A folder the server won't open has nothing to find.
             Err(CoreError::ImapRefused(reply)) => {
                 tracing::debug!(account_id, folder = %folder.path, %reply, "search skips a folder");
@@ -4648,13 +4653,19 @@ async fn search_server(
                     queue: Default::default(),
                     truncated: false,
                     kept: Vec::new(),
+                    below,
                 });
                 continue;
             }
             Err(error) => return Err(error),
-        }
+        };
         let mut uids = imap::uid_search_matching(session, &criteria, literals).await?;
         uids.retain(|uid| below.is_none_or(|below| *uid < below));
+        // Mail can have come between the SELECT and the SEARCH.
+        let below = below.or_else(|| {
+            let next = selected.uid_next.and_then(|uid| u32::try_from(uid).ok());
+            next.max(uids.first().map(|newest| newest.saturating_add(1)))
+        });
         let folder_id = folder.id;
         let wanted = uids.clone();
         let kept_ids = ctx
@@ -4688,6 +4699,7 @@ async fn search_server(
             queue,
             truncated,
             kept,
+            below,
         });
     }
 
@@ -4734,11 +4746,11 @@ async fn search_server(
             .map(|(uid, _)| *uid)
             .chain(uids.iter().copied())
             .min();
-        let Some(lowest) = lowest else { continue };
         message_ids.extend(kept.map(|(_, message_id)| *message_id));
-        match below.iter_mut().find(|(id, _)| *id == folder.id) {
-            Some((_, uid)) => *uid = (*uid).min(lowest),
-            None => below.push((folder.id, lowest)),
+        // Where the page passed nothing, the next one starts at the same UID.
+        if let Some(uid) = lowest.or(found.below) {
+            below.retain(|(id, _)| *id != folder.id);
+            below.push((folder.id, uid));
         }
     }
 

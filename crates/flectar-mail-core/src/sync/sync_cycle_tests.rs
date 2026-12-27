@@ -4215,18 +4215,25 @@ async fn a_server_search_stops_where_the_server_cant_search_in_utf8() {
     assert_eq!(searches, 1, "{commands:?}");
 }
 
+/// The invoices in the Inbox and in the Archive of a server: the UID of each
+/// and the day in March 2020 the server got it.
+type Invoices = [Vec<(u32, u32)>; 2];
+
+fn invoices() -> Invoices {
+    [vec![(30, 5), (20, 3), (10, 1)], vec![(7, 4), (5, 2)]]
+}
+
 /// Serves an Inbox and an Archive with invoices from Ana, which a search has
 /// to look for.
 fn serve_invoices(
     listener: tokio::net::TcpListener,
     commands: Arc<Mutex<Vec<String>>>,
+    invoices: Arc<Mutex<Invoices>>,
 ) -> tokio::task::JoinHandle<()> {
-    // Each folder's matches and the day in March 2020 the server got them.
-    let inbox: &[(u32, u32)] = &[(30, 5), (20, 3), (10, 1)];
-    let archive: &[(u32, u32)] = &[(7, 4), (5, 2)];
     let mut selected = "";
     serve(listener, commands, move |command, fields| {
         let tag = fields[0];
+        let [inbox, archive] = invoices.lock().unwrap().clone();
         match fields[1] {
             "LOGIN" => format!("{tag} OK logged in\r\n"),
             "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK capability\r\n"),
@@ -4246,10 +4253,10 @@ fn serve_invoices(
                     format!("{tag} UID SEARCH (TEXT \"invoice\" FROM \"ana\")")
                 );
                 let found = if selected == "INBOX" { inbox } else { archive };
-                let uids = found.iter().map(|(uid, _)| uid.to_string());
+                let uids = found.iter().map(|(uid, _)| format!(" {uid}"));
                 format!(
-                    "* SEARCH {}\r\n{tag} OK searched\r\n",
-                    uids.collect::<Vec<_>>().join(" ")
+                    "* SEARCH{}\r\n{tag} OK searched\r\n",
+                    uids.collect::<String>()
                 )
             }
             "UID" if fields[2] == "FETCH" => {
@@ -4302,7 +4309,8 @@ async fn a_server_search_pages_through_the_folders_newest_first() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let commands = Arc::new(Mutex::new(Vec::<String>::new()));
-    let server = serve_invoices(listener, commands.clone());
+    let invoices = Arc::new(Mutex::new(invoices()));
+    let server = serve_invoices(listener, commands.clone(), invoices);
 
     let (_dir, ctx, config, inbox_folder) = deleted_mail_context(port).await;
     let account_id = config.id;
@@ -4408,80 +4416,114 @@ async fn a_server_search_pages_through_the_folders_newest_first() {
     );
 }
 
-/// A page has the newest matches also when it takes no new mail from the
-/// folder they are in, as they are kept here already.
-#[tokio::test]
-async fn a_server_search_page_has_the_newest_mail_kept_here() {
+/// Pages through a search for `invoices`, with one new message a page, when
+/// the messages in the Inbox with the UIDs `kept` are here already. Each match
+/// is its folder and UID. When `moves`, the match of the first page goes from
+/// the Inbox to the Archive before the second page.
+async fn pages_of(invoices: Invoices, kept: &'static [i64], moves: bool) -> Vec<Vec<String>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = serve_invoices(listener, Arc::default());
+    let invoices = Arc::new(Mutex::new(invoices));
+    let server = serve_invoices(listener, Arc::default(), Arc::clone(&invoices));
     let (_dir, ctx, config, inbox) = deleted_mail_context(port).await;
     let (account_id, inbox_id) = (config.id, inbox.id);
-    let (archive_id, kept_id) = ctx
+    let archive_id = ctx
         .db
         .write(move |conn| {
-            let archive_id = repo::folders::upsert(
-                conn,
-                account_id,
-                "Archive",
-                Some("/"),
-                Some(roles::ARCHIVE),
-            )?;
-            Ok((archive_id, seed_unread(conn, account_id, inbox_id, 30)?))
+            for uid in kept {
+                seed_unread(conn, account_id, inbox_id, *uid)?;
+            }
+            let role = Some(roles::ARCHIVE);
+            repo::folders::upsert(conn, account_id, "Archive", Some("/"), role)
         })
         .await
         .unwrap();
     let tree = crate::search::parse("invoice from:ana").tree.unwrap();
     let mut session = connect(&ctx, &config).await.unwrap();
     let mut pages = Vec::new();
-    let mut cursor = ServerSearchCursor::default();
-    loop {
+    let mut next = Some(ServerSearchCursor::default());
+    while let Some(cursor) = next {
         let hits = search_server(&ctx, &config, &mut session, &tree, &cursor, 1)
             .await
             .unwrap();
-        pages.push(hits.message_ids);
-        match hits.next {
-            Some(next) => cursor = next,
-            None => break,
+        next = hits.next;
+        let found = hits.message_ids.clone();
+        let page = ctx
+            .db
+            .read(move |conn| {
+                let mut page = Vec::new();
+                for id in found {
+                    let row = repo::messages::get_row(conn, id)?.unwrap();
+                    let inbox = row.folder_id == Some(inbox_id);
+                    let folder = if inbox { "Inbox" } else { "Archive" };
+                    page.push(format!("{folder} {}", row.uid.unwrap()));
+                }
+                page.sort_unstable();
+                Ok(page)
+            })
+            .await
+            .unwrap();
+        if moves && pages.is_empty() {
+            // The server gives it the next UID of the Archive.
+            {
+                let [inbox, archive] = &mut *invoices.lock().unwrap();
+                archive.push((41, inbox.remove(0).1));
+            }
+            let id = hits.message_ids[0];
+            ctx.db
+                .write(move |conn| {
+                    repo::messages::set_uid_and_folder(conn, id, archive_id, Some(41))
+                })
+                .await
+                .unwrap();
         }
+        pages.push(page);
     }
     imap::logout(session).await;
     server.await.unwrap();
+    pages
+}
 
+/// A page has the newest matches also when it takes no new mail from the
+/// folder they are in, as they are kept here already. A match kept here waits
+/// for the new ones above it, so that no page goes on below those.
+#[tokio::test]
+async fn a_server_search_page_has_the_mail_kept_here_that_it_passes() {
     // The new mail of the first page is the Archive's.
-    assert_eq!(pages[0].len(), 2);
-    assert!(pages[0].contains(&kept_id));
-    // Each match comes once.
-    let places = ctx
-        .db
-        .read(move |conn| {
-            pages
-                .concat()
-                .into_iter()
-                .map(|id| {
-                    let row = repo::messages::get_row(conn, id)?.unwrap();
-                    Ok((row.folder_id.unwrap(), row.uid.unwrap()))
-                })
-                .collect::<crate::Result<Vec<_>>>()
-        })
-        .await
-        .unwrap();
-    let mut places = places;
-    places.sort_unstable();
-    let mut expected = vec![
-        (inbox_id, 10),
-        (inbox_id, 20),
-        (inbox_id, 30),
-        (archive_id, 5),
-        (archive_id, 7),
-    ];
-    expected.sort_unstable();
-    assert_eq!(places, expected);
+    assert_eq!(
+        pages_of(invoices(), &[30, 10], false).await,
+        [
+            vec!["Archive 7", "Inbox 30"],
+            vec!["Inbox 10", "Inbox 20"],
+            vec!["Archive 5"],
+        ]
+    );
+    // The first page takes one of two new messages above the one kept here.
+    assert_eq!(
+        pages_of(invoices(), &[10], false).await,
+        [
+            vec!["Inbox 30"],
+            vec!["Archive 7"],
+            vec!["Inbox 10", "Inbox 20"],
+            vec!["Archive 5"],
+        ]
+    );
+}
+
+/// An agent can file the results of a page before it asks for the next one.
+/// They match in the folder they went to, and come once all the same.
+#[tokio::test]
+async fn a_server_search_does_not_find_a_result_again_where_it_was_moved() {
+    let [inbox, _] = invoices();
+    assert_eq!(
+        pages_of([inbox, Vec::new()], &[], true).await,
+        [vec!["Inbox 30"], vec!["Inbox 20"], vec!["Inbox 10"]]
+    );
 }
 
 /// The reader also downloads what the user opens. A search that nobody waits
-/// for any more stops, one that waits its turn doesn't start, and the reader
-/// goes on over a new connection.
+/// for any more stops, and the reader goes on over a new connection. One that
+/// waits its turn doesn't start, and the connection stays.
 #[tokio::test]
 async fn a_server_search_stops_when_nobody_waits_for_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4536,15 +4578,19 @@ async fn a_server_search_stops_when_nobody_waits_for_it() {
     };
     let first = search("first");
     search_came.await.unwrap();
-    drop(search("second"));
-    let third = search("third");
+    let second = search("second");
+    drop(search("third"));
+    let fourth = search("fourth");
     drop(first);
-    let hits = tokio::time::timeout(std::time::Duration::from_secs(10), third)
-        .await
-        .expect("the reader still does the first search")
-        .unwrap()
-        .unwrap();
-    assert!(hits.message_ids.is_empty());
+    // The server takes two connections.
+    for answer in [second, fourth] {
+        let hits = tokio::time::timeout(std::time::Duration::from_secs(10), answer)
+            .await
+            .expect("the reader doesn't go on")
+            .unwrap()
+            .unwrap();
+        assert!(hits.message_ids.is_empty());
+    }
     reader.abort();
     server.abort();
 
@@ -4554,7 +4600,10 @@ async fn a_server_search_stops_when_nobody_waits_for_it() {
         .filter_map(|command| command.split_once("SEARCH "))
         .map(|(_, criteria)| criteria.trim_end())
         .collect::<Vec<_>>();
-    assert_eq!(searches, ["TEXT \"first\"", "TEXT \"third\""]);
+    assert_eq!(
+        searches,
+        ["TEXT \"first\"", "TEXT \"second\"", "TEXT \"fourth\""]
+    );
 }
 
 /// Issue #371: a server can list thousands of shared folders. With
