@@ -112,6 +112,7 @@ provides these crate-internal items, which shared code calls without a `cfg`:
 | `NAME` | The platform's name, which Settings uses to describe where the app icon appears. |
 | `switches_app_icon()` | Whether apps may switch their home screen icon. Settings offers the choice only where they may. OpenHarmony says so once its host supplies `configure_app_icon`, which it does from API 26. |
 | `show_app_icon(icon)` | Show the app icon chosen in Settings on the home screen. Android forwards it to the bridge its host registers with `configure_launcher_icon`; iOS switches to the alternate icon sets declared in `platform/ios/project.yml`; OpenHarmony forwards it to `configure_app_icon` and `bundleManager.setAlternateIcon`. |
+| `system_languages()` / `system_language()` | The languages chosen in the system's settings, best first, and the first of them with its region. The app's own language, the date formats and the fonts go by them. `sys_locale` reads them everywhere but on OpenHarmony, whose host passes them on with `configure_system_languages`. |
 | `email_fonts()` | Platform font directory and fallback policy for the email (Blitz/Parley) renderer and the composer on hosts without Fontconfig; `None` when the fontique system backend provides the fonts. The OpenHarmony host supplies its backend's policy with `configure_email_fonts`. |
 | `bundled_chinese_font()` | File of the Chinese font the package brings, which the UI, mail and the composer fall back to where the system has none the app can read. Only iOS has one. |
 | `composer_fonts()` | The font files the composer loads on a phone and the families that draw each script there; `None` where the composer finds the fonts itself or reads the directory `email_fonts()` names. Android names its font folder, iOS its bundled Chinese font and a few of the system's. |
@@ -183,9 +184,10 @@ request lints them when it changes Apple code or how every target builds, such
 as the Apple hosts, files named for an Apple system, the manifests, the
 lockfile, build scripts, the toolchain or the lints' own workflow, whose paths
 list in `.github/workflows/apple-lints.yml` says exactly which. Main lints them
-after every merge and release tags before they build, so a break that gets
-past a pull request shows on main and is fixed there. To lint them on a branch,
-run the Apple lints workflow on it by hand.
+after every merge, and a release tag lints them again unless they passed on its
+commit on main, so a break that gets past a pull request shows on main and is
+fixed there. To lint them on a branch, run the Apple lints workflow on it by
+hand.
 
 Android's instrumented tests run its Rust library's Java callbacks on an
 emulator. A pull request runs them when it changes the Android host or the

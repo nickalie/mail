@@ -5,26 +5,109 @@
 //! logging out have AppKit end the process itself, and nothing after the
 //! event loop runs (#1277). AppKit tells the app first, which is where
 //! `terminate(_:)`'s documentation puts this work.
+//!
+//! Windows tells every top-level window as the session ends, and ends the
+//! app once they have answered. On Linux the app is sent SIGTERM, which ends
+//! a process that doesn't listen for it.
 
 use std::cell::RefCell;
+use std::time::Duration;
 
-thread_local! {
-    static WORK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+/// How long messages still waiting out their undo delay may take to leave as
+/// the app closes. Those that don't leave at the next start.
+const SEND_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long the closing work may wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) enum Limit {
+    /// For messages to leave, however long the work before that took.
+    Sends(Duration),
+    /// For all of it, as the system ends the app soon after.
+    All(Duration),
 }
 
-/// Have `work` done as the app closes. It outlives the caller on macOS, so it
-/// holds the app's state weakly.
-pub(crate) fn prepare(work: impl FnOnce() + 'static) {
+impl Limit {
+    /// How long any one part of the work may wait.
+    pub(crate) fn longest(self) -> Duration {
+        match self {
+            Self::Sends(limit) | Self::All(limit) => limit,
+        }
+    }
+
+    /// What is left for messages to leave after `spent` on the work before.
+    pub(crate) fn for_sends(self, spent: Duration) -> Duration {
+        match self {
+            Self::Sends(limit) => limit,
+            Self::All(limit) => limit.saturating_sub(spent),
+        }
+    }
+}
+
+type Work = Box<dyn FnOnce(Limit)>;
+
+thread_local! {
+    static WORK: RefCell<Option<Work>> = const { RefCell::new(None) };
+}
+
+/// Have `work` done as the app closes, given how long it may wait.
+/// It outlives the caller on macOS, so it holds the app's state weakly.
+pub(crate) fn prepare(work: impl FnOnce(Limit) + 'static) {
     WORK.with(|slot| *slot.borrow_mut() = Some(Box::new(work)));
     #[cfg(target_os = "macos")]
     macos::finish_with_the_app();
+    #[cfg(target_os = "windows")]
+    windows::finish_with_the_session();
 }
 
 /// The app is closing: do the work, unless it is done.
 pub(crate) fn finish() {
+    finish_within(Limit::Sends(SEND_LIMIT));
+}
+
+fn finish_within(limit: Limit) {
     if let Some(work) = WORK.with(|slot| slot.borrow_mut().take()) {
-        work();
+        work(limit);
     }
+}
+
+/// Call `quit` on the window's thread when the system ends the app, as it does
+/// when the person logs out or the computer shuts down.
+#[cfg(linux_desktop)]
+pub(crate) fn quit_when_told(
+    runtime: &tokio::runtime::Handle,
+    quit: impl FnOnce() + Send + 'static,
+) {
+    once_told(runtime, move || {
+        let _ = slint::invoke_from_event_loop(quit);
+    });
+}
+
+#[cfg(linux_desktop)]
+fn once_told(runtime: &tokio::runtime::Handle, end: impl FnOnce() + Send + 'static) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // Listening needs the runtime.
+    let _runtime = runtime.enter();
+    let mut told = match signal(SignalKind::terminate()) {
+        Ok(told) => told,
+        Err(error) => {
+            tracing::warn!(%error, "the app can't tell when the session ends");
+            return;
+        }
+    };
+    runtime.spawn(async move {
+        if told.recv().await.is_none() {
+            return;
+        }
+        tracing::info!("told to end");
+        end();
+        // An app that hangs ends when it is told again, as it would if it
+        // didn't listen. What was written is kept already.
+        if told.recv().await.is_some() {
+            std::process::exit(128 + libc::SIGTERM);
+        }
+    });
 }
 
 #[cfg(all(look_library, target_os = "macos"))]
@@ -109,23 +192,173 @@ mod macos {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::Limit;
+    use std::cell::Cell;
+    use std::ptr::{null, null_mut};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, WM_CLOSE, WM_ENDSESSION, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    /// Windows gives an app five seconds to answer `WM_ENDSESSION`. What the
+    /// closing work waits for gets three of them, which leaves time to save.
+    const SESSION_LIMIT: Duration = Duration::from_secs(3);
+
+    thread_local! {
+        static LISTENER: Cell<HWND> = const { Cell::new(null_mut()) };
+    }
+
+    /// Do the closing work as the session ends, or when an installer has to
+    /// replace the app. A hidden top-level window hears of both, as the app's
+    /// own windows are gone while it sits in the tray.
+    pub(super) fn finish_with_the_session() {
+        if !LISTENER.get().is_null() {
+            return;
+        }
+        let class: Vec<u16> = "FlectarMailSession\0".encode_utf16().collect();
+        // SAFETY: the class name is NUL-terminated and outlives both calls;
+        // the window procedure lives for the whole process.
+        let window = unsafe {
+            let instance = GetModuleHandleW(null());
+            let info = WNDCLASSW {
+                lpfnWndProc: Some(listen),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                // SAFETY: an all-zero class is valid for the remaining fields.
+                ..std::mem::zeroed()
+            };
+            // Fails only when the class exists, which creating the window
+            // reports instead.
+            RegisterClassW(&info);
+            // A pop-up without a parent is top level, and without WS_VISIBLE
+            // never shows; the tool window style keeps it off the taskbar.
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            )
+        };
+        if window.is_null() {
+            tracing::warn!("the app can't tell when the session ends");
+        }
+        LISTENER.set(window);
+    }
+
+    /// `WM_QUERYENDSESSION`, which asks first, is left to Windows' own
+    /// answer. It agrees at once, as the documentation has apps do that work
+    /// only once `WM_ENDSESSION` comes.
+    unsafe extern "system" fn listen(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match message {
+            // The window lasts as long as the app, whatever closes the others.
+            WM_CLOSE => 0,
+            // Zero says that the session goes on after all.
+            WM_ENDSESSION if wparam != 0 => {
+                // The process may end as soon as this returns.
+                super::finish_within(Limit::All(SESSION_LIMIT));
+                // An installer waits for the app to end by itself.
+                let _ = slint::quit_event_loop();
+                0
+            }
+            // SAFETY: forwarding the message as received.
+            _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_QUERYENDSESSION};
+
+        #[test]
+        fn the_end_of_the_session_does_the_closing_work() {
+            let done = Rc::new(RefCell::new(Vec::new()));
+            let work = Rc::clone(&done);
+            crate::closing::prepare(move |limit| work.borrow_mut().push(limit));
+            let window = LISTENER.get();
+            assert!(!window.is_null());
+            // SAFETY: messages to a window of this thread, without pointers.
+            let send = |message, wparam| unsafe { SendMessageW(window, message, wparam, 0) };
+            assert_ne!(send(WM_QUERYENDSESSION, 0), 0, "it agrees");
+            assert!(done.borrow().is_empty(), "nothing is done before it ends");
+            // Another app refused, so the session goes on.
+            send(WM_ENDSESSION, 0);
+            assert!(done.borrow().is_empty());
+            assert_eq!(send(WM_ENDSESSION, 1), 0);
+            assert_eq!(*done.borrow(), [Limit::All(SESSION_LIMIT)]);
+            // What follows as the event loop ends has nothing left to do.
+            crate::closing::finish();
+            assert_eq!(done.borrow().len(), 1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use super::*;
     use std::rc::Rc;
 
     #[test]
-    fn the_closing_work_is_done_once() {
-        super::finish();
-        let done = Rc::new(Cell::new(0));
-        let counted = Rc::clone(&done);
-        // What Quit ends inside AppKit reaches it first, and `run` after it
-        // where the app goes on.
-        super::WORK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || counted.set(counted.get() + 1)));
+    fn the_closing_work_is_done_once_with_the_time_it_has() {
+        finish();
+        let done = Rc::new(RefCell::new(Vec::new()));
+        let limits = Rc::clone(&done);
+        WORK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |limit| limits.borrow_mut().push(limit)));
         });
-        super::finish();
-        super::finish();
-        assert_eq!(done.get(), 1);
+        // What the end of the session does first isn't done again as the
+        // event loop ends after it.
+        let short = Limit::All(Duration::from_secs(3));
+        finish_within(short);
+        finish();
+        assert_eq!(*done.borrow(), [short]);
+    }
+
+    /// Windows ends the app soon after it was told, so waits that follow each
+    /// other share its limit. Nothing else ends it before it is done.
+    #[test]
+    fn messages_leave_in_what_is_left_as_the_session_ends() {
+        let (three, ten) = (Duration::from_secs(3), Duration::from_secs(10));
+        let two = Duration::from_secs(2);
+        assert_eq!(Limit::All(three).for_sends(two), Duration::from_secs(1));
+        assert_eq!(Limit::All(three).for_sends(ten), Duration::ZERO);
+        assert_eq!(Limit::Sends(ten).for_sends(two), ten);
+    }
+
+    #[cfg(linux_desktop)]
+    #[test]
+    fn the_app_ends_by_itself_when_it_is_told_to() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (told, ended) = std::sync::mpsc::channel();
+        once_told(runtime.handle(), move || told.send(()).unwrap());
+        assert!(ended.try_recv().is_err());
+        // SAFETY: a signal to this process, which listens for it. Without
+        // that, it would end here.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        ended.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 }

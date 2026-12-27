@@ -40,6 +40,9 @@ For [company directory search](carddav-contacts.md#microsoft-365-company-directo
 add the delegated Microsoft Graph permission
 [`User.ReadBasic.All`](https://learn.microsoft.com/en-us/graph/permissions-reference#userreadbasicall).
 Flectar Mail asks for that permission only when someone enables directory search.
+**Connect OneDrive** in Files, and links to large files kept in OneDrive, request
+the delegated Microsoft Graph permission
+[`Files.ReadWrite`](https://learn.microsoft.com/en-us/graph/permissions-reference#filesreadwrite).
 Organization policies may require administrator approval.
 Connecting a calendar or [a shared mailbox](features.md#shared-mailboxes)
 can also ask for additional permissions.
@@ -67,9 +70,11 @@ verification is funded and complete, a stable release with Gmail OAuth
 configured by default isn't possible. You can help by
 [sponsoring Flectar](https://github.com/sponsors/flectar).
 
-Choose **Continue with Gmail** for Google sign-in when it's configured.
-Otherwise the welcome screen offers **Use a Gmail app password** for IMAP
-and SMTP. [Google app passwords](https://support.google.com/accounts/answer/185833)
+Choose **Continue with Gmail**, or **Add Gmail** in Settings → Accounts, for
+Google sign-in when it's configured. Otherwise the welcome screen offers
+**Use a Gmail app password** for IMAP and SMTP, and **Add Gmail** asks for one
+too. This also works for a Google Workspace address on your own domain.
+[Google app passwords](https://support.google.com/accounts/answer/185833)
 require 2-Step Verification and are unavailable on some accounts. Flectar
 only needs your email address and the app password. Keep your regular
 Google password private.
@@ -195,6 +200,17 @@ Background Apps in the system menu, where you can quit it too.
 Starting automatically at sign-in goes through the same portal, and starts
 without a window while **Start in the background** is on. The app icon stays orange there,
 because the sandbox cannot change the launcher icon on the host.
+
+### Snap
+
+Flectar Mail is also on the [Snap Store](https://snapcraft.io/flectar-mail),
+which keeps it up to date. The snap can't reach your [keyring](#keyring) until
+you allow it, so do that before you add an account:
+
+```bash
+sudo snap install flectar-mail
+sudo snap connect flectar-mail:password-manager-service
+```
 
 ### Keyring
 

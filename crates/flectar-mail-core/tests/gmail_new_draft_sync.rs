@@ -2,11 +2,10 @@
 //! against a local Gmail server. The calls are those that the agent tools
 //! `create_draft`, `read_message` and `send_draft` make.
 //!
-//! This test does not race the thread lock of the Gmail reader. The sync
-//! actor runs the pass and the upload of the draft one after the other. Thus
-//! the draft row has no Gmail message while the pass is held, and the pass
-//! must keep that row. The test also passes without the thread lock; it is a
-//! guard against a regression, and `gmail_reply_draft_read` tests the lock.
+//! The sync actor runs the pass and the upload of the draft one after the
+//! other. Thus the draft row has no Gmail message while the pass is held, and
+//! the pass must keep that row. `gmail_reply_draft_read` tests a read of a
+//! conversation beside an upload.
 //! This file keeps to one test, as `support/gmail.rs` explains.
 #![cfg(all(desktop, unix, not(target_vendor = "apple")))]
 

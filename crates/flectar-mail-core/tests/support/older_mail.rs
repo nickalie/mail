@@ -5,9 +5,9 @@
 
 use flectar_mail_core::Core;
 use flectar_mail_core::accounts::credentials::DevelopmentFileCredentialStore;
-use flectar_mail_core::agent_coverage::CoverageState;
 use flectar_mail_core::config::Paths;
 use flectar_mail_core::models::*;
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -16,9 +16,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-/// Shorter than the shortest interval between two checks of an account (one
-/// minute). Mail that comes in this time did not wait for the next check.
-pub const DEADLINE: Duration = Duration::from_secs(40);
+/// Time enough for a slow computer. No timed check hides a fault in it, as the
+/// accounts check only when asked ([`add_account`]). The workers for the older
+/// mail and the texts of IMAP do look once a minute.
+pub const DEADLINE: Duration = Duration::from_secs(120);
 
 /// One message on a server. It is unread.
 #[derive(Clone)]
@@ -739,32 +740,39 @@ pub async fn app<T: Send + 'static>(
     .unwrap()
 }
 
-/// The user adds the account. Its mail history is the one of a new account,
-/// six months.
+/// The user adds the account, and has it check only when asked. Its mail
+/// history is the one of a new account, six months.
 pub async fn add_account(core: &Core, protocol: MailProtocol, port: u16) -> i64 {
     let jmap = protocol == MailProtocol::Jmap;
-    core.add_account_password(AddPasswordAccountArgs {
-        email: "reader@older.example".into(),
-        display_name: None,
-        username: "reader".into(),
-        password: "fixture-secret".into(),
-        mail_protocol: protocol,
-        jmap_url: if jmap {
-            format!("http://127.0.0.1:{port}")
-        } else {
-            String::new()
-        },
-        ews_url: String::new(),
-        incoming_host: if jmap { "" } else { "127.0.0.1" }.into(),
-        incoming_port: if jmap { 0 } else { port },
-        smtp_host: String::new(),
-        smtp_port: 0,
-        smtp_password: None,
-        connection: MailConnectionSettings::new(ConnectionSecurity::None, ConnectionSecurity::None),
-    })
-    .await
-    .unwrap()
-    .id
+    let account = core
+        .add_account_password(AddPasswordAccountArgs {
+            email: "reader@older.example".into(),
+            display_name: None,
+            username: "reader".into(),
+            password: "fixture-secret".into(),
+            mail_protocol: protocol,
+            jmap_url: if jmap {
+                format!("http://127.0.0.1:{port}")
+            } else {
+                String::new()
+            },
+            ews_url: String::new(),
+            incoming_host: if jmap { "" } else { "127.0.0.1" }.into(),
+            incoming_port: if jmap { 0 } else { port },
+            smtp_host: String::new(),
+            smtp_port: 0,
+            smtp_password: None,
+            connection: MailConnectionSettings::new(
+                ConnectionSecurity::None,
+                ConnectionSecurity::None,
+            ),
+        })
+        .await
+        .unwrap();
+    core.set_account_check_interval(account.id, CheckInterval::Manual)
+        .await
+        .unwrap();
+    account.id
 }
 
 pub async fn folder_id(core: &Core, name: &str) -> i64 {
@@ -786,16 +794,73 @@ pub async fn stored(core: &Core) -> Vec<String> {
         .unwrap()
 }
 
-/// What an agent hears of the mail in `folders`.
-pub async fn report(core: &Core, account_id: i64, folders: &[&str]) -> CoverageState {
-    let mut ids = Vec::new();
-    for folder in folders {
-        ids.push(folder_id(core, folder).await);
-    }
-    core.agent_mail_coverage(account_id, ids.clone(), ids)
+/// If the last check of the account is over, and the store shows that no
+/// mail of `folders` is still to come. The values can come from before the app
+/// started.
+pub async fn settled(core: &Core, account_id: i64, folders: &[&str]) -> bool {
+    let folders: Vec<String> = folders.iter().map(|name| name.to_string()).collect();
+    core.db
+        .read(move |conn| {
+            let (protocol, state): (String, String) = conn.query_row(
+                "SELECT mail_protocol, sync_state FROM accounts WHERE id = ?1",
+                [account_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if state != "idle" {
+                return Ok(false);
+            }
+            let mut folder = conn.prepare(
+                "SELECT backfill_done, last_seen_uid + 1 >= COALESCE(uidnext, 0),
+                    EXISTS (SELECT 1 FROM sync_failures
+                            WHERE stage = 'header' AND attempts > 0
+                              AND folder_id = folders.id)
+                 FROM folders WHERE account_id = ?1 AND path = ?2",
+            )?;
+            for name in &folders {
+                let row = folder
+                    .query_row(rusqlite::params![account_id, name], |row| {
+                        Ok((
+                            row.get::<_, bool>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    })
+                    .optional()?;
+                let Some((listed, read_to_uidnext, failed)) = row else {
+                    return Ok(false);
+                };
+                let done = match protocol.as_str() {
+                    "imap" => listed && read_to_uidnext && !failed,
+                    "jmap" => listed,
+                    _ => true,
+                };
+                if !done {
+                    return Ok(false);
+                }
+            }
+            Ok(match protocol.as_str() {
+                "jmap" => conn
+                    .query_row(
+                        "SELECT email_state IS NOT NULL FROM jmap_sync_state WHERE account_id = ?1",
+                        [account_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false),
+                "pop3" => conn
+                    .query_row(
+                        "SELECT first_synced_at IS NOT NULL FROM pop3_sync_state
+                         WHERE account_id = ?1",
+                        [account_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false),
+                _ => true,
+            })
+        })
         .await
         .unwrap()
-        .state
 }
 
 /// Waits until `done` gives true.
@@ -810,18 +875,21 @@ pub async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     }
 }
 
-/// Waits until agents hear that the mail in `folders` is complete. From then
-/// on, the mail on this device must be `expected`.
+/// Waits until the mail on this device is `expected` and the store shows that
+/// no mail of `folders` is still to come.
 pub async fn complete(core: &Core, account_id: i64, folders: &[&str], expected: &[String]) {
-    until("the report that the mail is complete", async || {
-        let listed = core.list_folders(None).await.unwrap();
-        folders
-            .iter()
-            .all(|name| listed.iter().any(|folder| folder.path == *name))
-            && report(core, account_id, folders).await == CoverageState::UpToDate
-    })
-    .await;
-    assert_eq!(stored(core).await, expected);
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let here = stored(core).await;
+        if here == expected && settled(core, account_id, folders).await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            assert_eq!(here, expected, "not in time: the mail");
+            panic!("not in time: the end of the sync of {folders:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Waits until the text of each message is here too.

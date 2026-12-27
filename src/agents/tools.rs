@@ -59,13 +59,23 @@ const READS: Effect = Effect {
     asks_user: false,
 };
 
+/// Opens something for the user to check, and changes nothing itself.
+const ASKS: Effect = Effect {
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    asks_user: true,
+};
+
 /// In the order agents see them.
 pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "list_accounts",
         title: "List email accounts",
-        description: "The email accounts the user lets agents read, with their ids. coverage \
-tells if the mail of each is complete on this device.",
+        description: "The email accounts the user lets agents read, with their ids. sync tells \
+how far Flectar Mail got with each: up_to_date, catching_up, not_synced, needs_sign_in, offline or \
+waiting. With checks_only_when_asked, up_to_date means as of last_complete_sync. history_from is \
+the date its mail goes back to, null for all of it.",
         input_schema: no_arguments,
         effect: READS,
     },
@@ -88,10 +98,11 @@ sent, drafts or archive.",
         name: "list_messages",
         title: "List messages in a folder",
         description: "Messages in a folder, newest first: sender, subject, date, a short \
-preview and their ids. Pass the cursor from the result to get older ones. Only mail on this \
-device is listed. Read coverage in the result before you report a count or say that a list is \
-complete: while its state is syncing or unknown, the mail server can have more. Tell the user \
-what can be missing.",
+preview and their ids. Pass the cursor from the result to get older ones. Only mail on \
+this device is listed. Unless sync says up_to_date, the server can have more, as it can from \
+before history_from and, with checks_only_when_asked, since last_complete_sync. \
+unread_only_on_server counts the folder's unread mail that is only there, null when unknown. If a \
+page said otherwise, start again without the cursor.",
         input_schema: list_messages,
         effect: READS,
     },
@@ -103,9 +114,10 @@ takes words and phrases in quotes, OR in capitals, parentheses, a dash to leave 
 from:, to:, subject:, filename:, has:attachment, is:unread, is:starred, after: and before: \
 with YYYY/MM/DD dates, newer_than: and older_than: with 7d, 2m or 1y, and larger: and \
 smaller: with sizes such as 5M, as in Gmail. Pass the cursor from the result to get older \
-matches. Only mail on this device is searched. Read coverage in the result before you report a \
-count or say that the matches are complete: while its state is syncing or unknown, the mail \
-server can have more. Tell the user what can be missing.",
+matches. Only mail on this device is searched. Unless sync says up_to_date for each account, \
+the server can have more, as it can from before history_from, in folders_not_synced and, with \
+checks_only_when_asked, since last_complete_sync. If a page said otherwise, start again without \
+the cursor.",
         input_schema: search_messages,
         effect: READS,
     },
@@ -333,12 +345,7 @@ when the user lets agents manage rules, and the user can undo it.",
 and it's sent only if they send it themselves. Returns at once, without waiting for them. Only \
 works when the user lets agents ask to send.",
         input_schema: send_draft,
-        effect: Effect {
-            read_only: false,
-            destructive: false,
-            idempotent: true,
-            asks_user: true,
-        },
+        effect: ASKS,
     },
 ];
 
@@ -349,7 +356,7 @@ pub(crate) fn find(name: &str) -> Option<&'static Tool> {
 /// `tool` as apps get it where each app sees only its own sandbox, as on
 /// OpenHarmony, or `None` for a tool they can't use. There, an agent's app
 /// can't hand Flectar Mail a file to attach or open one it saves, and no
-/// composer opens for the user to check a draft an agent asks to send. So
+/// window opens for the user to check a draft an agent asks to send. So
 /// save_attachment, send_draft and attach are left out, and so is every
 /// mention of them.
 #[cfg(any(http_agents, test))]
@@ -677,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn sandboxed_apps_get_every_tool_but_the_file_tools_word_for_word() {
+    fn sandboxed_apps_get_the_other_tools_word_for_word() {
         // What each description leaves out there.
         let left_out = |name: &str| match name {
             "read_message" => " Pass an attachment's id to save_attachment to save the file.",

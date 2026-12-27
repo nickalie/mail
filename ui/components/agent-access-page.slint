@@ -276,8 +276,8 @@ export component AgentAccessPage inherits VerticalLayout {
                 description-color: root.faint-text;
                 toggled(checked) => { AgentAccess.set-can-label(checked); }
             }
-            if AgentAccess.ask-to-send : Rectangle { height: 1px; background: root.card-border-color; }
-            if AgentAccess.ask-to-send : SettingsSwitchRow {
+            Rectangle { height: 1px; background: root.card-border-color; }
+            SettingsSwitchRow {
                 compact: root.compact;
                 title: @tr("Manage rules");
                 description: @tr("Agents can make, change and delete the rules that sort new mail, and run them on your Inbox. A rule can move, label and mark mail even when those switches are off.");
@@ -286,8 +286,8 @@ export component AgentAccessPage inherits VerticalLayout {
                 description-color: root.faint-text;
                 toggled(checked) => { AgentAccess.set-can-manage-rules(checked); }
             }
-            Rectangle { height: 1px; background: root.card-border-color; }
-            SettingsSwitchRow {
+            if AgentAccess.opens-reviews : Rectangle { height: 1px; background: root.card-border-color; }
+            if AgentAccess.opens-reviews : SettingsSwitchRow {
                 compact: root.compact;
                 title: @tr("Ask to send");
                 description: @tr("Agents can ask to send a draft. It opens for you to check, and only you can send it.");

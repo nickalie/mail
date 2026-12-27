@@ -154,7 +154,10 @@ fn an_open_editor_follows_its_rule_until_the_user_edits_it() {
     assert!(ui.get_editing());
 
     // A new rule follows none.
-    with_controller(|controller| controller.show(&app, Choices::default(), None));
+    with_controller(|controller| {
+        controller.finish(&app);
+        controller.show(&app, Choices::default(), None);
+    });
     now(Vec::new());
     assert!(ui.get_editing());
 }

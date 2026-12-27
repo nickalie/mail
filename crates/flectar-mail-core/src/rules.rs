@@ -23,6 +23,7 @@ use crate::models::{
 use regex::{Regex, RegexBuilder};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 /// The most a rule's pattern may compile to, so one can't stall sync.
 const PATTERN_SIZE_LIMIT: usize = 1 << 20;
@@ -370,6 +371,14 @@ struct Compiled {
 }
 
 impl Compiled {
+    /// The headers it tests.
+    fn header_names(&self) -> impl Iterator<Item = &str> {
+        let conditions = self.rule.conditions.iter();
+        conditions
+            .filter(|condition| condition.field == RuleField::Header)
+            .map(|condition| condition.header.as_str())
+    }
+
     fn new(rule: MailRule) -> Self {
         let tests = rule.conditions.iter().map(Test::new).collect();
         Self { rule, tests }
@@ -378,19 +387,27 @@ impl Compiled {
     /// Whether `facts` meet the rule. None when that depends on what isn't
     /// known yet.
     fn matches(&self, facts: &Facts) -> Option<bool> {
+        // Without a deadline, it always comes to an end.
+        self.matches_within(facts, None).ok().flatten()
+    }
+
+    /// [`Self::matches`], which fails at `deadline`, if there is one. One
+    /// condition can take long on a large message, so each looks at the time.
+    fn matches_within(&self, facts: &Facts, deadline: Option<Instant>) -> Result<Option<bool>> {
         let mut unknown = false;
         for test in &self.tests {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(CoreError::Other(
+                    "counting the mail took too long; try fewer or simpler conditions".into(),
+                ));
+            }
             match test.holds(facts) {
-                Some(held) if held != self.rule.match_all => return Some(held),
+                Some(held) if held != self.rule.match_all => return Ok(Some(held)),
                 Some(_) => {}
                 None => unknown = true,
             }
         }
-        if unknown {
-            None
-        } else {
-            Some(self.rule.match_all)
-        }
+        Ok((!unknown).then_some(self.rule.match_all))
     }
 }
 
@@ -402,6 +419,8 @@ pub(crate) struct Sorted {
     pub read: bool,
     /// It went to Trash or Junk.
     pub unwanted: bool,
+    /// The user ignores its conversation, or what it answers.
+    pub ignored: bool,
     /// A rule waits for its body: [`hold`] its notification, and fetch the
     /// body for [`resume`].
     pub waiting: bool,
@@ -409,9 +428,9 @@ pub(crate) struct Sorted {
 
 impl Sorted {
     /// Whether the message should not notify: it isn't new, unread mail in
-    /// the Inbox any more.
+    /// the Inbox any more, or the user ignores it.
     pub fn silent(&self) -> bool {
-        self.filed || self.read
+        self.filed || self.read || self.ignored
     }
 }
 
@@ -425,6 +444,8 @@ pub(crate) struct Arrival {
     /// Whether the row's attachment flag is known yet. IMAP and Gmail learn
     /// it with the body.
     pub attachments_known: bool,
+    /// The keywords the server has on it (IMAP and JMAP).
+    pub keywords: Vec<String>,
 }
 
 /// Where rules stopped for a message's body, kept on the message.
@@ -587,15 +608,34 @@ impl Sorter {
         })
     }
 
+    /// The fields of the header `raw`, for [`Arrival::headers`].
+    pub(crate) fn header_fields(&self, raw: &[u8]) -> Vec<(String, String)> {
+        let names: Vec<String> = self
+            .rules
+            .iter()
+            .flat_map(Compiled::header_names)
+            .map(str::to_owned)
+            .collect();
+        crate::mime::header_fields(raw, &names)
+    }
+
     /// Sort `message_id`, which sync just stored as new mail, when it is
     /// incoming mail in the Inbox. A rule that needs the body leaves it
-    /// waiting (see [`Sorted::waiting`]).
+    /// waiting (see [`Sorted::waiting`]). What the user ignores is marked
+    /// read first (see [`crate::ignored_mail`]).
     pub(crate) fn arrived(
         &self,
         tx: &Transaction,
         message_id: i64,
         arrival: Arrival,
     ) -> Result<Sorted> {
+        let ignored = crate::ignored_mail::arrived(tx, message_id, &arrival.keywords)?;
+        let mut sorted = self.sort(tx, message_id, arrival)?;
+        sorted.ignored = ignored;
+        Ok(sorted)
+    }
+
+    fn sort(&self, tx: &Transaction, message_id: i64, arrival: Arrival) -> Result<Sorted> {
         if self.rules.is_empty() {
             return Ok(Sorted::default());
         }
@@ -670,7 +710,8 @@ fn run(
             _ => 0,
         });
         for action in actions {
-            if apply(tx, thread_id, message_id, action)?.is_some() {
+            if let Taken::Done(queued) = apply(tx, thread_id, message_id, action)? {
+                repo::actions::note_automatic(tx, &queued)?;
                 match action {
                     RuleAction::MarkRead => sorted.read = true,
                     RuleAction::Trash | RuleAction::Junk => {
@@ -735,18 +776,23 @@ fn inbox_facts(
         .optional()?)
 }
 
+/// What came of a rule's action on a message.
+enum Taken {
+    /// It left these actions, none where there was nothing to change.
+    Done(Vec<i64>),
+    /// A folder the message is in, or was to go to, doesn't allow it.
+    NotAllowed,
+    /// It can't be taken, such as a move to a folder that is gone.
+    Failed(CoreError),
+}
+
 /// Take `action` on the message, as the user would on that one message, so
-/// the server follows and Undo works: the actions it queued. None when it
-/// can't be taken, such as a move to a folder that is gone or that lets no
-/// mail in, which leaves the message where it is.
-fn apply(
-    tx: &Transaction,
-    thread_id: i64,
-    message_id: i64,
-    action: &RuleAction,
-) -> Result<Option<Vec<i64>>> {
+/// the server follows and Undo works. One that can't be taken leaves the
+/// message as it is.
+fn apply(tx: &Transaction, thread_id: i64, message_id: i64, action: &RuleAction) -> Result<Taken> {
     if let RuleAction::ShowIn { tab } = action {
-        return show_in(tx, thread_id, message_id, tab).map(|action_id| Some(vec![action_id]));
+        return show_in(tx, thread_id, message_id, tab)
+            .map(|action_id| Taken::Done(vec![action_id]));
     }
     let params = |target_folder_id, label_id| {
         Some(ActionParams {
@@ -773,21 +819,29 @@ fn apply(
                 action = kind.as_str(),
                 "a folder doesn't allow a rule's action"
             );
-            Ok(None)
+            Ok(Taken::NotAllowed)
         }
-        Ok(applied) => Ok(Some(
-            applied
-                .actions
-                .into_iter()
-                .map(|(action_id, _)| action_id)
-                .collect(),
-        )),
+        Ok(applied) => Ok(Taken::Done(applied.ids())),
         Err(error @ (CoreError::Db(_) | CoreError::Io(_))) => Err(error),
         Err(error) => {
             tracing::warn!(message_id, %error, "a rule's action couldn't be taken");
-            Ok(None)
+            Ok(Taken::Failed(error))
         }
     }
+}
+
+/// Takes `action` on a message as the app does by itself: the user isn't
+/// told if it fails.
+pub(crate) fn apply_quietly(
+    tx: &Transaction,
+    thread_id: i64,
+    message_id: i64,
+    action: &RuleAction,
+) -> Result<()> {
+    if let Taken::Done(queued) = apply(tx, thread_id, message_id, action)? {
+        repo::actions::note_automatic(tx, &queued)?;
+    }
+    Ok(())
 }
 
 /// Puts the conversation of `message_id` in Inbox tab `tab` for good, and
@@ -877,7 +931,7 @@ pub struct InboxMatches {
 /// with what is kept here. Peers run rules on existing mail without counting
 /// first; the count lets the user see what a rule would do before it does it.
 pub(crate) fn inbox_matches(conn: &Connection, rule: &MailRule) -> Result<InboxMatches> {
-    let (found, unknown) = inbox_matches_within(conn, rule, None, None)?;
+    let (found, unknown) = inbox_matches_within(conn, rule, None, None, None)?;
     Ok(InboxMatches {
         message_ids: found.into_iter().map(|found| found.message_id).collect(),
         unknown,
@@ -885,21 +939,17 @@ pub(crate) fn inbox_matches(conn: &Connection, rule: &MailRule) -> Result<InboxM
 }
 
 /// [`inbox_matches`] among the messages an agent may read when it may read
-/// the folders `readable` (see `Core::agent_folder_ids`), from the one after
-/// `cursor` on: where each match stands, and how many it can't tell about.
+/// the folders `readable`, or among all of them without it (see
+/// `Core::agent_folder_ids`), from the one after `cursor` on: where each
+/// match stands, and how many it can't tell about. Fails at `deadline`, if
+/// there is one.
 pub(crate) fn inbox_matches_within(
     conn: &Connection,
     rule: &MailRule,
     readable: Option<&[i64]>,
     cursor: Option<MessageCursor>,
+    deadline: Option<Instant>,
 ) -> Result<(Vec<MessageCursor>, usize)> {
-    let may_read = |message_id| -> Result<bool> {
-        let Some(readable) = readable else {
-            return Ok(true);
-        };
-        let folder_ids = repo::messages::agent_folder_ids(conn, message_id)?;
-        Ok(!folder_ids.is_empty() && folder_ids.iter().all(|id| readable.contains(id)))
-    };
     let compiled = Compiled::new(rule.clone());
     let uses = |field| {
         rule.conditions
@@ -907,6 +957,18 @@ pub(crate) fn inbox_matches_within(
             .any(|condition| condition.field == field)
     };
     let (needs_body, needs_headers) = (uses(RuleField::Body), uses(RuleField::Header));
+    let tested: Vec<String> = compiled.header_names().map(str::to_owned).collect();
+    let mut bind: Vec<Box<dyn rusqlite::types::ToSql>> = vec![
+        Box::new(rule.account_id),
+        Box::new(RUN_LIMIT),
+        Box::new(cursor.map(|cursor| cursor.date)),
+        Box::new(cursor.map(|cursor| cursor.message_id)),
+    ];
+    // Before the limit, so mail an agent cannot read takes no place in it.
+    let may_read = readable.map_or_else(
+        || "1".to_owned(),
+        |readable| repo::search::agent_readable_clause(readable, &mut bind),
+    );
     let mut stmt = conn.prepare(&format!(
         "SELECT m.id, m.account_id, m.body_state, m.raw_path, a.mail_protocol, m.date
          FROM messages m JOIN accounts a ON a.id = m.account_id
@@ -918,28 +980,21 @@ pub(crate) fn inbox_matches_within(
                            JOIN folders f ON f.id = mf.folder_id
                            WHERE mf.message_id = m.id AND f.role = 'inbox'))
            AND (?3 IS NULL OR (m.date, m.id) < (?3, ?4))
+           AND {may_read}
          ORDER BY m.date DESC, m.id DESC
          LIMIT ?2"
     ))?;
     let candidates = stmt
-        .query_map(
-            params![
-                rule.account_id,
-                RUN_LIMIT,
-                cursor.map(|cursor| cursor.date),
-                cursor.map(|cursor| cursor.message_id)
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, MailProtocol>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            },
-        )?
+        .query_map(rusqlite::params_from_iter(bind.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, MailProtocol>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut found = Vec::new();
     let mut unknown = 0;
@@ -966,12 +1021,12 @@ pub(crate) fn inbox_matches_within(
             });
         }
         if needs_headers && let Some(path) = raw_path {
-            facts.headers = header_block(&path).map(|block| crate::mime::header_fields(&block));
+            facts.headers =
+                header_block(&path).map(|block| crate::mime::header_fields(&block, &tested));
         }
-        match compiled.matches(&facts) {
-            Some(false) => {}
-            _ if !may_read(message_id)? => {}
+        match compiled.matches_within(&facts, deadline)? {
             Some(true) => found.push(MessageCursor { date, message_id }),
+            Some(false) => {}
             None => unknown += 1,
         }
     }
@@ -1002,21 +1057,72 @@ fn header_block(path: &str) -> Option<Vec<u8>> {
     Some(start)
 }
 
-/// What a run of a rule did.
+/// The conversations and the accounts of mail that a rule ran on.
 #[derive(Debug, Default)]
-pub(crate) struct Ran {
+pub(crate) struct RanOn {
+    pub thread_ids: Vec<i64>,
+    pub accounts: Vec<i64>,
+}
+
+impl RanOn {
+    pub(crate) fn of(tx: &Transaction, message_ids: &[i64]) -> Result<Self> {
+        let mut on = Self::default();
+        for &message_id in message_ids {
+            let found: Option<(Option<i64>, i64)> = tx
+                .query_row(
+                    "SELECT thread_id, account_id FROM messages WHERE id = ?1",
+                    [message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            // Gone since it was counted.
+            let Some((thread_id, account_id)) = found else {
+                continue;
+            };
+            on.thread_ids
+                .extend(thread_id.filter(|id| !on.thread_ids.contains(id)));
+            if !on.accounts.contains(&account_id) {
+                on.accounts.push(account_id);
+            }
+        }
+        Ok(on)
+    }
+}
+
+/// What running a rule on mail that is here already did.
+#[derive(Debug, Default)]
+pub struct RuleRun {
     /// The actions it queued, for Undo.
     pub action_ids: Vec<i64>,
-    /// The conversations of the mail it ran on.
-    pub thread_ids: Vec<i64>,
-    /// The accounts of that mail.
-    pub accounts: Vec<i64>,
+    /// How many messages it changed.
+    pub changed: usize,
+    /// How many messages a folder kept as they were, or in part.
+    pub refused: usize,
+    /// Why an action couldn't be taken, of the first that couldn't.
+    pub failure: Option<CoreError>,
+}
+
+/// Whether `action` was taken on the message before, so that it changes
+/// nothing. The others find that out themselves.
+fn is_done(tx: &Transaction, thread_id: i64, message_id: i64, action: &RuleAction) -> Result<bool> {
+    match action {
+        RuleAction::Label { label } => repo::labels::is_on_message(tx, message_id, *label),
+        RuleAction::ShowIn { tab } => {
+            let pinned: Option<String> = tx.query_row(
+                "SELECT pinned_tab FROM threads WHERE id = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )?;
+            Ok(pinned.as_deref() == Some(tab))
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Take `rule`'s actions on `message_ids`, as the user would, so the server
 /// follows and Undo works. Mail that left the Inbox since it was counted is
 /// left alone.
-pub(crate) fn run_on(tx: &Transaction, rule: &MailRule, message_ids: &[i64]) -> Result<Ran> {
+pub(crate) fn run_on(tx: &Transaction, rule: &MailRule, message_ids: &[i64]) -> Result<RuleRun> {
     let mut actions = rule.actions.iter().collect::<Vec<_>>();
     // Marks and labels, then copies, then filing away.
     actions.sort_by_key(|action| match action {
@@ -1024,7 +1130,7 @@ pub(crate) fn run_on(tx: &Transaction, rule: &MailRule, message_ids: &[i64]) -> 
         action if files_away(action) => 2,
         _ => 0,
     });
-    let mut ran = Ran::default();
+    let mut run = RuleRun::default();
     for &message_id in message_ids {
         let account_id: Option<i64> = tx
             .query_row(
@@ -1039,19 +1145,26 @@ pub(crate) fn run_on(tx: &Transaction, rule: &MailRule, message_ids: &[i64]) -> 
         let Some((thread_id, _, _)) = inbox_facts(tx, account_id, message_id)? else {
             continue;
         };
+        let (mut changed, mut refused) = (false, false);
         for action in &actions {
-            if let Some(ids) = apply(tx, thread_id, message_id, action)? {
-                ran.action_ids.extend(ids);
+            if is_done(tx, thread_id, message_id, action)? {
+                continue;
+            }
+            match apply(tx, thread_id, message_id, action)? {
+                Taken::Done(ids) => {
+                    changed |= !ids.is_empty();
+                    run.action_ids.extend(ids);
+                }
+                Taken::NotAllowed => refused = true,
+                Taken::Failed(error) => {
+                    run.failure.get_or_insert(error);
+                }
             }
         }
-        if !ran.thread_ids.contains(&thread_id) {
-            ran.thread_ids.push(thread_id);
-        }
-        if !ran.accounts.contains(&account_id) {
-            ran.accounts.push(account_id);
-        }
+        run.changed += usize::from(changed);
+        run.refused += usize::from(refused);
     }
-    Ok(ran)
+    Ok(run)
 }
 
 #[cfg(test)]

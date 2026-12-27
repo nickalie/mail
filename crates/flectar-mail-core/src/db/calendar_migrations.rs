@@ -177,6 +177,7 @@ CREATE INDEX idx_calendar_actions_due
         "migrations/calendar_020_exchange_calendars.sql"
     )),
     Migration::Rows(super::repo::calendar::reread_escaped_line_ends),
+    Migration::Plain(include_str!("migrations/calendar_021_view_filter.sql")),
 ];
 pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -218,7 +219,7 @@ fn upgrade_to(conn: &mut Connection, latest: i64) -> Result<()> {
                 tx.commit()?;
             }
         }
-        tracing::info!("applied calendar db migration {target}");
+        tracing::info!(version = target, "applied calendar db migration");
     }
     Ok(())
 }
@@ -430,6 +431,7 @@ mod tests {
             "calendar_reminders",
             "calendar_secret_moves",
             "calendars",
+            "calendars_out_of_view",
             "jmap_calendar_events",
             "jmap_calendar_offers",
             "jmap_calendars",

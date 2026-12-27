@@ -198,10 +198,22 @@ fn message_commands_follow_the_mail_they_act_on() {
     assert_eq!(commands.get_command(), "message");
     assert_eq!(commands.get_argument(), "toggle_read");
 
-    // Mail in the trash is deleted for good.
+    // Mail in the trash is deleted for good, whichever folder is open, once
+    // all that is checked is there.
+    let throw_away = |id| {
+        let mut state = inbox.state.borrow_mut();
+        let row = state.messages.iter_mut().find(|row| row.id == id);
+        row.unwrap().in_trash = InTrash::All;
+    };
     assert_eq!(opposite("trash"), Some(false));
     app.set_trash_view(true);
+    throw_away(1);
+    assert_eq!(opposite("trash"), Some(false));
+    app.set_trash_view(false);
+    throw_away(2);
     assert_eq!(opposite("trash"), Some(true));
+    (menus.command(Some(&front), "trash").unwrap().run)();
+    assert_eq!(commands.get_argument(), "delete_permanently");
 
     // A question covers the mail, and new mail can still come.
     app.global::<MovePickerUi>().set_open(true);
@@ -213,6 +225,33 @@ fn message_commands_follow_the_mail_they_act_on() {
     // The app also runs without a window in front, or without any.
     assert!(menus.command(None, "compose").is_some());
     assert!(menus.command(None, "archive").is_none());
+}
+
+/// Reply to list names the list's address, and is gray without one.
+#[test]
+fn reply_to_list_names_the_address() {
+    let (inbox, menus, front) = open_app();
+    let app = &inbox.app;
+    app.set_has_selected(true);
+    let title = || {
+        menus
+            .command(Some(&front), "reply-list")
+            .map(|command| command.title.unwrap().to_string())
+    };
+    assert_eq!(title(), None);
+    let email = app.global::<EmailReader>();
+    email.on_email_within(|address, room| {
+        crate::mail_render_projection::email_within(&address, room).into()
+    });
+    email.set_reply_list("users@lists.example".into());
+    assert_eq!(title().as_deref(), Some("Reply to users@lists.example"));
+    let long = format!("{}@lists.example", "discussion-".repeat(9));
+    email.set_reply_list(long.into());
+    let shown = title().unwrap();
+    assert!(shown.starts_with("Reply to discussion-"), "{shown}");
+    assert!(shown.ends_with("…@lists.example"), "{shown}");
+    app.global::<ReaderUi>().set_selected_is_draft(true);
+    assert_eq!(title(), None);
 }
 
 /// Mail in a mailbox someone shares to be read keeps the commands that change
@@ -227,6 +266,7 @@ fn commands_follow_what_a_mails_folder_allows() {
         mark_read: false,
         set_keywords: false,
         edit_drafts: false,
+        unsent: false,
     };
     let (inbox, menus, front) = open_app();
     let app = &inbox.app;
@@ -269,10 +309,15 @@ fn commands_follow_what_a_mails_folder_allows() {
     assert_eq!(only(|rights| rights.spam = true), ["spam"]);
     assert_eq!(only(|rights| rights.trash = true), ["trash"]);
     // Deleting for good takes the mail out of its folder.
-    app.set_trash_view(true);
+    let throw_away = |in_trash| {
+        let mut state = inbox.state.borrow_mut();
+        let row = state.messages.iter_mut().find(|row| row.id == 1);
+        row.unwrap().in_trash = in_trash;
+    };
+    throw_away(InTrash::All);
     assert_eq!(only(|rights| rights.trash = true), nothing);
     assert_eq!(only(|rights| rights.remove = true), ["move-to", "trash"]);
-    app.set_trash_view(false);
+    throw_away(InTrash::None);
 
     // Of the checked rows, what any of them allows.
     allow(READ_ONLY);
@@ -395,9 +440,14 @@ fn the_composers_tools_show_what_the_text_has() {
     assert_eq!(commands.get_command(), "format");
     assert_eq!(commands.get_argument(), "size:huge");
 
+    // Find is for what is being written here, not for a message that is read.
+    (menus.command(Some(&front), "find").unwrap().run)();
+    assert_eq!(commands.get_command(), "find-in-text");
+
     // Something asks about the message, over it.
     commands.set_composer_asks(true);
     assert_eq!(checked("format:bold"), None);
+    assert_eq!(checked("find"), None);
     commands.set_composer_asks(false);
 
     // A plain-text message has files and no formats.

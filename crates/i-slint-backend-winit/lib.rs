@@ -30,6 +30,7 @@ use winit::event_loop::ActiveEventLoop;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod clipboard;
+mod composed_space;
 mod drag_resize_window;
 mod winit_compat;
 mod winitwindowadapter;
@@ -38,13 +39,18 @@ pub(crate) mod event_loop;
 mod frame_throttle;
 #[cfg(target_os = "ios")]
 mod ios;
+#[cfg(xdg_desktop_settings)]
+mod kde_settings;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 mod macos_click;
 #[cfg(target_os = "macos")]
 mod macos_ime;
+mod surrounding_deletion;
 mod touch_finger_id;
+#[cfg(any(target_os = "windows", xdg_desktop_settings))]
+mod wheel_step;
 #[cfg(target_os = "windows")]
 mod windows_clipboard;
 #[cfg(target_os = "windows")]
@@ -131,6 +137,8 @@ mod renderer {
 
 #[cfg(enable_accesskit)]
 mod accesskit;
+#[cfg(enable_accesskit)]
+mod accesskit_pace;
 #[cfg(muda)]
 mod muda;
 #[cfg(xdg_desktop_settings)]

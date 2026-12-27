@@ -5,8 +5,7 @@
 #[path = "support/older_mail.rs"]
 mod support;
 
-use flectar_mail_core::agent_coverage::CoverageState;
-use flectar_mail_core::models::{CheckInterval, MailHistory, MailProtocol};
+use flectar_mail_core::models::{MailHistory, MailProtocol};
 use support::*;
 
 fn sorted(subjects: &[&str]) -> Vec<String> {
@@ -43,10 +42,6 @@ async fn a_longer_jmap_history_during_a_sync_gets_the_older_mail() {
                 core.set_account_mail_history(account_id, MailHistory::All)
                     .await
                     .unwrap();
-                assert_eq!(
-                    report(core, account_id, &["Inbox"]).await,
-                    CoverageState::Syncing
-                );
                 held.release();
             };
             let accounts = [account_id];
@@ -103,10 +98,6 @@ async fn a_jmap_folder_synced_again_is_completed_after_a_restart() {
     app(profile.path(), async move |core| {
         let folders = ["Inbox", "Lists"];
         held.reached().await;
-        assert_eq!(
-            report(core, account_id, &folders).await,
-            CoverageState::Syncing
-        );
         held.release();
         complete(core, account_id, &folders, &server.subjects()).await;
         assert_eq!(server.jmap_fetched("receivedAt"), ["list-1", "list-2"]);
@@ -145,7 +136,7 @@ async fn a_shorter_jmap_history_keeps_the_mail_and_a_check_gets_only_new_mail() 
     .await;
 }
 
-/// More new messages than one cycle reads (200), for an account that checks
+/// More new messages than one request reads (200), for an account that checks
 /// only when the user asks. They come after one check: at the start of the
 /// app, or when the folder syncs again.
 #[tokio::test(flavor = "multi_thread")]
@@ -159,9 +150,6 @@ async fn all_the_new_mail_of_an_imap_folder_comes_after_one_check() {
         let account_id = app(profile.path(), async move |core| {
             let server = app_server;
             let account_id = add_account(core, MailProtocol::Imap, server.port).await;
-            core.set_account_check_interval(account_id, CheckInterval::Manual)
-                .await
-                .unwrap();
             complete(core, account_id, &["INBOX", "Lists"], &server.subjects()).await;
             if left_out {
                 let lists = folder_id(core, "Lists").await;

@@ -9,7 +9,7 @@ added: 2026-12-18
 `sync_mailboxes` calls `repo::folders::upsert_jmap`. This writes the new `folders.path`, but the old path stays in
 `unsynced_folders` (and in `hidden_folders`). The folder then syncs, but `backfill_done` stays 1, because only
 `Core::set_folder_synced` calls `reopen_backfill`. Thus `check_folders` does not list the folder, the mail that
-arrived while it was left out does not download, and `agent_coverage` can report the folder as up to date. The
+arrived while it was left out does not download, and `agent_sync` can report the folder as up to date. The
 choice of the user to leave the folder out is also lost.
 
 A possible fix: when `upsert_jmap` changes the path of a known `jmap_id`, move the `unsynced_folders` and

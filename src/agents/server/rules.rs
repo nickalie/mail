@@ -14,9 +14,10 @@ use crate::agents::rule_words::{
 use flectar_mail_core::{
     Core,
     agent_rules::{RuleChange, only_switched},
+    ai::clean_untrusted,
     models::{
         AgentAccess, Label, MailProtocol, MailRule, RuleAction, RuleCondition, RuleField,
-        RuleHereWhy, RuleOp, ServerRules, ServerRulesState,
+        RuleHereWhy, RuleOp, ServerRules, ServerRulesState, roles,
     },
     rules::{files_away, is_valid_header_name, is_valid_pattern},
 };
@@ -95,11 +96,8 @@ fn out_of_reach(scope: &Scope, rule: &MailRule) -> Option<&'static str> {
         }
         _ => {}
     }
-    let hides_inbox = match rule.account_id {
-        Some(account_id) => scope.hidden_inboxes.contains(&account_id),
-        None => !scope.hidden_inboxes.is_empty(),
-    };
-    if hides_inbox {
+    let hides_inbox = |account_id: &i64| scope.hidden_inboxes.contains(account_id);
+    if sorted_accounts(scope, rule).iter().any(hides_inbox) {
         return Some("it sorts mail in an Inbox agents cannot read");
     }
     for action in &rule.actions {
@@ -129,6 +127,10 @@ fn check(scope: &Scope, labels: &[Label], rule: &MailRule) -> Result<(), Failure
     };
     if account.is_some_and(|account| account.protocol == MailProtocol::Local) {
         return failed("Mail on this device is only kept, so rules cannot sort it.");
+    }
+    if account.is_none() && scope.every_receiving_account && sorted_accounts(scope, rule).is_empty()
+    {
+        return failed("There is no email account for a rule to sort.");
     }
     for (index, action) in rule.actions.iter().enumerate() {
         let number = index + 1;
@@ -239,10 +241,19 @@ fn categories(labels: &[Label]) -> Vec<(String, String)> {
 
 // What agents pass.
 
+/// The arguments or fields `given` holds. One that is null is left out, as
+/// [`Arguments`] reads it.
+fn given_keys(given: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    given
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, _)| key.as_str())
+}
+
 /// Fails on an argument or field `known` does not name, such as a negation
 /// that would turn a rule around if it were left out of it.
 fn only_known(what: &str, given: &Map<String, Value>, known: &[&str]) -> Result<(), Failure> {
-    match given.keys().find(|key| !known.contains(&key.as_str())) {
+    match given_keys(given).find(|key| !known.contains(key)) {
         Some(key) => failed(format!(
             "{what} takes no {}. It takes {}.",
             one_line(key),
@@ -262,8 +273,16 @@ fn exact_line(name: &str, text: &str, longest: usize) -> Result<String, Failure>
     if text.chars().count() > longest {
         return failed(format!("{name} takes {longest} characters at most."));
     }
-    if text.chars().any(char::is_control) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return failed(format!("{name} must be one line."));
+    }
+    if clean_untrusted(text) != text {
+        return failed(format!(
+            "{name} holds invisible characters, which the user could not check."
+        ));
     }
     Ok(text.to_owned())
 }
@@ -620,14 +639,18 @@ fn place(rule: &MailRule, checked: Option<&ServerRules>) -> (&'static str, Optio
     ("app", Some(why))
 }
 
-/// The accounts agents can see whose mail `rule` sorts.
+/// The accounts agents can see whose mail `rule` sorts. Only its own rules
+/// sort a shared mailbox.
 fn sorted_accounts(scope: &Scope, rule: &MailRule) -> Vec<i64> {
     scope
         .accounts
         .iter()
         .filter(|account| account.protocol != MailProtocol::Local)
+        .filter(|account| match rule.account_id {
+            Some(account_id) => account_id == account.id,
+            None => !account.shared,
+        })
         .map(|account| account.id)
-        .filter(|id| rule.account_id.is_none_or(|account_id| account_id == *id))
         .collect()
 }
 
@@ -991,7 +1014,7 @@ pub(super) async fn update_rule(
     let rule_id = arguments.required_integer("rule_id")?;
     let rules = Rules::load(core).await?;
     let before = rules.find_to_change(scope, rule_id)?.clone();
-    if arguments.0.len() < 2 {
+    if given_keys(arguments.0).count() < 2 {
         return failed("Pass what to change, such as enabled, name, conditions or actions.");
     }
     let rule = MailRule {
@@ -1169,7 +1192,7 @@ pub(super) async fn preview_rule(
     )?;
     let given = conditions(arguments)?;
     let rule = match (arguments.integer("rule_id")?, given) {
-        (Some(rule_id), None) if arguments.0.len() == 1 => {
+        (Some(rule_id), None) if given_keys(arguments.0).count() == 1 => {
             Rules::load(core).await?.find(scope, rule_id)?.clone()
         }
         (None, Some(conditions)) => MailRule {
@@ -1193,7 +1216,11 @@ pub(super) async fn preview_rule(
     }
     let accounts = sorted_accounts(scope, &rule)
         .into_iter()
-        .filter(|account_id| !scope.hidden_inboxes.contains(account_id))
+        .filter(|account_id| {
+            scope.folders.iter().any(|folder| {
+                folder.account_id == *account_id && folder.role.as_deref() == Some(roles::INBOX)
+            })
+        })
         .collect::<Vec<_>>();
     if accounts.is_empty() {
         return refused("Agents cannot read the Inbox that rule sorts.");
@@ -1318,14 +1345,27 @@ pub(super) async fn run_rule(
         ),
         None => String::new(),
     };
+    let mut trouble = String::new();
+    if run.refused > 0 {
+        trouble.push_str(&format!(
+            " A folder does not let {} change as the rule says.",
+            message_count(run.refused)
+        ));
+    }
+    if run.failed {
+        trouble.push_str(" Not all of its actions worked.");
+    }
     Ok(Answer {
         text: format!(
-            "Ran rule {rule_id} on {}.{more}{} {UNDO}",
+            "Ran rule {rule_id} on {}.{trouble}{more}{} {UNDO}",
             message_count(count),
             unknown_text(found.unknown)
         ),
         structured: json!({
             "messages": count,
+            "changed": run.changed,
+            "refused": run.refused,
+            "failed": run.failed,
             "left": left,
             "unknown": found.unknown,
             "next_cursor": next_cursor,

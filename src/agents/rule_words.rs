@@ -111,8 +111,8 @@ fn account_id() -> Value {
 fn all_accounts() -> Value {
     json!({
         "type": "boolean",
-        "description": "true for a rule that sorts the mail of every account. It cannot move or \
-    copy mail to a folder, as folders belong to one account.",
+        "description": "true for a rule that sorts the mail of every account but the shared \
+    mailboxes. It cannot move or copy mail to a folder, as folders belong to one account.",
     })
 }
 

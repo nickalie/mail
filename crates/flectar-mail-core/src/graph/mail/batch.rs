@@ -133,9 +133,13 @@ impl Mail {
         let status = response.status();
         let limit = super::MAX_GRAPH_RESPONSE_BODY_BYTES;
         let body = http_body::bytes(response, limit, "Graph mail").await?;
+        crate::sync::progress::moved();
         if asked == 1 {
             let body = serde_json::from_slice(&body).unwrap_or_default();
             return Ok(vec![Ok(Answer { status, body })]);
+        }
+        if status.is_server_error() {
+            return Err(refused(status));
         }
         if status != StatusCode::OK {
             // It may be over one of them. The next try has fewer.

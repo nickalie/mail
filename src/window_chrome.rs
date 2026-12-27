@@ -259,7 +259,7 @@ pub(crate) fn is_quit(
 
 /// Quit for Control+Q, or the key Settings gives Quit, pressed in any of
 /// the app's windows, as GNOME and KDE have it. Messages being written go to
-/// Drafts as the app ends, and an event with unsaved changes is asked about
+/// Drafts as the app ends, and unsaved changes in a form are asked about
 /// first. Returns whether it was that key.
 #[cfg(linux_desktop)]
 pub(crate) fn quit_key(
@@ -272,6 +272,21 @@ pub(crate) fn quit_key(
         crate::window_controller::ask_to_quit(app);
     }
     quits
+}
+
+/// Undo's key, pressed in `window`, takes back what the notice tells of (see
+/// [`crate::undo::key_pressed`]). Returns whether it was that key.
+#[cfg(desktop)]
+pub(crate) fn undo_key(
+    app: &AppWindow,
+    window: &slint::Window,
+    event: &winit::event::KeyEvent,
+    modifiers: winit::keyboard::ModifiersState,
+) -> bool {
+    event.state.is_pressed()
+        && !event.repeat
+        && crate::shortcuts::winit_press(&event.logical_key, modifiers)
+            .is_some_and(|press| crate::undo::key_pressed(app, window, &press))
 }
 
 #[cfg(desktop)]
@@ -312,11 +327,17 @@ fn register_desktop_events(app: &AppWindow) {
         if let winit::event::WindowEvent::KeyboardInput { event, .. } = event
             && event.state.is_pressed()
         {
+            crate::label_keys::note_key(event, modifiers.get());
             app.global::<crate::ActionTooltip>().set_keyboard(true);
         }
         #[cfg(linux_desktop)]
         if let winit::event::WindowEvent::KeyboardInput { event, .. } = event
             && quit_key(&app, event, modifiers.get())
+        {
+            return EventResult::PreventDefault;
+        }
+        if let winit::event::WindowEvent::KeyboardInput { event, .. } = event
+            && undo_key(&app, app.window(), event, modifiers.get())
         {
             return EventResult::PreventDefault;
         }
@@ -538,8 +559,27 @@ pub(crate) fn launch_activation_token() -> Option<String> {
     None
 }
 
-/// The launch token as the environment variable it arrived in, so a process
-/// that replaces this one can still use it.
+/// A later launch was handed to this process with `token`, which from now on
+/// is the one for a process that replaces it.
+#[cfg(desktop)]
+pub(crate) fn launched_again(token: Option<String>) {
+    #[cfg(linux_desktop)]
+    activation::launched_again(token);
+    #[cfg(not(linux_desktop))]
+    let _ = token;
+}
+
+/// The window is on screen. A token it used is of no use to a process that
+/// replaces this one later.
+#[cfg(desktop)]
+#[cfg_attr(not(any(linux_desktop, feature = "gpu-renderer")), allow(dead_code))]
+pub(crate) fn launch_shown() {
+    #[cfg(linux_desktop)]
+    activation::shown();
+}
+
+/// The token of the last launch as an environment variable, so a process that
+/// replaces this one can still use it.
 #[cfg(desktop)]
 pub(crate) fn launch_activation_variable() -> Option<(&'static str, String)> {
     #[cfg(linux_desktop)]
@@ -565,10 +605,17 @@ pub(crate) fn focus(
             return;
         };
         #[cfg(linux_desktop)]
-        if let Some(token) = activation_token.as_deref()
-            && activation::activate(&window, token)
-        {
-            return;
+        if let Some(token) = activation_token.as_deref() {
+            let activated = activation::activate(&window, token);
+            activation::used(token);
+            // A start that ends in the graphics driver leaves no window, and
+            // the process that takes over opens one for the same launch.
+            if !crate::gpu_start::under_way() {
+                launch_shown();
+            }
+            if activated {
+                return;
+            }
         }
         #[cfg(not(linux_desktop))]
         let _ = activation_token;

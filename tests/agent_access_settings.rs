@@ -22,25 +22,27 @@ impl Platform for Headless {
     }
 }
 
+fn find_switch(app: &AppWindow, label: &str) -> Option<ItemRc> {
+    let inner = WindowInner::from_pub(app.window());
+    ItemRc::new_root(inner.component()).visit_descendants(|item| {
+        if item.accessible_role() == AccessibleRole::Switch
+            && item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .as_deref()
+                == Some(label)
+        {
+            ControlFlow::Break(item.clone())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+}
+
 /// The switch whose accessible label is exactly `label`, scrolled into view.
 /// The settings page scrolls, and the switches of agents are low on it. The
 /// title of a row has the same label, thus the role must be a switch.
 fn switch(app: &AppWindow, label: &str) -> ItemRc {
-    let inner = WindowInner::from_pub(app.window());
-    let item = ItemRc::new_root(inner.component())
-        .visit_descendants(|item| {
-            if item.accessible_role() == AccessibleRole::Switch
-                && item
-                    .accessible_string_property(AccessibleStringProperty::Label)
-                    .as_deref()
-                    == Some(label)
-            {
-                ControlFlow::Break(item.clone())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .unwrap_or_else(|| panic!("no switch labelled {label:?}"));
+    let item = find_switch(app, label).unwrap_or_else(|| panic!("no switch labelled {label:?}"));
     item.try_scroll_into_visible(ScrollBehavior::Instant);
     item
 }
@@ -130,6 +132,14 @@ fn attach_files_follows_write_drafts_and_manage_rules_starts_off() {
     draw();
     assert_eq!(*rule_changes.borrow(), [true, false]);
     assert!(!access.get_can_manage_rules());
+    // Where the app cannot open what agents ask the user to check, the switch
+    // for that does not show. A rule of an agent asks nothing.
+    access.set_opens_reviews(false);
+    draw();
+    assert!(find_switch(&app, "Ask to send").is_none());
+    assert!(find_switch(&app, "Manage rules").is_some());
+    access.set_opens_reviews(true);
+    draw();
 
     // For a look at the page: FLECTAR_SCREENSHOT_DIR=<folder>.
     if let Some(folder) = std::env::var_os("FLECTAR_SCREENSHOT_DIR") {

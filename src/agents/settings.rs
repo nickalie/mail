@@ -61,7 +61,7 @@ pub(crate) fn register(app: &AppWindow, state: &Rc<RefCell<InboxState>>, runtime
     #[cfg(http_agents)]
     {
         ui.set_local_http(true);
-        ui.set_ask_to_send(false);
+        ui.set_opens_reviews(false);
         ui.set_shares_files(false);
         page.show_http_setup();
     }
@@ -548,8 +548,8 @@ fn activity_row(
             let messages = UiMessage::detail("{} messages", entry.items);
             detail.push(translated(app, &messages).into());
         }
-        // Like a read, it is about one message.
-        AgentOutcome::Done if entry.tool == "save_attachment" => {}
+        // Like a read, it is about one message, or one rule.
+        AgentOutcome::Done if entry.tool == "save_attachment" || writes_rules(&entry.tool) => {}
         AgentOutcome::Done if !entry.tool.starts_with("read_") => {
             let results = UiMessage::detail("{} results", entry.items);
             detail.push(translated(app, &results).into());

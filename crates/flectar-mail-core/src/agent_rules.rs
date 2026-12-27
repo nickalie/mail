@@ -70,6 +70,13 @@ pub struct AgentRuleMatches {
 pub struct AgentRuleRun {
     pub action_ids: Vec<i64>,
     pub label_changes: Vec<LabelChange>,
+    /// How many messages it changed.
+    pub changed: usize,
+    /// How many messages a folder kept as they were, or in part.
+    pub refused: usize,
+    /// Whether an action could not be taken for another reason, such as a
+    /// folder that is gone.
+    pub failed: bool,
 }
 
 impl Core {
@@ -166,25 +173,6 @@ impl Core {
         Ok(change)
     }
 
-    /// The Inbox mail `rule` matches now, saved or not, that an agent may
-    /// read when it may read the folders `readable`, from the message after
-    /// `cursor` on. See [`Self::agent_folder_ids`].
-    pub async fn agent_rule_matches(
-        &self,
-        rule: MailRule,
-        readable: Vec<i64>,
-        cursor: Option<MessageCursor>,
-    ) -> Result<AgentRuleMatches> {
-        self.db
-            .read(move |conn| {
-                rules::check(conn, &rule)?;
-                let (messages, unknown) =
-                    rules::inbox_matches_within(conn, &rule, Some(&readable), cursor)?;
-                Ok(AgentRuleMatches { messages, unknown })
-            })
-            .await
-    }
-
     /// Runs `rule` on `message_ids`, Inbox mail it matches, for an agent. The
     /// run and what undo needs of it commit together.
     pub async fn run_agent_rule(
@@ -192,7 +180,7 @@ impl Core {
         rule: MailRule,
         message_ids: Vec<i64>,
     ) -> Result<AgentRuleRun> {
-        let (run, ran) = self
+        let (run, on) = self
             .db
             .write(move |conn| {
                 let tx = conn.transaction()?;
@@ -210,10 +198,16 @@ impl Core {
                     had.push(labelled(&tx, &message_ids, label_id)?);
                 }
                 let ran = rules::run_on(&tx, &rule, &message_ids)?;
+                let on = rules::RanOn::of(&tx, &message_ids)?;
                 // Labels are undone message by message: those of this device
                 // change without a queued action, and others queue one even
                 // for a message that had the label before.
-                let mut run = AgentRuleRun::default();
+                let mut run = AgentRuleRun {
+                    changed: ran.changed,
+                    refused: ran.refused,
+                    failed: ran.failure.is_some(),
+                    ..AgentRuleRun::default()
+                };
                 for &action_id in &ran.action_ids {
                     if label_ids.is_empty()
                         || repo::actions::get(&tx, action_id)?
@@ -235,10 +229,10 @@ impl Core {
                     );
                 }
                 tx.commit()?;
-                Ok((run, ran))
+                Ok((run, on))
             })
             .await?;
-        self.rule_ran(&ran).await;
+        self.rule_ran(on).await;
         Ok(run)
     }
 
