@@ -4645,9 +4645,12 @@ async fn search_server(
             Folders::Usual => !matches!(folder.role.as_deref(), Some("trash" | "spam")),
         })
         .collect::<Vec<_>>();
-    // A message is kept in the first folder that gives it. Last, All Mail
-    // keeps only what this page found in no other folder.
-    folders.sort_by_key(|folder| folder.role.as_deref() == Some(roles::ALL));
+    // A message is kept in the first folder that gives it. For an agent, All
+    // Mail comes last and keeps only what this page found in no other folder.
+    // A search of the user keeps the order of the folders.
+    if !cursor.left_out.is_empty() {
+        folders.sort_by_key(|folder| folder.role.as_deref() == Some(roles::ALL));
+    }
 
     // One UID SEARCH covers one folder.
     let mut matches = Vec::with_capacity(folders.len());

@@ -270,6 +270,50 @@ async fn copies_give_agents_no_mail_of_a_hidden_folder() {
     assert_eq!(found["not_fully_searched"][0]["reason"], "failed");
 }
 
+/// All Mail comes last only for agents. **Search on server** of the app window
+/// keeps a message in the first folder that has it, as before agents could
+/// search the servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_search_of_the_user_keeps_the_order_of_the_folders() {
+    let server = ImapServer::start().await;
+    for (name, attributes) in [
+        ("All Mail", "\\HasNoChildren \\All"),
+        ("Work", "\\HasNoChildren"),
+    ] {
+        let copy = ServerMessage {
+            message_id: Some("new"),
+            ..ServerMessage::new(1, "New contract", 390, false)
+        };
+        server.mail.lock().unwrap().folders.push(ServerFolder {
+            name,
+            attributes,
+            messages: vec![copy],
+        });
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let (core, host) = app_with(profile.path(), &server, &["reader"]).await;
+    let all_mail = folder_id(&core, host.account_id, "All Mail").await;
+    assert!(all_mail < folder_id(&core, host.account_id, "Work").await);
+
+    let found = core
+        .search_server("contract".into(), vec![host.account_id], Vec::new(), 25)
+        .await
+        .unwrap();
+    assert_eq!(found.messages.len(), 1);
+    let kept_in = core
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT folder_id FROM messages WHERE subject = 'New contract'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept_in, all_mail);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_page_through_a_server_search() {
     let server = ImapServer::start().await;
