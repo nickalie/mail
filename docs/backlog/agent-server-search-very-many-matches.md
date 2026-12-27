@@ -12,8 +12,7 @@ A possible failure: an IMAP account keeps 40,000 messages here, and an agent sea
 statement fails with a `CoreError`. `try_join_all` then drops the results of the other accounts too. The variable
 limit is older than the tool. The app window has the same limit.
 
-Below that number the cost is high. `gather` compares each message with all earlier ones, and each later page reads
-the summaries of all messages that wait.
+Below that number the cost is high: each later page reads the summaries of all messages that wait.
 
-To correct it, put the ids in the statement as `found_messages` does. Use a `HashSet` of ids in `gather`. Change an
-error of one account to `ServerSearchProblem::Failed`.
+To correct it, put the ids in the statement as `found_messages` does. Change an error of one account to
+`ServerSearchProblem::Failed`.

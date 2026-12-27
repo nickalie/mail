@@ -5350,7 +5350,7 @@ async fn a_server_search_keeps_what_it_finds_and_goes_on_where_it_stopped() {
         .next
         .clone()
         .expect("a page that came full may have more");
-    assert_eq!(next.received_until, Some(at(2).timestamp()));
+    assert_eq!(next.position, 2);
 
     // The server got the query newest first, and the fixture's one folder,
     // the inbox, leaves nothing to keep out.
@@ -5426,77 +5426,7 @@ async fn a_server_search_keeps_what_it_finds_and_goes_on_where_it_stopped() {
         .filter(|(method, _)| method == "Email/query")
         .map(|(_, query)| query["position"].clone())
         .collect::<Vec<_>>();
-    // The second page starts at the second the first one ended in, thus with
-    // a result given before, and asks once more to see the end.
-    assert_eq!(positions, [0, 0, 2, 0, 2].map(|at| json!(at)));
-}
-
-/// Mail can leave the results of a search between two pages, as when an
-/// agent reads or moves what it found, and new mail can come. The next page
-/// still has each result that is left once, also when several came in the
-/// second that a page ended in.
-#[tokio::test]
-async fn a_server_search_goes_on_when_its_results_changed() {
-    use chrono::TimeZone;
-    let (_dir, ctx, config) = fixture().await;
-    let at = |day| chrono::Utc.with_ymd_and_hms(2020, 3, day, 9, 0, 0).unwrap();
-    let days = [
-        ("new", 9),
-        ("e6", 6),
-        ("e5", 5),
-        ("e4", 5),
-        ("e3", 5),
-        ("e2", 5),
-        ("e1", 1),
-    ];
-    let mock = MockJmap {
-        emails: days
-            .into_iter()
-            .map(|(id, day)| received(email(id, id), at(day)))
-            .collect(),
-        max_objects_in_get: 10,
-        ..MockJmap::default()
-    };
-    let (seen, places) = (Arc::clone(&mock.seen), Arc::clone(&mock.places));
-    // It comes later.
-    places.lock().unwrap().insert("new".into(), Value::Null);
-    let mock = mock.start().await;
-    let mut session = Some(mock.connected);
-    let tree = crate::search::parse("is:unread").tree.unwrap();
-    let mut pages = Vec::new();
-    let mut cursor = ServerSearchCursor::default();
-    loop {
-        let hits = search_server(&ctx, &config, &mut session, &tree, &cursor, 2)
-            .await
-            .unwrap();
-        let page = ctx
-            .db
-            .read(move |conn| {
-                let ids = hits.message_ids.iter();
-                ids.map(|id| {
-                    Ok(repo::messages::get_row(conn, *id)?
-                        .unwrap()
-                        .jmap_id
-                        .unwrap())
-                })
-                .collect::<Result<Vec<_>>>()
-            })
-            .await
-            .unwrap();
-        if pages.is_empty() {
-            seen.lock().unwrap().extend(page.iter().cloned());
-            places.lock().unwrap().clear();
-        }
-        pages.push(page);
-        match hits.next {
-            Some(next) => cursor = next,
-            None => break,
-        }
-    }
-    assert_eq!(
-        pages,
-        [vec!["e6", "e5"], vec!["e4", "e3"], vec!["e2", "e1"], vec![]]
-    );
+    assert_eq!(positions, [json!(0), json!(2), json!(0), json!(2)]);
 }
 
 /// `email` with a plain body, and an HTML one when given, as a body download

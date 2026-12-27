@@ -8,6 +8,7 @@ use crate::db::repo;
 use crate::error::Result;
 use crate::models::{MessageSummary, ServerSearchCursor, ServerSearchPage, roles};
 use crate::search::{Expr, Filter};
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -33,6 +34,10 @@ pub struct AccountProgress {
     ended: bool,
     /// What the server found and no answer had yet, newest first.
     waiting: Vec<i64>,
+    /// All that the server found for the agent until now, so that no answer
+    /// has a message that an earlier one had. A message keeps its id here when
+    /// it goes to another folder.
+    seen: HashSet<i64>,
 }
 
 /// Why the server of an account was not searched, or not to the end.
@@ -318,7 +323,8 @@ fn agent_tree(query: &str, hidden_roles: &[&str]) -> Option<Expr> {
 /// Up to `limit` messages: those that wait, then those that `ask` gets from
 /// the server. It asks until it knows that there are more than `limit`, or
 /// that the server has no more, so that the answer does not become shorter
-/// because of mail that the agent may not read.
+/// because of mail that the agent may not read. No message comes twice, also
+/// when the agent moved or read the results of the last answer.
 async fn gather<Answer>(
     mut progress: AccountProgress,
     mut found: Vec<MessageSummary>,
@@ -330,22 +336,26 @@ where
     Answer: Future<Output = Result<Asked>>,
 {
     let mut problem = None;
-    for _ in 0..SERVER_PAGES {
+    for asked_before in 0..SERVER_PAGES {
         if progress.ended || found.len() > limit {
             break;
         }
-        let cursor = progress.cursor.clone().unwrap_or_default();
+        let mut cursor = progress.cursor.clone().unwrap_or_default();
+        // JMAP goes on past a number of results. Since the last answer, those
+        // the agent got can have left the results, which moves the others up.
+        if asked_before == 0 && cursor.page_token.is_none() {
+            cursor.position = cursor.position.saturating_sub(progress.seen.len() as u64);
+        }
         let Ok(asked) = tokio::time::timeout_at(deadline, ask(cursor)).await else {
             problem = Some(ServerSearchProblem::NoAnswer);
             break;
         };
         match asked? {
             Asked::Found { messages, next } => {
-                for message in messages {
-                    if !found.iter().any(|known| known.id == message.id) {
-                        found.push(message);
-                    }
-                }
+                let new = messages
+                    .into_iter()
+                    .filter(|message| progress.seen.insert(message.id));
+                found.extend(new);
                 progress.ended = next.is_none();
                 progress.cursor = next;
             }
@@ -404,9 +414,9 @@ mod tests {
         messages.iter().map(|message| message.id).collect()
     }
 
-    fn at(second: i64) -> ServerSearchCursor {
+    fn at(position: u64) -> ServerSearchCursor {
         ServerSearchCursor {
-            received_until: Some(second),
+            position,
             ..ServerSearchCursor::default()
         }
     }
@@ -418,7 +428,7 @@ mod tests {
         waiting: &[MessageSummary],
         limit: usize,
         pages: Vec<Asked>,
-    ) -> (Gathered, Vec<i64>) {
+    ) -> (Gathered, Vec<u64>) {
         let pages = RefCell::new(VecDeque::from(pages));
         let asked = RefCell::new(Vec::new());
         let gathered = gather(
@@ -427,7 +437,7 @@ mod tests {
             limit,
             Instant::now() + TIME_LIMIT,
             |cursor| {
-                asked.borrow_mut().push(cursor.received_until.unwrap_or(0));
+                asked.borrow_mut().push(cursor.position);
                 let page = pages.borrow_mut().pop_front().expect("one page too many");
                 async move { Ok(page) }
             },
@@ -437,7 +447,7 @@ mod tests {
         (gathered, asked.into_inner())
     }
 
-    fn page(messages: &[MessageSummary], next: Option<i64>) -> Asked {
+    fn page(messages: &[MessageSummary], next: Option<u64>) -> Asked {
         Asked::Found {
             messages: messages.to_vec(),
             next: next.map(at),
@@ -475,7 +485,8 @@ mod tests {
         assert!(first.has_more());
         assert_eq!(first.progress.waiting, ids(&mail[2..4]));
 
-        // The next answer starts with what waits, and goes on after it.
+        // The next answer starts with what waits, and goes on after it. The
+        // four that the server found can have left its results.
         let (second, asked) = gathered(
             first.progress,
             &mail[2..4],
@@ -483,7 +494,7 @@ mod tests {
             vec![page(&[], Some(104)), page(&[], None)],
         )
         .await;
-        assert_eq!(asked, [78, 104]);
+        assert_eq!(asked, [74, 104]);
         assert_eq!(ids(&second.messages), ids(&mail[2..4]));
         // The rest was hidden, so nothing tells of a next page.
         assert!(!second.has_more() && !second.goes_on());
@@ -518,15 +529,58 @@ mod tests {
         assert_eq!(gathered.progress.waiting, ids(&mail[2..]));
     }
 
+    /// Results can leave a search between two answers, as when the agent reads
+    /// them, and come back, as when it moves them. New mail can come too.
+    #[tokio::test]
+    async fn each_result_comes_once_when_the_results_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = core(directory.path()).await;
+        core.db
+            .write(|conn| {
+                testutil::seed_account(conn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mail = messages_in(&core, vec![1; 7]).await;
+        let mut progress = AccountProgress::default();
+        // What the server matches when each answer is asked for, and what the
+        // answer has. The server gives three at a time, and counts them.
+        for (matches, answer) in [
+            (vec![1, 2, 3, 4, 5, 6], vec![1, 2]),
+            (vec![0, 3, 4, 5, 6], vec![0, 3]),
+            (vec![1, 4, 5, 6], vec![4, 5]),
+            (vec![1, 2, 6], vec![6]),
+        ] {
+            let matches = matches.into_iter().map(|index: usize| mail[index].clone());
+            let matches = matches.collect::<Vec<_>>();
+            let waiting = mail.iter().filter(|m| progress.waiting.contains(&m.id));
+            let waiting = waiting.cloned().collect();
+            let deadline = Instant::now() + TIME_LIMIT;
+            let gathered = gather(progress, waiting, 2, deadline, |cursor| {
+                let rest = matches.iter().skip(cursor.position as usize);
+                let found = rest.take(3).cloned().collect::<Vec<_>>();
+                let next = (found.len() == 3).then_some(cursor.position + 3);
+                async move { Ok(page(&found, next)) }
+            })
+            .await
+            .unwrap();
+            let expected = answer.into_iter().map(|index: usize| mail[index].id);
+            assert_eq!(ids(&gathered.messages), expected.collect::<Vec<_>>());
+            progress = gathered.progress;
+        }
+        assert!(progress.ended && progress.waiting.is_empty());
+    }
+
     #[tokio::test]
     async fn one_call_asks_a_server_a_limited_number_of_times() {
-        let pages = (1..=SERVER_PAGES as i64)
+        let pages = (1..=SERVER_PAGES as u64)
             .map(|index| page(&[], Some(index)))
             .collect();
         let (gathered, asked) = gathered(AccountProgress::default(), &[], 5, pages).await;
         assert_eq!(asked.len(), SERVER_PAGES);
         assert!(gathered.has_more());
-        assert_eq!(gathered.progress.cursor, Some(at(SERVER_PAGES as i64)));
+        assert_eq!(gathered.progress.cursor, Some(at(SERVER_PAGES as u64)));
     }
 
     #[tokio::test(start_paused = true)]
