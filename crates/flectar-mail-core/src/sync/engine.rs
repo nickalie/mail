@@ -600,7 +600,7 @@ mod account_handle_tests {
                 while let Some(PriorityFetchCmd::Attachment { complete, .. }) = body_rx.recv().await
                 {
                     tokio::time::sleep(hour).await;
-                    let _ = complete.send(Ok(b"plan".to_vec()));
+                    let _ = complete.send(Ok(b"plan".to_vec().into()));
                 }
             });
             let mut handle = AccountHandle::for_test_bodies(7, body_tx, worker);
@@ -613,7 +613,7 @@ mod account_handle_tests {
                 // 256 seconds for 16 MiB, and 10 more.
                 assert_eq!(started.elapsed(), Duration::from_secs(266), "{protocol:?}");
             } else {
-                assert_eq!(fetched.unwrap(), b"plan", "{protocol:?}");
+                assert_eq!(fetched.unwrap().bytes, b"plan", "{protocol:?}");
                 assert_eq!(started.elapsed(), hour, "{protocol:?}");
             }
         }
