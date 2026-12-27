@@ -57,19 +57,16 @@ async fn search_from(
     cursor: &ServerSearchCursor,
     limit: usize,
 ) -> Result<ServerHits> {
-    let crate::sync::exchange::Mailbox::Graph(graph) = &f.session.client else {
-        panic!("not a Graph mailbox");
-    };
     let tree = crate::search::parse(query).tree.unwrap();
-    let mut elsewhere = HashSet::new();
+    let mut found = super::super::super::search::Found::new(f.live_since);
     super::super::super::search::search_server(
         &f.ctx,
         &f.config,
-        graph,
+        &f.session.client,
         &tree,
         cursor,
         limit,
-        &mut elsewhere,
+        &mut found,
     )
     .await
 }
@@ -233,6 +230,91 @@ async fn a_search_brings_mail_of_every_folder_once_and_the_sync_knows_it() {
         parameter(&searches[3].path, "$search"),
         Some(format!("\"{words} AND sent<={day}\""))
     );
+}
+
+/// A rule that marks mail as read when its subject has `subject`, and its
+/// text has `body` unless that's empty.
+async fn mark_read(f: &Fixture<MockGraph>, subject: &str, body: &str) {
+    use crate::models::{MailRule, RuleAction, RuleCondition, RuleField, RuleOp};
+    let condition = |field, value: &str| RuleCondition {
+        field,
+        header: String::new(),
+        op: RuleOp::Contains,
+        value: value.into(),
+        negate: false,
+    };
+    let mut conditions = vec![condition(RuleField::Subject, subject)];
+    if !body.is_empty() {
+        conditions.push(condition(RuleField::Body, body));
+    }
+    let rule = MailRule {
+        id: 0,
+        account_id: Some(f.config.id),
+        name: subject.into(),
+        enabled: true,
+        match_all: true,
+        conditions,
+        actions: vec![RuleAction::MarkRead],
+        stop: false,
+    };
+    f.ctx
+        .db
+        .write(move |conn| repo::rules::save(conn, &rule, now_ms()).map(drop))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn new_mail_a_search_meets_before_the_sync_arrives_once() {
+    let new = || {
+        ["plain", "sorted", "waits"]
+            .map(|id| listed(id, "inbox", 0))
+            .to_vec()
+    };
+    let mut results = new();
+    // History, which neither the rules nor a notification are for.
+    results.push(listed("sorted-before", "inbox", 90));
+    let raw = "From: jo@example.com\r\nTo: ana@example.com\r\nSubject: Subject waits\r\n\r\nHello";
+    let mut f = searched(vec![
+        page(None, results),
+        page(None, vec![]),
+        Response::json(json!(raw)),
+        delta(FOLDERS, vec![]),
+        delta(INBOX, new()),
+        delta(TRASH, vec![]),
+        count(3),
+    ])
+    .await;
+    mark_read(&f, "sorted", "").await;
+    mark_read(&f, "waits", "Hello").await;
+    f.events();
+
+    let hits = search_from(&f, "plan", &ServerSearchCursor::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        found(&f, &hits).await,
+        ["plain", "sorted", "waits", "sorted-before"]
+    );
+    let plain = f.message_id("plain").await.unwrap();
+    let thread = f.thread_of(plain).await;
+    assert_eq!(f.announced(), [thread]);
+    let arrived = [
+        kept("Inbox", "Subject plain", false, true),
+        kept("Inbox", "Subject sorted", true, true),
+        kept("Inbox", "Subject sorted-before", false, true),
+        kept("Inbox", "Subject stable", false, true),
+        kept("Inbox", "Subject waits", true, true),
+    ];
+    assert_eq!(f.messages().await, arrived);
+    assert_eq!(f.unfinished().await.len(), 2);
+
+    // The sync comes to the same mail, and leaves it be.
+    f.pass().await;
+    assert!(f.announced().is_empty());
+    assert_eq!(f.messages().await, arrived);
+    assert_eq!(f.unfinished().await.len(), 2);
+    f._server.finish().await;
 }
 
 #[tokio::test]

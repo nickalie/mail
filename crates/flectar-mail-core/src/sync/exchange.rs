@@ -1414,38 +1414,20 @@ async fn apply_page(
                             }
                             Stored::Leaving | Stored::Unwanted => continue,
                         };
-                        // Then rules sort it. What they file away or mark
-                        // read stays silent.
-                        let sorted = match &sorter {
-                            Some(sorter) => sorter.arrived(
+                        if let Some(sorter) = &sorter {
+                            if deliver(
                                 &tx,
-                                imported.message_id,
-                                crate::rules::Arrival {
-                                    headers: item
-                                        .transport_headers
-                                        .as_deref()
-                                        .map(|block| crate::mime::header_fields(block.as_bytes())),
-                                    text: None,
-                                    // The server says whether it has files.
-                                    attachments_known: true,
-                                },
-                            )?,
-                            None => Default::default(),
-                        };
-                        if !sorted.unwanted {
-                            importer.learn_contacts(&tx, &headers, &imported)?;
-                        }
-                        // Mail the server received after this worker
-                        // started, in the Inbox, is new; what a sync catches
-                        // up on isn't.
-                        let arrived = live
-                            && role.as_deref() == Some(roles::INBOX)
-                            && item.received_ms.is_some_and(|at| at >= live_since);
-                        if sorted.waiting {
-                            importer.hold(&tx, &imported, arrived)?;
-                            waiting.push(imported.message_id);
+                                &mut importer,
+                                sorter,
+                                live_since,
+                                item,
+                                &headers,
+                                &imported,
+                            )? {
+                                waiting.push(imported.message_id);
+                            }
                         } else {
-                            importer.announce(&tx, &imported, arrived && !sorted.silent())?;
+                            importer.learn_contacts(&tx, &headers, &imported)?;
                         }
                     }
                     ItemChange::Deleted { id } => {
@@ -1492,13 +1474,7 @@ async fn apply_page(
         })
         .await?;
     publish(ctx, thread_ids, paths).await;
-    if !notified.is_empty() {
-        ctx.bus.emit(CoreEvent::MailNew {
-            account_id,
-            thread_ids: notified,
-        });
-    }
-    fetch_waiting_bodies(ctx, config, client, waiting).await
+    delivered(ctx, config, client, notified, waiting).await
 }
 
 /// What became of a message of the server's that wasn't here.
@@ -1577,6 +1553,66 @@ fn store_new(
         return Ok(Stored::Unwanted);
     }
     Ok(Stored::New(Box::new(headers), imported))
+}
+
+/// Takes in `item`, just stored, as mail that arrives rather than history:
+/// rules sort it, and it's announced if the server received it in the Inbox
+/// after this worker started, at `live_since`. What the worker catches up on
+/// stays silent. Whoever stores new mail, the sync or a search, delivers it.
+/// Returns whether its rules wait for its body, which [`delivered`] fetches
+/// once it's stored.
+fn deliver(
+    tx: &rusqlite::Transaction,
+    importer: &mut Importer,
+    sorter: &crate::rules::Sorter,
+    live_since: i64,
+    item: &crate::exchange::mail::Item,
+    headers: &crate::mime::ParsedHeaders,
+    imported: &crate::sync::ingest::Imported,
+) -> Result<bool> {
+    // What rules file away or mark read stays silent.
+    let sorted = sorter.arrived(
+        tx,
+        imported.message_id,
+        crate::rules::Arrival {
+            headers: item
+                .transport_headers
+                .as_deref()
+                .map(|block| crate::mime::header_fields(block.as_bytes())),
+            text: None,
+            // The server says whether it has files.
+            attachments_known: true,
+        },
+    )?;
+    if !sorted.unwanted {
+        importer.learn_contacts(tx, headers, imported)?;
+    }
+    let arrived = imported.folder_role.as_deref() == Some(roles::INBOX)
+        && item.received_ms.is_some_and(|at| at >= live_since);
+    if sorted.waiting {
+        importer.hold(tx, imported, arrived)?;
+    } else {
+        importer.announce(tx, imported, arrived && !sorted.silent())?;
+    }
+    Ok(sorted.waiting)
+}
+
+/// Ends the delivery of new mail once it's stored: tells of the threads
+/// `notified`, and fetches the bodies that rules wait for.
+async fn delivered(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    client: &Mailbox,
+    notified: Vec<i64>,
+    waiting: Vec<i64>,
+) -> Result<()> {
+    if !notified.is_empty() {
+        ctx.bus.emit(CoreEvent::MailNew {
+            account_id: config.id,
+            thread_ids: notified,
+        });
+    }
+    fetch_waiting_bodies(ctx, config, client, waiting).await
 }
 
 /// Fetches, now, the bodies that new mail's rules wait for (#238). Storing
@@ -1996,7 +2032,7 @@ fn about_the_message(error: &CoreError) -> bool {
 /// client of its own, so they never wait behind a sync.
 async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<PriorityFetchCmd>) {
     let mut client = None;
-    let mut elsewhere = HashSet::new();
+    let mut found = search::Found::new(ingest::live_since(now_ms()));
     while let Some(command) = rx.recv().await {
         match command {
             PriorityFetchCmd::Body(message_id) => {
@@ -2046,21 +2082,8 @@ async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<
                     Some(pause) => Err(pause.reason),
                     None => large_step(async {
                         let connected = body_client(&ctx, &config, &mut client).await?;
-                        // The app doesn't ask it of an Exchange server (see
-                        // `Core::search_server`).
-                        let Mailbox::Graph(graph) = connected else {
-                            return Err(CoreError::Other(
-                                "Flectar Mail doesn't search Exchange servers yet".into(),
-                            ));
-                        };
                         search::search_server(
-                            &ctx,
-                            &config,
-                            graph,
-                            &tree,
-                            &cursor,
-                            limit,
-                            &mut elsewhere,
+                            &ctx, &config, connected, &tree, &cursor, limit, &mut found,
                         )
                         .await
                     })

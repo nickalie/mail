@@ -335,11 +335,14 @@ fn match_clause(
         ) {
             let clause = filter_clause(filter, bind);
             // Microsoft Graph tells no size, so the server's word counts
-            // until the message is downloaded.
+            // until the message is downloaded. Until then, a size here is
+            // only the least it can be (see `fetch_body` in
+            // `sync/exchange.rs`).
             found.push(match filter {
-                Filter::Larger(_) | Filter::Smaller(_) => {
-                    format!("(m.size IS NULL OR {clause})")
-                }
+                Filter::Larger(_) | Filter::Smaller(_) => format!(
+                    "(m.size IS NULL OR (m.ews_id IS NOT NULL AND m.body_state <> 'cached')
+                      OR {clause})"
+                ),
                 _ => clause,
             });
         }

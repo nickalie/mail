@@ -422,6 +422,21 @@ pub struct SyncedFolder {
     pub history_from: Option<i64>,
 }
 
+impl SyncedFolder {
+    /// Whether mail received at `received_ms` that is in the folder on the
+    /// server but not here is still to come as new mail. A finished listing
+    /// has met all that was there from `history_from` on, so the folder's
+    /// next changes bring it. Other mail not here is history.
+    pub fn awaits(&self, received_ms: Option<i64>) -> bool {
+        self.item_state.is_some()
+            && !self.listing
+            && self
+                .history_from
+                .zip(received_ms)
+                .is_none_or(|(from, received)| received >= from)
+    }
+}
+
 /// The account's folders on the server: the Inbox first, then the folders
 /// with a purpose, then the rest by path.
 pub fn synced_folders(conn: &Connection, account_id: i64) -> Result<Vec<SyncedFolder>> {

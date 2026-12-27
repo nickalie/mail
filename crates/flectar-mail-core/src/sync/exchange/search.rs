@@ -2,12 +2,13 @@
 //! What it finds comes with its immutable ID, as in the sync, so the sync
 //! knows it from then on, wherever it moves.
 
-use super::{Stored, graph_folders, graph_known, publish, store_new};
+use super::{Mailbox, Stored, deliver, delivered, graph_folders, graph_known, publish, store_new};
 use crate::db::repo;
 use crate::error::{CoreError, Result};
 use crate::exchange::mail::Item;
 use crate::graph::mail::{Mail, Query};
 use crate::models::{AccountConfig, ServerSearchCursor, roles};
+use crate::rules::Sorter;
 use crate::search::Expr;
 use crate::search::server::{self, Folders, GraphSearch, Listed};
 use crate::sync::engine::{SERVER_SEARCH_PAGES, ServerHits, SyncCtx};
@@ -16,6 +17,23 @@ use std::collections::{HashMap, HashSet};
 
 /// The most messages one `$search` gives, whatever their pages.
 const MOST_FOUND: u64 = 1000;
+
+/// What a worker's searches keep from one to the next.
+pub(super) struct Found {
+    /// The receipt time from which new mail notifies (see [`deliver`]).
+    live_since: i64,
+    /// The folders known not to be among those the user sees.
+    elsewhere: HashSet<String>,
+}
+
+impl Found {
+    pub(super) fn new(live_since: i64) -> Self {
+        Self {
+            live_since,
+            elsewhere: HashSet::new(),
+        }
+    }
+}
 
 /// The purposes of the account's folders by the server's ids of them.
 type Places = HashMap<String, Option<String>>;
@@ -51,17 +69,27 @@ fn wanted(tree: &Expr, item: &Item, role: Option<&str>) -> bool {
 /// Searches the account's mail in Microsoft Graph for `tree` from `cursor`:
 /// the newest `limit` messages it finds that aren't kept here, which are kept
 /// as their headers, and the ones kept here already that it passes. Bodies
-/// come when opened. `elsewhere` has the folders known not to be among those
-/// the user sees.
+/// come when opened.
 pub(super) async fn search_server(
     ctx: &SyncCtx,
     config: &AccountConfig,
-    graph: &Mail,
+    client: &Mailbox,
     tree: &Expr,
     cursor: &ServerSearchCursor,
     limit: usize,
-    elsewhere: &mut HashSet<String>,
+    found: &mut Found,
 ) -> Result<ServerHits> {
+    // The app doesn't ask it of an Exchange server (see
+    // `Core::search_server`).
+    let Mailbox::Graph(graph) = client else {
+        return Err(CoreError::Other(
+            "Flectar Mail doesn't search Exchange servers yet".into(),
+        ));
+    };
+    let Found {
+        live_since,
+        elsewhere,
+    } = found;
     let account_id = config.id;
     let nothing = ServerHits {
         message_ids: Vec::new(),
@@ -220,8 +248,11 @@ pub(super) async fn search_server(
         }
     }
 
-    let thread_ids = store_found(ctx, account_id, missing).await?;
-    publish(ctx, thread_ids, Vec::new()).await;
+    if !missing.is_empty() {
+        let stored = store_found(ctx, account_id, *live_since, missing).await?;
+        publish(ctx, stored.thread_ids, Vec::new()).await;
+        delivered(ctx, config, client, stored.notified, stored.waiting).await?;
+    }
     let message_ids = ctx
         .db
         .read(move |conn| {
@@ -248,54 +279,86 @@ async fn read_folders(ctx: &SyncCtx, account_id: i64, graph: &Mail) -> Result<Pl
     places(ctx, account_id).await
 }
 
-/// Keeps the messages found, as their headers. Found mail notifies of
-/// nothing, and rules leave it as it is. Returns the threads it's in.
-async fn store_found(ctx: &SyncCtx, account_id: i64, found: Vec<Item>) -> Result<Vec<i64>> {
-    if found.is_empty() {
-        return Ok(Vec::new());
-    }
+/// The mail a search stored.
+struct Kept {
+    /// The threads it's in.
+    thread_ids: Vec<i64>,
+    /// Those of them with new mail to tell of.
+    notified: Vec<i64>,
+    /// New mail whose rules wait for its body.
+    waiting: Vec<i64>,
+}
+
+/// Keeps the messages found, as their headers. History notifies of nothing,
+/// and rules leave it as it is. New mail the sync hasn't come to yet is
+/// delivered here, as the sync only delivers mail that isn't here.
+async fn store_found(
+    ctx: &SyncCtx,
+    account_id: i64,
+    live_since: i64,
+    found: Vec<Item>,
+) -> Result<Kept> {
     ctx.db
         .write(move |conn| {
             let tx = conn.transaction()?;
             // The folders as they are now.
             let folders = repo::ews::synced_folders(&tx, account_id)?
                 .into_iter()
-                .map(|folder| (folder.ews_id, (folder.id, folder.role)))
+                .map(|folder| (folder.ews_id.clone(), folder))
                 .collect::<HashMap<_, _>>();
             let mut importer = Importer::new(&tx, account_id)?;
+            let sorter = Sorter::load(&tx, account_id)?;
             let mut adopted = Vec::new();
+            let mut waiting = Vec::new();
             for item in &found {
-                let Some((folder_id, role)) =
-                    item.folder_id.as_ref().and_then(|id| folders.get(id))
-                else {
+                let Some(folder) = item.folder_id.as_ref().and_then(|id| folders.get(id)) else {
                     continue;
                 };
                 // A sync may have brought it meanwhile.
                 if repo::ews::message(&tx, account_id, &item.id)?.is_some() {
                     continue;
                 }
-                let stored = store_new(
+                match store_new(
                     &tx,
                     &mut importer,
                     account_id,
                     &item.id,
                     item,
-                    *folder_id,
-                    role.as_deref(),
-                )?;
-                if let Stored::SentHere(Some(thread_id)) = stored {
-                    repo::threads::recompute(&tx, thread_id)?;
-                    adopted.push(thread_id);
+                    folder.id,
+                    folder.role.as_deref(),
+                )? {
+                    Stored::New(headers, imported) if folder.awaits(item.received_ms) => {
+                        if deliver(
+                            &tx,
+                            &mut importer,
+                            &sorter,
+                            live_since,
+                            item,
+                            &headers,
+                            &imported,
+                        )? {
+                            waiting.push(imported.message_id);
+                        }
+                    }
+                    Stored::SentHere(Some(thread_id)) => {
+                        repo::threads::recompute(&tx, thread_id)?;
+                        adopted.push(thread_id);
+                    }
+                    _ => {}
                 }
             }
-            let (mut thread_ids, _) = importer.finish(&tx)?;
+            let (mut thread_ids, notified) = importer.finish(&tx)?;
             for thread_id in adopted {
                 if !thread_ids.contains(&thread_id) {
                     thread_ids.push(thread_id);
                 }
             }
             tx.commit()?;
-            Ok(thread_ids)
+            Ok(Kept {
+                thread_ids,
+                notified,
+                waiting,
+            })
         })
         .await
 }

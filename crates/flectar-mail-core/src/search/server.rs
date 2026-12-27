@@ -1183,6 +1183,31 @@ mod core_tests {
             threads("larger:5M invoice").await,
             (vec![thread_id], vec![message_id])
         );
+        // A download given up says only the least its size can be. The whole
+        // message then tells.
+        let sized = |size: i64, body: &'static str| {
+            let db = core.db.clone();
+            async move {
+                db.write(move |conn| {
+                    conn.execute(
+                        "UPDATE messages SET ews_id = 'm', size = ?2, body_state = ?3
+                         WHERE id = ?1",
+                        rusqlite::params![message_id, size, body],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        };
+        core.remember_found("larger:30M invoice", &[message_id]);
+        sized(26_214_401, "none").await;
+        assert_eq!(
+            threads("larger:30M invoice").await,
+            (vec![thread_id], vec![message_id])
+        );
+        sized(26_214_401, "cached").await;
+        assert_eq!(threads("larger:30M invoice").await, (vec![], vec![]));
         // Starred is checked here, and it isn't.
         assert_eq!(threads("is:starred invoice").await, (vec![], vec![]));
 
