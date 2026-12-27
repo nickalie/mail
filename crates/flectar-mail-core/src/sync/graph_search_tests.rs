@@ -3,6 +3,9 @@ use super::*;
 use crate::models::ServerSearchCursor;
 use crate::sync::engine::ServerHits;
 
+#[path = "graph_search_flow_tests.rs"]
+mod flow_tests;
+
 const OLD: &str =
     "https://graph.microsoft.com/v1.0/me/mailFolders/old/messages/delta?$deltatoken=old";
 const SECOND: &str = "https://graph.microsoft.com/v1.0/me/messages?$search=opaque&$skiptoken=2";
@@ -30,6 +33,15 @@ fn page(next: Option<&str>, values: Vec<Value>) -> Response {
 /// A mailbox with `stable` in its Inbox, a folder "Old" this device doesn't
 /// download, and Deleted Items, after its first sync.
 async fn searched(replies: Vec<Response>) -> Fixture<MockGraph> {
+    let (dir, ctx) = context();
+    searched_in(dir, ctx, replies).await
+}
+
+async fn searched_in(
+    dir: tempfile::TempDir,
+    ctx: SyncCtx,
+    replies: Vec<Response>,
+) -> Fixture<MockGraph> {
     let mut all = vec![
         delta(
             FOLDERS,
@@ -45,7 +57,7 @@ async fn searched(replies: Vec<Response>) -> Fixture<MockGraph> {
         count(0),
     ];
     all.extend(replies);
-    let mut f = graph_fixture(all).await;
+    let mut f = graph_fixture_in(dir, ctx, all).await;
     f.config.settings.unsynced_folders.insert("Old".into());
     f.pass().await;
     f

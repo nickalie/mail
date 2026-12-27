@@ -19,6 +19,14 @@ const TRASH: &str =
 
 async fn graph_fixture(replies: Vec<Response>) -> Fixture<MockGraph> {
     let (dir, ctx) = context();
+    graph_fixture_in(dir, ctx, replies).await
+}
+
+async fn graph_fixture_in(
+    dir: tempfile::TempDir,
+    ctx: SyncCtx,
+    replies: Vec<Response>,
+) -> Fixture<MockGraph> {
     let config = ctx
         .db
         .write(|conn| {
