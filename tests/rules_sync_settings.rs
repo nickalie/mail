@@ -92,6 +92,8 @@ fn rules_that_sync_show_where_they_are_and_what_changed() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
     let app = AppWindow::new().unwrap();
+    // A question over the editor gives the focus back through this.
+    flectar_mail::form_focus::connect(&app);
     app.global::<MotionSettings>().set_enabled(false);
     app.window().set_size(slint::PhysicalSize::new(1320, 1000));
     app.set_startup_ready(true);
