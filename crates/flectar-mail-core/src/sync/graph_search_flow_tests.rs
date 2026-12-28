@@ -610,3 +610,92 @@ async fn an_agent_search_goes_on_past_a_run_of_results_with_each_message_once() 
         [format!("\"{words}\""), until(124), until(124), until(154),]
     );
 }
+
+/// What an agent does for mail that is only in the Outlook account: it
+/// searches here, searches the server, and reads what that found.
+#[tokio::test]
+async fn an_agent_finds_and_reads_mail_that_is_only_in_the_outlook_account() {
+    let raw = "From: jo@example.com\r\nTo: ana@example.com\r\nSubject: Subject b\r\n\r\nThe plan is in the old folder.";
+    let mut app = app(vec![
+        page(None, vec![listed("b", "old", 300)]),
+        page(None, vec![listed("b", "old", 300)]),
+        Response::json(json!(raw)),
+    ])
+    .await;
+    let old = app.f.folder_id("Old").await;
+    let readable = vec![app.f.folder_id("Inbox").await, old];
+    let here = async || {
+        let page = app
+            .core
+            .search_messages_in_folders("plan".into(), readable.clone(), readable.clone(), None, 20)
+            .await
+            .unwrap();
+        let messages = page.messages.into_iter();
+        messages.map(|message| message.id).collect::<Vec<_>>()
+    };
+    assert!(here().await.is_empty());
+
+    let page = app.agent_search("plan", None, &readable, 10).await;
+    assert_eq!(page.messages.len(), 1);
+    assert!(page.next.is_none());
+    let found = &page.messages[0];
+    assert_eq!(found.subject, "Subject b");
+    assert_eq!(app.core.agent_folder_ids(found.id).await.unwrap(), [old]);
+
+    // The first read starts the download of the text, and a later one has it.
+    let first = app.core.stored_message(found.id).await.unwrap();
+    assert!(first.text_body.is_none());
+    let text = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let read = app.core.stored_message(found.id).await.unwrap();
+            if read.body_state == "cached" {
+                break read.text_body.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the text never came");
+    assert!(text.contains("The plan is in the old folder."), "{text}");
+    // The search of this device finds it from now on.
+    assert_eq!(here().await, [found.id]);
+
+    let requests = app.f._server.finish().await;
+    assert_eq!(requests.last().unwrap().path, "/v1.0/me/messages/b/$value");
+}
+
+#[tokio::test]
+async fn an_outlook_folder_hidden_between_two_pages_stays_out_of_the_next_one() {
+    let results = || {
+        [
+            page(
+                None,
+                vec![
+                    listed("a", "inbox", 200),
+                    listed("b", "old", 300),
+                    listed("c", "inbox", 400),
+                ],
+            ),
+            page(None, vec![listed("c", "inbox", 400)]),
+        ]
+    };
+    let mut app = app(results().into_iter().chain(results()).collect()).await;
+    let inbox = app.f.folder_id("Inbox").await;
+    let old = app.f.folder_id("Old").await;
+    let found = |page: &AgentServerPage| {
+        let messages = page.messages.iter();
+        messages
+            .map(|message| message.subject.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let first = app.agent_search("plan", None, &[inbox, old], 1).await;
+    assert_eq!(found(&first), ["Subject a"]);
+    // The match in Old waits for the next page when the user hides Old.
+    assert!(first.next.is_some());
+    assert!(app.f.message_id("b").await.is_some());
+    let second = app.agent_search("plan", Some(first), &[inbox], 1).await;
+    assert_eq!(found(&second), ["Subject c"]);
+    assert!(second.next.is_none());
+    app.f._server.finish().await;
+}

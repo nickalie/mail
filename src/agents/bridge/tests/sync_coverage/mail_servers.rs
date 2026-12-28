@@ -461,3 +461,270 @@ async fn a_server_search_names_the_accounts_that_it_could_not_search() {
     // The words of the server are not for agents.
     assert!(!found.to_string().contains("QA-7731"), "{found}");
 }
+
+/// Each entry of the activity log for a search of the servers, newest first.
+/// None has the text of a query, whatever became of the call.
+async fn logged_searches(
+    core: &flectar_mail_core::Core,
+    queries: &[&str],
+) -> Vec<(flectar_mail_core::models::AgentOutcome, i64)> {
+    let activity = core.agent_activity(100).await.unwrap();
+    let searches = activity
+        .iter()
+        .filter(|entry| entry.tool == "search_mail_server");
+    searches
+        .map(|entry| {
+            let entry_text = format!("{entry:?}").to_lowercase();
+            for query in queries {
+                assert!(!entry_text.contains(query), "{entry_text}");
+            }
+            (entry.outcome, entry.items)
+        })
+        .collect()
+}
+
+fn message_ids(answer: &Value) -> Vec<i64> {
+    let messages = answer["messages"].as_array().unwrap().iter();
+    messages
+        .map(|message| message["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_list_tells_agents_when_to_search_the_mail_servers() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut host = ConnectedHost::start(profile.path()).await;
+    let tools = host.list_tools().await;
+    let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+    let description = |name: &str| find(name)["description"].as_str().unwrap();
+
+    // The search of this device names the tool for mail that isn't here.
+    assert!(description("search_messages").contains("use search_mail_server"));
+    for words in [
+        "mail that isn't on this device yet",
+        "10 times a minute",
+        "use search_messages first",
+        "not_fully_searched",
+    ] {
+        let told = description("search_mail_server");
+        assert!(told.contains(words), "{words}: {told}");
+    }
+    let tool = find("search_mail_server");
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let schema = &tool["inputSchema"];
+    let mut takes = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect::<Vec<_>>();
+    takes.sort();
+    assert_eq!(takes, ["account_id", "cursor", "limit", "query"]);
+    assert_eq!(schema["required"], json!(["query"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_searches_one_account_and_the_user_hides_it_between_two_pages() {
+    let server = ImapServer::start().await;
+    let minutes = [(1, 420), (2, 410), (3, 400)];
+    server.replace(
+        "INBOX",
+        minutes
+            .map(|(uid, days_old)| ServerMessage::new(uid, "Minutes", days_old, true))
+            .to_vec(),
+    );
+    let profile = tempfile::tempdir().unwrap();
+    let (core, mut host) = app_with(profile.path(), &server, &["reader", "team"]).await;
+    let accounts = core.list_accounts().await.unwrap();
+    let id = |user: &str| {
+        let mut accounts = accounts.iter();
+        accounts
+            .find(|account| account.email.starts_with(user))
+            .unwrap()
+            .id
+    };
+    let (reader, team) = (id("reader"), id("team"));
+    let of = |answer: &Value| {
+        let messages = answer["messages"].as_array().unwrap().iter();
+        messages
+            .map(|message| message["account_id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    // Both accounts have the same mail.
+    let both = search(&mut host, json!({ "query": "minutes", "limit": 2 })).await;
+    let mut searched = of(&both);
+    searched.sort_unstable();
+    assert_eq!(searched, [reader, reader, team, team]);
+
+    // Only the account that the agent names, on each page.
+    let mut one = json!({ "query": "minutes", "limit": 2, "account_id": team });
+    let first = search(&mut host, one.clone()).await;
+    assert_eq!(of(&first), [team, team]);
+    assert_eq!(first["coverage"].as_array().unwrap().len(), 1);
+    assert_eq!(first["coverage"][0]["account_id"], team);
+    one["cursor"] = first["next_cursor"].clone();
+    let second = search(&mut host, one.clone()).await;
+    assert_eq!(of(&second), [team]);
+    assert!(!message_ids(&first).contains(&message_ids(&second)[0]));
+    assert_eq!(second["next_cursor"], Value::Null);
+
+    core.update_agent_access(move |access| access.hidden_accounts = [team].into())
+        .await
+        .unwrap();
+    // The search of both goes on with the other account alone.
+    let rest = search(
+        &mut host,
+        json!({ "query": "minutes", "limit": 2, "cursor": both["next_cursor"] }),
+    )
+    .await;
+    assert_eq!(of(&rest), [reader]);
+    assert!(!message_ids(&both).contains(&message_ids(&rest)[0]));
+    assert_eq!(rest["next_cursor"], Value::Null);
+    assert_eq!(rest["not_fully_searched"], json!([]));
+    assert_eq!(rest["coverage"].as_array().unwrap().len(), 1);
+    assert!(!rest.to_string().contains("team@"), "{rest}");
+    // A cursor from before opens nothing: the account is as one that isn't
+    // there.
+    let hidden = host
+        .call("search_mail_server", one.clone())
+        .await
+        .unwrap_err();
+    one["account_id"] = json!(9999);
+    let missing = host.call("search_mail_server", one).await.unwrap_err();
+    assert_eq!(hidden, missing);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_the_user_hides_between_two_pages_leaves_no_trace() {
+    let server = ImapServer::start().await;
+    for (folder, subject, newest) in [
+        ("INBOX", "Minutes open", 400),
+        ("Archive", "Minutes closed", 405),
+    ] {
+        let messages =
+            (0..3).map(|at| ServerMessage::new(3 - at, subject, newest + i64::from(at) * 10, true));
+        server.replace(folder, messages.collect());
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let (core, mut host) = app_with(profile.path(), &server, &["reader"]).await;
+    let archive = folder_id(&core, host.account_id, "Archive").await;
+
+    let mut page = json!({ "query": "minutes", "limit": 2 });
+    let first = search(&mut host, page.clone()).await;
+    assert_eq!(subjects(&first), ["Minutes open", "Minutes closed"]);
+    page["cursor"] = first["next_cursor"].clone();
+    assert!(page["cursor"].is_string());
+
+    core.update_agent_access(move |access| access.hidden_folders = [archive].into())
+        .await
+        .unwrap();
+    let second = search(&mut host, page).await;
+    assert_eq!(subjects(&second), ["Minutes open", "Minutes open"]);
+    assert_eq!(second["next_cursor"], Value::Null);
+    assert_eq!(second["not_fully_searched"], json!([]));
+    for trace in ["closed", "Archive"] {
+        assert!(!second.to_string().contains(trace), "{second}");
+    }
+    // It is the rest of what a search that starts now finds.
+    let now = search(&mut host, json!({ "query": "minutes" })).await;
+    let mut expected = message_ids(&now);
+    expected.retain(|id| !message_ids(&first).contains(id));
+    assert_eq!(message_ids(&second), expected);
+    assert_eq!(second["coverage"], now["coverage"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_cursor_goes_on_with_its_own_search_until_the_app_quits() {
+    use flectar_mail_core::models::AgentOutcome::{Done, Failed};
+    let server = ImapServer::start().await;
+    let mail = (1..=8).map(|uid| {
+        let subject = if uid % 2 == 0 { "Minutes" } else { "Report" };
+        ServerMessage::new(uid, subject, 500 - i64::from(uid), true)
+    });
+    server.replace("INBOX", mail.collect());
+    let profile = tempfile::tempdir().unwrap();
+    let (core, mut host) = app_with(profile.path(), &server, &["reader"]).await;
+    let page =
+        |query: &str, cursor: &Value| json!({ "query": query, "limit": 2, "cursor": cursor });
+
+    // Two searches at the same time, page by page.
+    let minutes = search(&mut host, page("minutes", &Value::Null)).await;
+    let reports = search(&mut host, page("report", &Value::Null)).await;
+    let (of_minutes, of_reports) = (&minutes["next_cursor"], &reports["next_cursor"]);
+    let more_minutes = search(&mut host, page("minutes", of_minutes)).await;
+    let more_reports = search(&mut host, page("report", of_reports)).await;
+    assert_eq!(subjects(&more_minutes), ["Minutes", "Minutes"]);
+    assert_eq!(subjects(&more_reports), ["Report", "Report"]);
+    // A cursor that was used gives the same messages again.
+    let again = search(&mut host, page("minutes", of_minutes)).await;
+    assert_eq!(message_ids(&again), message_ids(&more_minutes));
+    assert!(
+        message_ids(&minutes)
+            .iter()
+            .all(|id| !message_ids(&again).contains(id))
+    );
+
+    // One changed character, and the cursor of the other search.
+    let mut changed = of_minutes.as_str().unwrap().to_owned();
+    let last = changed.pop().unwrap();
+    changed.push(if last == '0' { '1' } else { '0' });
+    let unknown = host
+        .call("search_mail_server", page("minutes", &json!(changed)))
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.contains("Search again without a cursor"),
+        "{unknown}"
+    );
+    let other = host
+        .call("search_mail_server", page("minutes", of_reports))
+        .await
+        .unwrap_err();
+    assert!(other.contains("from another search"), "{other}");
+
+    // The app starts again. The agent hears what to do, and can do it.
+    let next_run = tempfile::tempdir().unwrap();
+    let mut host = ConnectedHost::connect(Arc::clone(&core), next_run.path()).await;
+    let old = host
+        .call("search_mail_server", page("minutes", of_minutes))
+        .await
+        .unwrap_err();
+    assert_eq!(old, unknown);
+    let anew = search(&mut host, page("minutes", &Value::Null)).await;
+    assert_eq!(message_ids(&anew), message_ids(&minutes));
+
+    assert_eq!(
+        logged_searches(&core, &["minutes", "report"]).await,
+        [
+            (Done, 2),
+            (Failed, 0),
+            (Failed, 0),
+            (Failed, 0),
+            (Done, 2),
+            (Done, 2),
+            (Done, 2),
+            (Done, 2),
+            (Done, 2),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_eleventh_server_search_in_a_minute_tells_the_agent_to_wait() {
+    use flectar_mail_core::models::AgentOutcome::{Done, Failed};
+    let server = ImapServer::start().await;
+    let profile = tempfile::tempdir().unwrap();
+    let (core, mut host) = app_with(profile.path(), &server, &["reader"]).await;
+    let query = json!({ "query": "invoice" });
+    for _ in 0..10 {
+        let found = search(&mut host, query.clone()).await;
+        assert_eq!(subjects(&found), ["Old invoice"]);
+    }
+    let wait = host.call("search_mail_server", query).await.unwrap_err();
+    assert!(wait.contains("10 times a minute"), "{wait}");
+    assert!(wait.contains("Wait a minute, then try again"), "{wait}");
+
+    let logged = logged_searches(&core, &["invoice"]).await;
+    assert_eq!(logged[0], (Failed, 0));
+    assert_eq!(logged[1..], [(Done, 1); 10]);
+}
