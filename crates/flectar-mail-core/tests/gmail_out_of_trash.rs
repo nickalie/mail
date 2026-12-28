@@ -281,6 +281,7 @@ async fn undo_reaches_a_draft_that_a_delete_took(core: &Core, gmail: &Mutex<Gmai
     assert_eq!(labels(gmail, "lunch"), ["INBOX", "UNREAD"]);
     assert_eq!(labels(gmail, "lunch-draft"), ["DRAFT"]);
     let calls = gmail.lock().unwrap().calls.clone();
-    let untrashed = ["untrash thread lunch", "untrash lunch-draft"];
-    assert_eq!(calls, ["modify lunch", untrashed[0], untrashed[1]]);
+    // Undo takes the newest action back first, which is the draft's own.
+    let untrashed = ["untrash lunch-draft", "untrash thread lunch"];
+    assert_eq!(calls, [untrashed[0], "modify lunch", untrashed[1]]);
 }
