@@ -9760,7 +9760,7 @@ mod body_retry_tests {
             &api,
             PriorityFetchCmd::Search {
                 tree,
-                cursor: ServerSearchCursor::default(),
+                cursor: Box::default(),
                 limit: 10,
                 complete: search_tx,
             },

@@ -241,7 +241,8 @@ impl Core {
                 next: None,
             });
         };
-        // The IMAP search looks there only for copies of what it finds.
+        // The IMAP search looks there only for copies of what it finds, and
+        // Microsoft Graph's leaves out what is there.
         cursor.left_out = hidden.iter().map(|folder| folder.id).collect();
 
         let page: ServerSearchPage = self

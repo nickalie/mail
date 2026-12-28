@@ -235,7 +235,7 @@ pub(crate) enum PriorityFetchCmd {
     /// Search the account's server past the mail kept here.
     Search {
         tree: crate::search::Expr,
-        cursor: ServerSearchCursor,
+        cursor: Box<ServerSearchCursor>,
         limit: usize,
         complete: oneshot::Sender<std::result::Result<ServerHits, String>>,
     },
@@ -416,7 +416,7 @@ impl AccountHandle {
             std::time::Duration::from_secs(10),
             self.body_tx.send(PriorityFetchCmd::Search {
                 tree,
-                cursor,
+                cursor: Box::new(cursor),
                 limit,
                 complete: tx,
             }),

@@ -4551,7 +4551,7 @@ async fn a_server_search_stops_when_nobody_waits_for_it() {
         let (complete, answer) = oneshot::channel();
         let search = PriorityFetchCmd::Search {
             tree: crate::search::parse(words).tree.unwrap(),
-            cursor: ServerSearchCursor::default(),
+            cursor: Box::default(),
             limit: 3,
             complete,
         };

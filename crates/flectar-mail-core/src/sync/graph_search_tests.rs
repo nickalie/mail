@@ -71,16 +71,11 @@ async fn search_from(
 ) -> Result<ServerHits> {
     let tree = crate::search::parse(query).tree.unwrap();
     let mut found = super::super::super::search::Found::new(f.live_since);
-    super::super::super::search::search_server(
-        &f.ctx,
-        &f.config,
-        &f.session.client,
-        &tree,
-        cursor,
-        limit,
-        &mut found,
-    )
-    .await
+    let (ctx, config, client) = (&f.ctx, &f.config, &f.session.client);
+    let matches =
+        super::super::super::search::find(ctx, config, client, &tree, cursor, limit, &mut found)
+            .await?;
+    super::super::super::search::keep(ctx, config, client, &found, matches).await
 }
 
 /// The server's ids of the messages of `hits`.
@@ -427,7 +422,7 @@ async fn a_search_waits_when_the_server_asks_and_reports_a_refusal() {
         let (complete, answer) = oneshot::channel();
         tx.send(PriorityFetchCmd::Search {
             tree: crate::search::parse("plan").tree.unwrap(),
-            cursor: ServerSearchCursor::default(),
+            cursor: Box::default(),
             limit: 10,
             complete,
         })

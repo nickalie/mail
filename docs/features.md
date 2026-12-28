@@ -1975,9 +1975,10 @@ only from the accounts and folders it can read, and nothing tells it that a
 server found other mail. On an IMAP account, the search also looks for each
 message it finds in the folders hidden from agents, and leaves out those that
 are in one. The messages an agent finds stay on this device as their headers.
-The answer names the accounts it couldn't search, such as POP3 accounts, mail
-kept only on this device, and accounts that are offline or wait for you to sign
-in. Together agents can search the servers 10 times a minute.
+The answer names the accounts it couldn't search, such as Exchange Server and
+POP3 accounts, mail kept only on this device, and accounts that are offline or
+wait for you to sign in. Together agents can search the servers 10 times a
+minute.
 
 With Save attachments on, an agent can save an attachment of a message it can
 read as a new file on your computer, for example to file invoices. It gives the
