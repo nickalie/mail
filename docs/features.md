@@ -2300,9 +2300,9 @@ or that the server refuses to sync, don't hold the account back, and the answer
 names them. Each answer also gives the date from which the account downloads
 mail, as older mail can be only on the server. A list of a folder gives the
 number of its unread messages that are only on the server, when a sync could
-tell. When mail can be missing, the answer says so in a sentence too. An
-agent's request never starts a sync, and the words of a server's error never
-reach an agent.
+tell and none of them can be in a folder or label hidden from agents. When mail
+can be missing, the answer says so in a sentence too. An agent's request never
+starts a sync, and the words of a server's error never reach an agent.
 
 For mail that isn't on this device, an agent can search the mail servers, as
 **Search on server** does. It gets up to 25 messages of each account at a time,

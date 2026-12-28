@@ -24,6 +24,10 @@ hidden folders on the server. It does not remove a copy that is already on this 
   a server finds only the exact text. The agent gets the message, also while the user hides a folder. To correct it, ask
   for the ID in both forms in `leave_out_copies`.
 
+The field `unread_only_on_server` of `list_messages` has the same limit: `server_only_unread` in `agents/sync.rs` of the core
+crate counts a message in "Work" on the server that also has a copy in "Private". For Gmail and JMAP accounts, the field
+is null while the user hides a folder. For Gmail over IMAP, it is not.
+
 The one folder in the database can also hide a message that an agent can read. An earlier search stored a sent message as
 its copy in All Mail, and then the user hides All Mail from agents. `search_mail_server` finds the message in Sent, but
 `store_headers` keeps it in All Mail. The answer leaves it out and does not tell this. The query `in:sent` loses the same

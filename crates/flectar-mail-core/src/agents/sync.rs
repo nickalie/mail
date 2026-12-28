@@ -128,6 +128,46 @@ impl Core {
             .read(move |conn| agent_sync(conn, account_id, &folder_ids, baseline, now_ms()))
             .await
     }
+
+    /// How many unread messages of `folder_id` are only on the server, for an
+    /// agent that may read the folders `readable`. `None` when no sync could
+    /// tell, or when the number can include mail that the agent may not read.
+    pub async fn agent_server_only_unread(
+        &self,
+        folder_id: i64,
+        readable: Vec<i64>,
+    ) -> Result<Option<i64>> {
+        self.db
+            .read(move |conn| server_only_unread(conn, folder_id, &readable))
+            .await
+    }
+}
+
+/// See [`Core::agent_server_only_unread`]. The number is of the folder alone,
+/// as the list that an agent gets of it: that list of an Archive has no mail
+/// of its folders by date, and the user can hide one of them.
+fn server_only_unread(conn: &Connection, folder_id: i64, readable: &[i64]) -> Result<Option<i64>> {
+    let Some(folder) = repo::folders::get(conn, folder_id)? else {
+        return Ok(None);
+    };
+    let protocol = repo::accounts::protocol(conn, folder.account_id)?;
+    // Gmail and JMAP file a message in more than one folder. The server counts
+    // it in each, and this device does not know the other folders of a message
+    // that is only there. Mail in Spam or Trash is in no other folder, and
+    // Gmail's All Mail has every message, so these two hide nothing here.
+    let counts_hidden_mail = matches!(protocol, Some(MailProtocol::Gmail | MailProtocol::Jmap))
+        && repo::folders::list(conn, Some(folder.account_id))?
+            .iter()
+            .filter(|other| !readable.contains(&other.id))
+            .any(|other| match other.role.as_deref() {
+                Some(roles::SPAM | roles::TRASH) => false,
+                Some(roles::ALL) => protocol != Some(MailProtocol::Gmail),
+                _ => true,
+            });
+    if counts_hidden_mail {
+        return Ok(None);
+    }
+    repo::folders::own_server_only_unseen(conn, folder_id)
 }
 
 fn agent_sync(
@@ -609,6 +649,60 @@ mod tests {
         assert_eq!(state(&conn, &[1]), AgentSyncState::CatchingUp);
         repo::gmail::history_threads_read(&conn, 1, &["thread-1".into()]).unwrap();
         assert_eq!(state(&conn, &[1]), AgentSyncState::UpToDate);
+    }
+
+    /// On Gmail and JMAP a message can also be in a hidden folder, and the
+    /// server does not tell which ones are.
+    #[test]
+    fn unread_mail_on_the_server_is_told_only_without_hidden_mail() {
+        let conn = account();
+        conn.execute_batch(
+            "INSERT INTO folders (id, account_id, path, role) VALUES
+                (3, 1, 'Trash', 'trash'), (4, 1, 'Spam', 'spam'), (5, 1, 'All Mail', 'all');
+             UPDATE folders SET server_only_unseen = 3 WHERE id = 1;",
+        )
+        .unwrap();
+        for (protocol, projects_hidden, all_mail_hidden) in [
+            ("imap", Some(3), Some(3)),
+            ("gmail", None, Some(3)),
+            ("jmap", None, None),
+        ] {
+            conn.execute(
+                "UPDATE accounts SET mail_protocol = ?1,
+                    provider = IIF(?1 = 'gmail', 'gmail', 'generic')",
+                [protocol],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE folders SET jmap_id = IIF(?1 = 'jmap', 'mailbox-' || id, NULL)",
+                [protocol],
+            )
+            .unwrap();
+            let told = |readable: &[i64]| server_only_unread(&conn, 1, readable).unwrap();
+            assert_eq!(told(&[1, 2, 5]), Some(3), "{protocol}");
+            assert_eq!(told(&[1, 5]), projects_hidden, "{protocol}");
+            assert_eq!(told(&[1, 2]), all_mail_hidden, "{protocol}");
+        }
+    }
+
+    /// The list of an Archive that agents get has no mail of these folders.
+    #[test]
+    fn unread_mail_of_an_archive_leaves_out_its_folders_by_date() {
+        let conn = account();
+        conn.execute_batch(
+            "UPDATE accounts SET settings_json = json_set(settings_json, '$.archivedByDate', 1);
+             INSERT INTO folders (id, account_id, path, role, parent_id, server_only_unseen)
+             VALUES (3, 1, 'Archive', 'archive', NULL, 2), (4, 1, 'Archive/2024', NULL, 3, 5);",
+        )
+        .unwrap();
+        // The app shows them as one.
+        assert_eq!(
+            repo::folders::server_only_unseen(&conn, &[3]).unwrap(),
+            Some(7)
+        );
+        for readable in [[1, 2, 3].as_slice(), &[1, 2, 3, 4]] {
+            assert_eq!(server_only_unread(&conn, 3, readable).unwrap(), Some(2));
+        }
     }
 
     #[test]

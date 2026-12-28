@@ -1233,18 +1233,9 @@ fn changes_server_only(
     id: i64,
     update: impl FnOnce() -> rusqlite::Result<usize>,
 ) -> Result<bool> {
-    let read = || {
-        conn.query_row(
-            "SELECT server_only_unseen FROM folders WHERE id = ?1",
-            params![id],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()
-        .map(Option::flatten)
-    };
-    let before = read()?;
+    let before = own_server_only_unseen(conn, id)?;
     update()?;
-    Ok(read()? != before)
+    Ok(own_server_only_unseen(conn, id)? != before)
 }
 
 /// The folder's unread messages that are only on the server: the server's
@@ -1283,18 +1274,23 @@ pub fn server_only_unseen(conn: &Connection, ids: &[i64]) -> Result<Option<i64>>
             ids.extend(archived(conn, archive.account_id)?);
         }
     }
-    let mut stmt = conn.prepare_cached("SELECT server_only_unseen FROM folders WHERE id = ?1")?;
     let mut total = None;
     for id in ids {
-        if let Some(count) = stmt
-            .query_row(params![id], |row| row.get::<_, Option<i64>>(0))
-            .optional()?
-            .flatten()
-        {
+        if let Some(count) = own_server_only_unseen(conn, id)? {
             total = Some(total.unwrap_or(0) + count);
         }
     }
     Ok(total)
+}
+
+/// As [`server_only_unseen`], of folder `id` alone: an Archive comes without
+/// its folders by date.
+pub fn own_server_only_unseen(conn: &Connection, id: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached("SELECT server_only_unseen FROM folders WHERE id = ?1")?
+        .query_row(params![id], |row| row.get(0))
+        .optional()?
+        .flatten())
 }
 
 /// Records that the user moved mail into a folder at `at` (ms).

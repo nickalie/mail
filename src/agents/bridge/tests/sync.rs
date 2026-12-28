@@ -353,3 +353,36 @@ async fn agents_get_no_sync_state_of_what_they_cannot_read() {
         .unwrap_err();
     assert!(refused.contains("isn't available to agents"), "{refused}");
 }
+
+/// On IMAP a message is in one folder, so the number for the Inbox has no mail
+/// of a hidden folder. A Gmail message can also have a hidden label.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_get_no_unread_count_that_can_include_hidden_mail() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut host = ConnectedHost::start(profile.path()).await;
+    let db = store(profile.path());
+    let (inbox, projects) = add_folders(&mut host, &db).await;
+    let list = json!({ "folder_id": inbox });
+    host.core
+        .update_agent_access(move |access| access.hidden_folders = vec![projects])
+        .await
+        .unwrap();
+    let listed = host.call("list_messages", list.clone()).await.unwrap();
+    assert_eq!(listed["sync"][0]["unread_only_on_server"], 2);
+
+    run(
+        &db,
+        "UPDATE accounts SET provider = 'gmail', mail_protocol = 'gmail'".into(),
+    )
+    .await;
+    let listed = host.call("list_messages", list.clone()).await.unwrap();
+    assert_eq!(listed["sync"][0]["unread_only_on_server"], Value::Null);
+    let text = listed["text"].as_str().unwrap();
+    assert!(!text.contains("only on the mail server"), "{text}");
+    host.core
+        .update_agent_access(|access| access.hidden_folders.clear())
+        .await
+        .unwrap();
+    let listed = host.call("list_messages", list).await.unwrap();
+    assert_eq!(listed["sync"][0]["unread_only_on_server"], 2);
+}

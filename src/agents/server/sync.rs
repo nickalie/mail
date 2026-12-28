@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 pub(super) struct SyncReport {
     accounts: Vec<AgentSync>,
     /// For an answer about one folder: its id, and how many of its unread
-    /// messages are only on the server, when a sync could tell.
+    /// messages are only on the server, when a sync could tell and none of
+    /// them can be hidden from agents.
     folder: Option<(i64, Option<i64>)>,
 }
 
@@ -63,7 +64,9 @@ impl SyncReport {
         folder_id: i64,
     ) -> Result<Self, Failure> {
         let mut report = Self::read(core, scope, None, Some(folder_id), &[folder_id]).await?;
-        let only_on_server = core.server_only_unread(vec![folder_id]).await?;
+        let only_on_server = core
+            .agent_server_only_unread(folder_id, scope.readable())
+            .await?;
         report.folder = Some((folder_id, only_on_server));
         Ok(report)
     }
