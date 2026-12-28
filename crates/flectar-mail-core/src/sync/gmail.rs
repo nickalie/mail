@@ -3118,16 +3118,8 @@ struct HydratedBody {
 /// don't say which message a part belongs to, so such a message is read the
 /// way mail of every other kind of account is, and its files come from the
 /// original kept here.
-async fn hydrate(
-    ctx: &SyncCtx,
-    config: &AccountConfig,
-    api: &GmailApi,
-    resource: &Value,
-) -> Result<HydratedBody> {
-    hydrate_at(ctx, config, api, GMAIL_API, resource).await
-}
-
-/// [`hydrate`] with the mailbox API at `base`.
+///
+/// The mailbox API is at `base`.
 async fn hydrate_at(
     ctx: &SyncCtx,
     config: &AccountConfig,
@@ -3650,12 +3642,23 @@ async fn hydrate_thread(
     api: &GmailApi,
     provider_thread_id: &str,
 ) -> Result<Vec<i64>> {
+    hydrate_thread_at(ctx, config, api, GMAIL_API, provider_thread_id).await
+}
+
+/// [`hydrate_thread`] with the mailbox API at `base`.
+async fn hydrate_thread_at(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    api: &GmailApi,
+    base: &str,
+    provider_thread_id: &str,
+) -> Result<Vec<i64>> {
     // No upload of a draft of the thread gives it a new Gmail message until
     // the thread as Gmail lists it now is stored (see
     // `GmailApi::sharing_threads`). A send still can: see
     // docs/backlog/gmail-send-races-thread-read.md.
     let threads = api.threads.lock().await;
-    let mut thread = api.thread(provider_thread_id, true).await?;
+    let mut thread = api.thread_at(base, provider_thread_id, true).await?;
     let resources = thread
         .get_mut("messages")
         .and_then(Value::as_array_mut)
@@ -3681,7 +3684,7 @@ async fn hydrate_thread(
     drop(threads);
     for resource in resources {
         let provider_message_id = required_string(&resource, "id")?.to_owned();
-        let body = hydrate(ctx, config, api, &resource).await?;
+        let body = hydrate_at(ctx, config, api, base, &resource).await?;
         for thread_id in store_hydrated_body(ctx, config, provider_message_id, body).await? {
             if !touched.contains(&thread_id) {
                 touched.push(thread_id);
@@ -8346,14 +8349,7 @@ mod search_tests {
                 }
                 PriorityFetchCmd::Body(message_id) => {
                     read_bodies(ctx, config.id, vec![message_id], |thread_id| async move {
-                        let thread = api.thread_at(base, &thread_id, true).await?;
-                        let mut touched = Vec::new();
-                        for resource in thread["messages"].as_array().unwrap() {
-                            let id = required_string(resource, "id")?.to_owned();
-                            let body = hydrate_at(ctx, config, api, base, resource).await?;
-                            touched.extend(store_hydrated_body(ctx, config, id, body).await?);
-                        }
-                        Ok(touched)
+                        hydrate_thread_at(ctx, config, api, base, &thread_id).await
                     })
                     .await;
                 }
