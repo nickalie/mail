@@ -2273,35 +2273,47 @@ stays off until you turn it on. The agent's app starts `flectar-mail mcp`, which
 Flectar Mail while it runs, so mail still syncs in one place.
 
 Agents can list your accounts, folders and labels, list and search messages,
-read messages and conversations as plain text, search contacts, list
-calendar events and list your mail rules, and nothing more unless you allow it. You choose which
-accounts they can read, mail imported to this device among them, and for each
-account which folders. Spam and Trash stay out until you add them, since junk
-mail is where hostile instructions are most likely to hide. A message stays
+search the mail servers, read messages and conversations as plain text, search
+contacts, list calendar events and list your mail rules, and nothing more
+unless you allow it. You choose which accounts they can read, mail imported to
+this device among them, and for each account which folders. Spam and Trash stay
+out until you add them, since junk mail is where hostile instructions are most
+likely to hide. A message stays
 out when any folder or label it's in is hidden from agents, even if it's also
 in one they can read, such as Gmail's All Mail. Encrypted messages are
 withheld, and passwords, sign-in tokens and keys never reach an agent.
 
-Agents read only the mail that Flectar Mail stored, so each list of accounts,
-list of messages and search also tells them how far sync got for each account
-it covers: up to date, catching up, not synced on this device, needs sign-in,
-offline, or waiting because the server asked Flectar Mail to wait. An account
-is up to date only after a complete sync of its Inbox since Flectar Mail
-started and since you last changed its mail history setting, edited its server
-or turned on sync for one of its folders. That sync must have started in the
-last 15 minutes, or in the last two of the account's intervals between checks
-if that is longer, so an account isn't up to date right after your computer
-slept. An account that checks only when you ask keeps its state, and the answer
-always says when it last synced. Each other folder in the list must also have
-the mail of the mail history setting. New mail in these folders can come a
-little later than in the Inbox. Folders that this device leaves out, or that
-the server refuses to sync, don't hold the account back, and the answer names
-them. Each answer also gives the date from which the account downloads mail,
-as older mail can be only on the server. A list of a folder gives the number
-of its unread messages that are only on the server, when a sync could tell.
-When mail can be missing, the answer says so in a sentence too. An agent's
-request never starts a sync, and the words of a server's error never reach an
-agent.
+Lists and searches give agents only the mail that Flectar Mail stored, so each
+list of accounts, list of messages and search also tells them how far sync got
+for each account it covers: up to date, catching up, not synced on this device,
+needs sign-in, offline, or waiting because the server asked Flectar Mail to
+wait. An account is up to date only after a complete sync of its Inbox since
+Flectar Mail started and since you last changed its mail history setting,
+edited its server or turned on sync for one of its folders. That sync must have
+started in the last 15 minutes, or in the last two of the account's intervals
+between checks if that is longer, so an account isn't up to date right after
+your computer slept. An account that checks only when you ask keeps its state,
+and the answer always says when it last synced. Each other folder in the list
+must also have the mail of the mail history setting. New mail in these folders
+can come a little later than in the Inbox. Folders that this device leaves out,
+or that the server refuses to sync, don't hold the account back, and the answer
+names them. Each answer also gives the date from which the account downloads
+mail, as older mail can be only on the server. A list of a folder gives the
+number of its unread messages that are only on the server, when a sync could
+tell. When mail can be missing, the answer says so in a sentence too. An
+agent's request never starts a sync, and the words of a server's error never
+reach an agent.
+
+For mail that isn't on this device, an agent can search the mail servers, as
+**Search on server** does. It gets up to 25 messages of each account at a time,
+only from the accounts and folders it can read, and nothing tells it that a
+server found other mail. On an IMAP account, the search also looks for each
+message it finds in the folders hidden from agents, and leaves out those that
+are in one. The messages an agent finds stay on this device as their headers.
+The answer names the accounts it couldn't search, such as Exchange Server and
+POP3 accounts, mail kept only on this device, and accounts that are offline or
+wait for you to sign in. Together agents can search the servers 10 times a
+minute.
 
 With Save attachments on, an agent can save an attachment of a message it can
 read as a new file on your computer, for example to file invoices. It gives the

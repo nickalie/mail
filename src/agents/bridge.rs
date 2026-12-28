@@ -144,6 +144,7 @@ async fn forward(data_dir: &std::path::Path, request: &Request) -> Response {
 
 #[cfg(test)]
 mod tests {
+    mod imap_server;
     mod sync;
 
     use super::*;

@@ -49,6 +49,7 @@ use crate::sync::engine::{
     BodyFetch, FolderChecks, PauseEnd, PriorityFetchCmd, SyncCmd, SyncCtx, caught_up,
     check_interval, current_settings, note_limit, record_content_failure_details,
     reserve_background_body_bytes, set_state, set_state_error, wait_for_turn, wait_out_pause,
+    while_awaited,
 };
 use crate::sync::ingest::{self, Delivery, Importer};
 use crate::sync::{pacing, progress};
@@ -3010,17 +3011,27 @@ async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<
                 tree,
                 cursor,
                 limit,
-                complete,
+                mut complete,
             } => {
                 let result = match ctx.pace.account(config.id).paused() {
                     // The server asked to wait.
                     Some(pause) => Err(pause.reason),
                     None => large_step(async {
-                        let connected = body_client(&ctx, &config, &mut client).await?;
-                        search::search_server(
-                            &ctx, &config, connected, &tree, &cursor, limit, &mut found,
-                        )
-                        .await
+                        let find = async {
+                            let connected = body_client(&ctx, &config, &mut client).await?;
+                            let matches = search::find(
+                                &ctx, &config, connected, &tree, &cursor, limit, &mut found,
+                            )
+                            .await?;
+                            Ok::<_, CoreError>((connected, matches))
+                        };
+                        let Some(matches) = while_awaited(&mut complete, find).await else {
+                            return Ok(None);
+                        };
+                        let (connected, matches) = matches?;
+                        search::keep(&ctx, &config, connected, &found, matches)
+                            .await
+                            .map(Some)
                     })
                     .await
                     .map_err(|error| {
@@ -3029,7 +3040,9 @@ async fn body_actor(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<
                         error.to_string()
                     }),
                 };
-                let _ = complete.send(result);
+                if let Some(result) = result.transpose() {
+                    let _ = complete.send(result);
+                }
             }
         }
     }

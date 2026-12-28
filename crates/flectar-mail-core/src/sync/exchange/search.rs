@@ -38,8 +38,22 @@ impl Found {
     }
 }
 
-/// The purposes of the account's folders by the server's ids of them.
-type Places = HashMap<String, Option<String>>;
+/// What a search found, until [`keep`] stores what isn't kept here.
+pub(super) struct Matches {
+    /// The server's ids of them all, in its order.
+    ids: Vec<String>,
+    /// Those not kept here.
+    missing: Vec<Item>,
+    next: Option<ServerSearchCursor>,
+}
+
+struct Known {
+    id: i64,
+    role: Option<String>,
+}
+
+/// The account's folders by the server's ids of them.
+type Places = HashMap<String, Known>;
 
 async fn places(ctx: &SyncCtx, account_id: i64) -> Result<Places> {
     let folders = ctx
@@ -48,7 +62,13 @@ async fn places(ctx: &SyncCtx, account_id: i64) -> Result<Places> {
         .await?;
     Ok(folders
         .into_iter()
-        .map(|folder| (folder.ews_id, folder.role))
+        .map(|folder| {
+            let place = Known {
+                id: folder.id,
+                role: folder.role,
+            };
+            (folder.ews_id, place)
+        })
         .collect())
 }
 
@@ -74,10 +94,10 @@ pub(super) fn wanted(tree: &Expr, item: &Item, role: Option<&str>) -> bool {
 }
 
 /// Searches the account's mail in Microsoft Graph for `tree` from `cursor`:
-/// the newest `limit` messages it finds that aren't kept here, which are kept
-/// as their headers, and the ones kept here already that it passes. Bodies
-/// come when opened.
-pub(super) async fn search_server(
+/// the newest `limit` messages it finds that aren't kept here, and the ones
+/// kept here already that it passes. Mail in the folders that `cursor` leaves
+/// out is passed over. It stores no mail, so it can stop at any time.
+pub(super) async fn find(
     ctx: &SyncCtx,
     config: &AccountConfig,
     client: &Mailbox,
@@ -85,7 +105,7 @@ pub(super) async fn search_server(
     cursor: &ServerSearchCursor,
     limit: usize,
     found: &mut Found,
-) -> Result<ServerHits> {
+) -> Result<Matches> {
     // The app doesn't ask it of an Exchange server (see
     // `Core::search_server`).
     let Mailbox::Graph(graph) = client else {
@@ -93,13 +113,11 @@ pub(super) async fn search_server(
             "Flectar Mail doesn't search Exchange servers yet".into(),
         ));
     };
-    let Found {
-        live_since,
-        elsewhere,
-    } = found;
+    let elsewhere = &mut found.elsewhere;
     let account_id = config.id;
-    let nothing = ServerHits {
-        message_ids: Vec::new(),
+    let nothing = Matches {
+        ids: Vec::new(),
+        missing: Vec::new(),
         next: None,
     };
     let request = server::graph(tree);
@@ -112,13 +130,14 @@ pub(super) async fn search_server(
     if refreshed {
         places = read_folders(ctx, account_id, graph).await?;
     }
+    let left_out = |place: &Known| cursor.left_out.contains(&place.id);
     let folder = match server::search_folders(tree) {
         Folders::Roles(named) => {
             // A message is in one folder.
             let role = named[0];
             let placed = places
                 .iter()
-                .find(|(_, place)| place.as_deref() == Some(role));
+                .find(|(_, place)| place.role.as_deref() == Some(role) && !left_out(place));
             match placed {
                 Some((id, _)) if named.iter().all(|other| *other == role) => Some(id.clone()),
                 _ => return Ok(nothing),
@@ -181,7 +200,9 @@ pub(super) async fn search_server(
                 item.folder_id
                     .as_ref()
                     .and_then(|id| places.get(id))
-                    .is_some_and(|role| wanted(tree, item, role.as_deref()))
+                    .is_some_and(|place| {
+                        !left_out(place) && wanted(tree, item, place.role.as_deref())
+                    })
             })
             .collect::<Vec<_>>();
         let matching_ids = matching
@@ -255,8 +276,27 @@ pub(super) async fn search_server(
         }
     }
 
+    Ok(Matches {
+        ids,
+        missing,
+        next: more.then_some(at),
+    })
+}
+
+/// Keeps what [`find`] found: new messages as their headers, whose bodies
+/// come when opened. New mail among them arrives with this, so it has to run
+/// to its end: the sync leaves mail that is here already as it is.
+pub(super) async fn keep(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    client: &Mailbox,
+    found: &Found,
+    matches: Matches,
+) -> Result<ServerHits> {
+    let Matches { ids, missing, next } = matches;
+    let account_id = config.id;
     if !missing.is_empty() {
-        let stored = store_found(ctx, account_id, *live_since, missing).await?;
+        let stored = store_found(ctx, account_id, found.live_since, missing).await?;
         publish(ctx, stored.thread_ids, Vec::new()).await;
         delivered(
             ctx,
@@ -280,10 +320,7 @@ pub(super) async fn search_server(
             Ok(message_ids)
         })
         .await?;
-    Ok(ServerHits {
-        message_ids,
-        next: more.then_some(at),
-    })
+    Ok(ServerHits { message_ids, next })
 }
 
 /// Brings the account's folders up to date with the server's, as a sync pass
