@@ -151,31 +151,25 @@ fn server_only_unread(conn: &Connection, folder_id: i64, readable: &[i64]) -> Re
         return Ok(None);
     };
     let protocol = repo::accounts::protocol(conn, folder.account_id)?;
-    // Gmail and JMAP file a message in more than one folder. The server counts
-    // it in each, and this device does not know the other folders of a message
-    // that is only there.
-    if matches!(protocol, Some(MailProtocol::Gmail | MailProtocol::Jmap)) {
-        let gmail = protocol == Some(MailProtocol::Gmail);
-        for other in repo::folders::list(conn, Some(folder.account_id))? {
-            if readable.contains(&other.id) {
-                continue;
-            }
-            let can_share_mail = match other.role.as_deref() {
-                // Gmail has a number for the Inbox only. Mail in Spam or Trash
-                // is not in the Inbox, and All Mail has every message.
-                Some(roles::SPAM | roles::TRASH | roles::ALL) if gmail => false,
-                // JMAP can keep such mail in other folders too. Agents do not
-                // read these two by default, so the number stays while neither
-                // has unread mail that is only on the server.
-                Some(roles::SPAM | roles::TRASH) => {
-                    repo::folders::own_server_only_unseen(conn, other.id)? != Some(0)
-                }
-                _ => true,
-            };
-            if can_share_mail {
-                return Ok(None);
-            }
-        }
+    // Whether a message of `folder` can also be in `other`. This device does not
+    // know the other folders of a message that is only on the server.
+    let can_share_mail = |other: &repo::folders::Folder| match protocol {
+        // Gmail has a number for the Inbox only. Mail in Spam or Trash is not in
+        // the Inbox, and All Mail has every message.
+        Some(MailProtocol::Gmail) => !matches!(
+            other.role.as_deref(),
+            Some(roles::SPAM | roles::TRASH | roles::ALL)
+        ),
+        // A message can be in any folders, also in Spam and Trash. Agents do not
+        // read those two by default, and then they get no number.
+        Some(MailProtocol::Jmap) => true,
+        _ => false,
+    };
+    if repo::folders::list(conn, Some(folder.account_id))?
+        .iter()
+        .any(|other| !readable.contains(&other.id) && can_share_mail(other))
+    {
+        return Ok(None);
     }
     repo::folders::own_server_only_unseen(conn, folder_id)
 }
@@ -672,7 +666,7 @@ mod tests {
              UPDATE folders SET server_only_unseen = 3 WHERE id = 1;",
         )
         .unwrap();
-        for (protocol, projects_hidden, all_mail_hidden) in [
+        for (protocol, projects_hidden, others_hidden) in [
             ("imap", Some(3), Some(3)),
             ("gmail", None, Some(3)),
             ("jmap", None, None),
@@ -688,22 +682,11 @@ mod tests {
                 [protocol],
             )
             .unwrap();
-            // Spam and Trash have no unread mail that is only on the server.
-            conn.execute_batch("UPDATE folders SET server_only_unseen = 0 WHERE id IN (3, 4)")
-                .unwrap();
             let told = |readable: &[i64]| server_only_unread(&conn, 1, readable).unwrap();
-            assert_eq!(told(&[1, 2, 5]), Some(3), "{protocol}");
-            assert_eq!(told(&[1, 5]), projects_hidden, "{protocol}");
-            assert_eq!(told(&[1, 2]), all_mail_hidden, "{protocol}");
-            // One of them has such mail, or no sync could tell.
-            let trash_can_share = (protocol != "jmap").then_some(3);
-            for in_trash in ["1", "NULL"] {
-                conn.execute_batch(&format!(
-                    "UPDATE folders SET server_only_unseen = {in_trash} WHERE id = 3"
-                ))
-                .unwrap();
-                assert_eq!(told(&[1, 2, 5]), trash_can_share, "{protocol}: {in_trash}");
-                assert_eq!(told(&[1, 2, 3, 4, 5]), Some(3), "{protocol}: {in_trash}");
+            assert_eq!(told(&[1, 2, 3, 4, 5]), Some(3), "{protocol}");
+            assert_eq!(told(&[1, 3, 4, 5]), projects_hidden, "{protocol}");
+            for readable in [[1, 2, 4, 5], [1, 2, 3, 5], [1, 2, 3, 4]] {
+                assert_eq!(told(&readable), others_hidden, "{protocol}: {readable:?}");
             }
         }
     }
