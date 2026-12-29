@@ -369,23 +369,19 @@ fn a_click_on_a_winmail_dat_starts_no_app() {
 
     click(&app, "winmail.dat");
     assert!(ui.get_opening().is_empty(), "it goes to no other app");
-    assert!(ui.get_busy(), "the app reads it");
-    events.turn_until(&runtime, || {
-        // The app asks for this through the proxy for the whole process, which
-        // the test loop does not give.
-        ui.invoke_deliver();
-        !ui.get_busy()
-    });
+    // The app reads it, and the file inside it takes its place.
+    let inside = || {
+        runtime
+            .block_on(core.file_core().db.read(|conn| {
+                let mut files =
+                    conn.prepare("SELECT filename FROM attachments WHERE parent_id = 1")?;
+                let names = files.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(names.collect::<Result<Vec<_>, _>>()?)
+            }))
+            .unwrap()
+    };
+    events.turn_until(&runtime, || !inside().is_empty());
+    assert_eq!(inside(), ["notes.txt"]);
     assert!(!ui.get_open(), "nothing is left to show or save");
-    let inside = runtime
-        .block_on(core.file_core().db.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT filename FROM attachments WHERE parent_id = 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )?)
-        }))
-        .unwrap();
-    assert_eq!(inside, "notes.txt");
     assert!(calls().is_empty());
 }
