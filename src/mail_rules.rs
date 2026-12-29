@@ -263,7 +263,11 @@ pub(super) fn core_ready(runtime: &tokio::runtime::Handle, core: Arc<Core>) {
     runtime.spawn(async move {
         loop {
             match events.recv().await {
-                Ok(CoreEvent::MailRulesChanged | CoreEvent::ServerRulesChanged { .. })
+                Ok(
+                    CoreEvent::MailRulesChanged
+                    | CoreEvent::ServerRulesChanged { .. }
+                    | CoreEvent::OldMailKept { .. },
+                )
                 | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let _ = slint::invoke_from_event_loop(refresh);
                 }
@@ -378,15 +382,30 @@ impl Controller {
                     core.rule_sync_view().await?,
                     core.rule_sync_log(SYNC_LOG_SHOWN).await?,
                     core.rules_sync_switches().await?,
+                    core.keeps_old_mail().await?,
                 ))
             },
             |app, result| {
-                let Ok((rules, (accounts, folders, labels), servers, syncs, log, switches)) =
-                    result
+                let Ok((
+                    rules,
+                    (accounts, folders, labels),
+                    servers,
+                    syncs,
+                    log,
+                    switches,
+                    keeping,
+                )) = result
                 else {
                     return;
                 };
                 show_switches(&app, &switches);
+                let keeping = accounts
+                    .iter()
+                    .filter(|account| keeping.contains(&account.id))
+                    .map(|account| account.email.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                app.global::<MailRules>().set_keeps_old_mail(keeping.into());
                 with_controller(|controller| {
                     let email = |id: Option<i64>| {
                         id.and_then(|id| accounts.iter().find(|account| account.id == id))
@@ -1255,12 +1274,17 @@ impl Controller {
         let (trash, junk) = (days(trash), days(junk));
         self.spawn(
             async move { core.set_folder_cleanup(trash, junk).await },
-            |app, result| match result {
-                Ok(()) => app.set_sync_status(UiMessage::plain("Cleanup preference saved.")),
-                Err(error) => app.set_sync_status(UiMessage::detail(
-                    "Could not save the cleanup preference: {}",
-                    error,
-                )),
+            |app, result| {
+                match result {
+                    Ok(()) => app.set_sync_status(UiMessage::plain("Cleanup preference saved.")),
+                    Err(error) => app.set_sync_status(UiMessage::detail(
+                        "Could not save the cleanup preference: {}",
+                        error,
+                    )),
+                }
+                // The choices bring back the line on accounts that keep old
+                // mail, which may have changed since.
+                refresh();
             },
         );
     }

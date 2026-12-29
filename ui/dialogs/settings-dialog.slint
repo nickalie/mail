@@ -3,6 +3,7 @@ import { AccountMailPreferences, AccountMailSection } from "../components/accoun
 import { Tabs } from "../components/tabs.slint";
 import { CompanyDirectory } from "../company-directory.slint";
 import { LargeFilesCard } from "../link-services.slint";
+import { CalendarSubscriptionSettings } from "../calendar-subscriptions.slint";
 import { TranslationPage } from "../translation.slint";
 import { Ai, AiPage } from "../ai.slint";
 import { NetworkPage } from "../network.slint";
@@ -55,6 +56,7 @@ import { Shortcuts } from "../shortcuts.slint";
 import { ShortcutEditor } from "shortcut-editor.slint";
 import { LinkTracking } from "../link-tracking.slint";
 import { QuickReply } from "../quick-reply.slint";
+import { SendAndArchive } from "../send-and-archive.slint";
 import { ReaderWindows } from "../reader-ui.slint";
 import { TabsUi } from "../components/workspace-navigation.slint";
 import { AccountProfilePicker, ProfileColorChoice, ProfileMemberChoice, ProfilePalette } from "../components/profile-controls.slint";
@@ -656,6 +658,7 @@ export component SettingsDialog inherits Rectangle {
     // The font and size new messages start in.
     in-out property <string> compose_font: "default";
     in-out property <bool> compose_in_window: false;
+    in-out property <bool> compose_markdown: false;
     // Where new mail starts: the account the mail view shows, then each
     // account that sends (#571).
     in property <[string]> new_mail_account_choices;
@@ -677,6 +680,7 @@ export component SettingsDialog inherits Rectangle {
     in-out property <bool> remote-images-enabled: false;
     in-out property <bool> keep_running_on_close: false;
     in-out property <bool> show_tray_icon: false;
+    in-out property <bool> hide_dock_icon: false;
     in-out property <bool> start_in_background: false;
     // The Flatpak waits for the desktop to allow running in the background.
     in property <bool> background_busy: false;
@@ -841,6 +845,7 @@ export component SettingsDialog inherits Rectangle {
     callback save_undo_send(int);
     callback save_compose_text_style(string, string);
     callback save_compose_in_window(bool);
+    callback save_compose_markdown(bool);
     callback save_new_mail_account(int);
     callback save_mark_read(string);
     callback save_message_view(string);
@@ -850,6 +855,7 @@ export component SettingsDialog inherits Rectangle {
     callback clear_contact_suggestions() -> bool;
     callback set_keep_running_on_close(bool);
     callback set_show_tray_icon(bool);
+    callback set_hide_dock_icon(bool);
     callback quit_app();
     callback set_start_in_background(bool);
     callback set_launch_at_login(bool);
@@ -1281,12 +1287,15 @@ export component SettingsDialog inherits Rectangle {
                 + (root.compact ? " " + @tr("Swipe left") + " " + @tr("Swipe right")
                     + " " + @tr("swipe gesture actions archive trash delete read unread star move snooze spam") : "")
             : card == 6 ? @tr("Calendar") + " " + @tr("Add invitations to my calendar")
+                + " " + @tr("Calendar subscriptions") + " " + @tr("subscribe calendar address webcal ics public holidays")
             : card == 7 ? @tr("Remote images") + " " + @tr("Load images from all senders")
                 + " " + @tr("allowed senders domains exceptions tracking pixels")
             : card == 8 ? @tr("Links") + " " + @tr("Remove tracking from links") + " " + @tr("links tracking utm clicks")
             : card == 9 ? @tr("Send new messages from") + " " + @tr("Font") + " " + @tr("Text size")
                 + (InstalledFonts.offered ? " " + @tr("Installed font") : "")
                 + (WindowChrome.available ? " " + @tr("Write in a new window") + " " + @tr("Reply under the open message") : "")
+                + " " + @tr("Send and archive")
+                + " " + @tr("Format Markdown as you type")
                 + (root.spelling_available ? " " + @tr("Check spelling") + " " + @tr("spelling spell check dictionary misspelled words") : "")
                 + " " + @tr("writing default text style font typeface text size")
                 + " " + @tr("send new messages from account sender address")
@@ -1300,6 +1309,7 @@ export component SettingsDialog inherits Rectangle {
                 : @tr("System integration")
                     + (root.tray_supported ? " " + root.tray-icon-title : "")
                     + " " + @tr("Keep running in the background") + " " + @tr("Quit Flectar Mail")
+                    + (WindowChrome.platform == "macos" ? " " + @tr("Hide Dock icon in the background") : "")
                     + (root.launch_at_login_available ? " " + @tr("Start automatically") + " " + @tr("Start in the background") : "")
                     + (DefaultEmailApp.status != "" ? " " + @tr("Default email app") : "")
                     + " " + @tr("system integration tray icon notification area close window minimized start automatically default email app mailto links"))
@@ -1379,7 +1389,7 @@ export component SettingsDialog inherits Rectangle {
             : section == "Rules"
             ? @tr("rules filters sort incoming new mail automatically move folder label mark read star archive trash spam junk conditions actions sync gmail outlook")
             : section == "Translation"
-            ? @tr("translation translate languages foreign deepl microsoft azure libretranslate ai model ollama lm studio always never")
+            ? @tr("translation translate languages foreign deepl google microsoft azure libretranslate ai model ollama lm studio always never")
             : section == "AI"
             ? @tr("ai artificial intelligence assistant model server ollama lm studio openai summary summarize replies writing proofread prompts")
             : section == "Notifications"
@@ -2659,6 +2669,15 @@ export component SettingsDialog inherits Rectangle {
                                                 InvitationSettings.choose(index == 0 ? "everyone" : index == 2 ? "answered" : "known");
                                             }
                                         }
+                                        Rectangle { height: SettingsMetrics.row-line-width; background: root.border-subtle; }
+                                        CalendarSubscriptionSettings {
+                                            compact: root.compact;
+                                            remove(subscription) => {
+                                                root.remove-calendar-id = subscription.id;
+                                                root.remove-calendar-name = subscription.name != "" ? subscription.name : @tr("Calendar");
+                                                root.remove-calendar-confirmation = true;
+                                            }
+                                        }
                                     }
                                 }
 
@@ -2824,6 +2843,32 @@ export component SettingsDialog inherits Rectangle {
                                                 QuickReply.set-offered(checked);
                                             }
                                         }
+                                        Rectangle { height: SettingsMetrics.row-line-width; background: root.border-subtle; }
+                                        SettingsSwitchRow {
+                                            compact: root.compact;
+                                            title: @tr("Send and archive");
+                                            description: @tr("In replies and forwards, shows a button next to Send that also archives the conversation.");
+                                            checked: SendAndArchive.offered;
+                                            title-color: root.body-text;
+                                            description-color: root.faint-text;
+                                            toggled(checked) => {
+                                                SendAndArchive.offered = checked;
+                                                SendAndArchive.set-offered(checked);
+                                            }
+                                        }
+                                        Rectangle { height: SettingsMetrics.row-line-width; background: root.border-subtle; }
+                                        SettingsSwitchRow {
+                                            compact: root.compact;
+                                            title: @tr("Format Markdown as you type");
+                                            description: @tr("Turns marks such as **bold**, # Heading and [text](link) into formatting while you write.");
+                                            checked: root.compose_markdown;
+                                            title-color: root.body-text;
+                                            description-color: root.faint-text;
+                                            toggled(checked) => {
+                                                root.compose_markdown = checked;
+                                                root.save_compose_markdown(checked);
+                                            }
+                                        }
                                         if root.spelling_available : Rectangle { height: SettingsMetrics.row-line-width; background: root.border-subtle; }
                                         if root.spelling_available : SettingsSwitchRow {
                                             compact: root.compact;
@@ -2982,6 +3027,20 @@ export component SettingsDialog inherits Rectangle {
                                             title-color: root.body-text;
                                             description-color: root.faint-text;
                                             toggled(checked) => { root.set_keep_running_on_close(checked); }
+                                        }
+                                        if WindowChrome.platform == "macos" : VerticalLayout {
+                                            spacing: 7px;
+                                            Rectangle { height: SettingsMetrics.row-line-width; background: root.border-subtle; }
+                                            SettingsSwitchRow {
+                                                compact: root.compact;
+                                                title: @tr("Hide Dock icon in the background");
+                                                description: @tr("Removes Flectar Mail from the Dock and app switcher while its windows are closed. Requires the menu bar icon.");
+                                                checked <=> root.hide_dock_icon;
+                                                enabled: root.show_tray_icon && (root.keep_running_on_close || (root.launch_at_login && root.start_in_background)) && !root.background_busy;
+                                                title-color: root.body-text;
+                                                description-color: root.faint-text;
+                                                toggled(checked) => { root.set_hide_dock_icon(checked); }
+                                            }
                                         }
                                         if root.launch_at_login_available : VerticalLayout {
                                             spacing: 7px;
@@ -3492,7 +3551,6 @@ export component SettingsDialog inherits Rectangle {
                             SettingsPageTitle { label: @tr("Translation"); title-color: root.title-color; }
                             TranslationPage {
                                 compact: root.compact;
-                                shown: root.settings_tab == "Translation";
                                 surface: root.surface;
                                 border-subtle: root.border-subtle;
                                 heading: root.heading;
@@ -3919,6 +3977,13 @@ export component SettingsDialog inherits Rectangle {
                                 height: max(root.compact ? 52px : 34px, self.preferred-height);
                                 text: @tr("Flectar Mail empties them while it's open, counting from when mail went into each folder. Gmail and Outlook.com empty both after 30 days themselves.");
                                 color: root.secondary-text;
+                                font-size: TypeScale.secondary;
+                                wrap: word-wrap;
+                            }
+                            if MailRules.keeps-old-mail != "" && (MailRules.trash-days > 0 || MailRules.junk-days > 0) : Text {
+                                height: self.preferred-height;
+                                text: @tr("Old mail stays in Trash and Junk of {}: the mail server can't delete single messages.", MailRules.keeps-old-mail);
+                                color: root.body-text;
                                 font-size: TypeScale.secondary;
                                 wrap: word-wrap;
                             }
@@ -5175,7 +5240,7 @@ export component SettingsDialog inherits Rectangle {
                                 vertical-stretch: 0;
                                 transfer-card := SettingsCard { title: @tr("Transfer account setup"); description: @tr("Import accounts and mail from Thunderbird, K-9 Mail, mail files, or a backup, or export one connected account and your preferences." | "Import accounts and mail from Thunderbird, K-9 Mail, mail files, or a backup, or export {n} connected accounts and your preferences." % root.connected_accounts.length); surface: root.surface; card-border-color: root.border-subtle; heading: root.heading; secondary-text: root.faint-text; }
                                 Image { x: 20px; y: transfer-note.y + (transfer-note.height - self.height) / 2; width: LayoutMetrics.icon-size; height: LayoutMetrics.icon-size; source: Icons.check-circle; colorize: root.accent; image-fit: contain; accessible-role: none; }
-                                transfer-note := Text { x: 48px; y: transfer-card.content-y + 14px; width: root.compact ? parent.width - 68px : parent.width - 88px - transfer-buttons.width; height: max(42px, self.preferred-height); text: @tr("Passwords and OAuth tokens stay in the system keyring. A restored device asks you to sign in securely."); color: root.secondary-text; font-size: TypeScale.caption; wrap: word-wrap; vertical-alignment: center; }
+                                transfer-note := Text { x: 48px; y: transfer-card.content-y + 14px; width: root.compact ? parent.width - 68px : parent.width - 88px - transfer-buttons.width; height: max(42px, self.preferred-height); text: @tr("The backup is unencrypted and includes signatures, sender addresses and email templates. Passwords and OAuth tokens stay in the system keyring."); color: root.secondary-text; font-size: TypeScale.caption; wrap: word-wrap; vertical-alignment: center; }
                                 // Unpadded, so the buttons line up with the other cards'.
                                 transfer-buttons := HorizontalLayout {
                                     x: root.compact ? 20px : parent.width - self.width - 20px;
@@ -5404,7 +5469,7 @@ export component SettingsDialog inherits Rectangle {
                             // Each action's row opens the editor for its keys. The
                             // order is the one `src/shortcuts.rs` lists them in.
                             ShortcutSection { vertical-stretch: 0; title: @tr("Mail"); surface: TabStripMetrics.layered ? TabStripMetrics.content : root.surface; card-border-color: root.border-subtle; heading: root.heading;
-                                for action in ["compose", "reply", "reply-all", "reply-list", "forward", "edit-as-new", "message-source", "undo",
+                                for action in ["compose", "reply", "reply-all", "reply-list", "forward", "edit-as-new", "message-source", "undo", "send-and-archive",
                                     "check-mail", "check-all-mail", "search", "toggle-read", "mark-read", "mark-unread", "toggle-star",
                                     "archive", "move-to", "copy-to", "spam", "trash"] : ShortcutRow {
                                     action: action;
@@ -5434,8 +5499,8 @@ export component SettingsDialog inherits Rectangle {
                             }
                             ShortcutSection { vertical-stretch: 0; title: @tr("Navigation"); surface: TabStripMetrics.layered ? TabStripMetrics.content : root.surface; card-border-color: root.border-subtle; heading: root.heading;
                                 for action in ReaderWindows.available
-                                    ? ["previous-message", "next-message", "open-message", "open-message-in-window", "select-message", "switch-pane"]
-                                    : ["previous-message", "next-message", "open-message", "select-message", "switch-pane"] : ShortcutRow {
+                                    ? ["previous-message", "next-message", "open-message", "open-message-in-window", "select-message", "switch-pane", "switch-pane-back"]
+                                    : ["previous-message", "next-message", "open-message", "select-message", "switch-pane", "switch-pane-back"] : ShortcutRow {
                                     action: action;
                                     compact: root.compact;
                                     title-color: root.body-text;
@@ -7010,8 +7075,9 @@ export component SettingsDialog inherits Rectangle {
                 confirmed => { CalendarsUi.submit-step(root.calendars-id, ""); }
             }
             if CalendarsUi.step == "color" : CalendarColorDialog {
+                compact: root.compact;
                 name: CalendarsUi.step-name;
-                color-index <=> CalendarsUi.step-color;
+                chosen-color <=> CalendarsUi.step-color;
                 error: CalendarsUi.step-error;
                 busy: CalendarsUi.busy;
                 cancel => { CalendarsUi.step = ""; }

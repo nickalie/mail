@@ -34,11 +34,13 @@ mod body_prefetch;
 mod browser;
 pub use browser::ExternalUrlOpener;
 mod calendar;
+mod calendar_colors;
 mod calendar_editor;
 mod calendar_editor_times;
 mod calendar_files;
 mod calendar_form;
 mod calendar_layout;
+mod calendar_subscriptions;
 mod calendars;
 mod certificate_trust;
 #[cfg(test)]
@@ -69,7 +71,9 @@ mod event_from_message;
 mod event_reminder_choice;
 mod exchange_setup;
 pub mod favicon;
+mod favorite_folders;
 mod file_kinds;
+mod filed;
 mod files_controller;
 #[cfg(all(linux_desktop, feature = "flatpak"))]
 mod flatpak_secrets;
@@ -93,6 +97,7 @@ mod launch_code;
 mod link_cleaning;
 mod link_services;
 mod link_warning;
+mod list_columns;
 mod look;
 mod mail;
 #[cfg(test)]
@@ -117,6 +122,7 @@ mod menu_titles;
 mod message_appearance;
 mod message_files;
 mod message_source;
+mod model_rows;
 mod motion;
 mod move_picker;
 mod network;
@@ -175,6 +181,7 @@ mod reader_window;
 mod reader_window_tests;
 mod recipient_chips;
 mod recipient_field;
+mod refused_recipients;
 mod remote;
 mod remote_images;
 mod renderer;
@@ -208,9 +215,11 @@ mod signature_pictures;
 pub mod spelling;
 pub use composer::{drag_files_hovered, files_drop_failed, files_dropped};
 pub use mailto_links::{Shared, open_external_links, open_shared};
+pub use oauth_browser::sign_in_cut_off;
 pub use spelling::{SpellingHost, SpellingSession};
 mod sidebar_drag;
 mod sidebar_model;
+mod sidebar_navigation;
 mod sidebar_state;
 mod sidebar_views;
 #[cfg(desktop)]
@@ -278,6 +287,7 @@ use favicon::{
     FaviconImage, FaviconImages, FaviconLoader, ProfileAvatarImages, ProfileAvatarLoader,
     physical_pixel_side,
 };
+use filed::Filed;
 use flectar_mail_core::config::Paths;
 use flectar_mail_core::models::{
     Account, AccountConfig, AddPasswordAccountArgs, CalendarConnection, CardDavConnection,
@@ -301,6 +311,7 @@ use mail_groups::{
 use mail_render_projection::*;
 use mail_scope::{Scope, StandardMailbox, accounts_to_check, spans_accounts};
 use mail_view_model::*;
+use model_rows::{reconcile_model_rows, reconcile_model_rows_by};
 use reader_host::{PerReader, ReaderHost, ReaderKey, ReaderRef};
 use renderer::{GpuEmailRenderer, RenderedEmail};
 use renderer_input_controller::{
@@ -326,7 +337,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::error::TryRecvError;
-use ui_dispatch::{UiSender, UiWake, bounded_ui_channel, recv_within};
+use ui_dispatch::{UiReceiver, UiSender, UiWake, bounded_ui_channel, recv_within};
 use ui_message::{AppWindowMessages, UiMessage, translated};
 use window_controller::{
     create_and_register_window_lifecycle, register_window_preference_callbacks,
@@ -422,118 +433,6 @@ fn insert_bounded_favicon_result_with_limits(
 
 fn paged_visible_count(page: usize, total: usize) -> usize {
     page.saturating_mul(PAGE_SIZE).min(total)
-}
-
-/// Reconcile a retained Slint model by stable row id.
-///
-/// Keeping the same `VecModel` lets `ListView` retain its virtualization and
-/// scroll anchor. The common pagination path is one batched tail insertion;
-/// live updates near the top use granular insert/remove notifications so the
-/// row currently under the pointer does not move on screen.
-fn reconcile_model_rows<T>(model: &VecModel<T>, rows: Vec<T>, key: impl Fn(&T) -> i32)
-where
-    T: Clone + PartialEq + 'static,
-{
-    reconcile_model_rows_by(model, rows, key, PartialEq::eq);
-}
-
-fn reconcile_model_rows_by<T: Clone + 'static, K: Eq + std::hash::Hash>(
-    model: &VecModel<T>,
-    rows: Vec<T>,
-    key: impl Fn(&T) -> K,
-    same: impl Fn(&T, &T) -> bool,
-) {
-    let current_len = model.row_count();
-
-    if rows.is_empty() {
-        if current_len != 0 {
-            model.clear();
-        }
-        return;
-    }
-    if current_len == 0 {
-        model.extend(rows);
-        return;
-    }
-
-    // Most refreshes keep the same row IDs. Inspect one old row at a time so
-    // their strings/images are not all cloned into a second retained vector.
-    let common_len = current_len.min(rows.len());
-    let mut changed = Vec::new();
-    let mut shared_prefix = 0;
-    for (index, row) in rows.iter().take(common_len).enumerate() {
-        let old = model.row_data(index).expect("index is within row_count");
-        if key(&old) != key(row) {
-            break;
-        }
-        if !same(&old, row) {
-            changed.push(index);
-        }
-        shared_prefix += 1;
-    }
-    if shared_prefix == common_len {
-        for index in changed {
-            model.set_row_data(index, rows[index].clone());
-        }
-        if rows.len() > current_len {
-            model.extend(rows[current_len..].iter().cloned());
-        } else {
-            for index in (rows.len()..current_len).rev() {
-                model.remove(index);
-            }
-        }
-        return;
-    }
-
-    // Only row identities are needed for reordering. Keeping whole rows here
-    // would deep-clone every retained string and selected body until refresh
-    // completes.
-    let mut current_keys = model.iter().map(|row| key(&row)).collect::<Vec<_>>();
-    // Unrelated result sets should reset in one notification. Related sets
-    // (new mail inserted, a thread removed, or rows reordered) are edited by
-    // id so Slint can keep the visible delegate anchored.
-    let current_ids = current_keys.iter().collect::<HashSet<_>>();
-    let overlap = rows
-        .iter()
-        .filter(|row| current_ids.contains(&key(row)))
-        .count();
-    if overlap.saturating_mul(2) < current_keys.len().min(rows.len()) {
-        model.set_vec(rows);
-        return;
-    }
-
-    let mut index = 0;
-    while index < rows.len() {
-        if index >= current_keys.len() {
-            model.extend(rows[index..].iter().cloned());
-            break;
-        }
-        if current_keys[index] == key(&rows[index]) {
-            let old = model.row_data(index).expect("index is within row_count");
-            if !same(&old, &rows[index]) {
-                model.set_row_data(index, rows[index].clone());
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(relative) = current_keys[index + 1..]
-            .iter()
-            .position(|old_key| *old_key == key(&rows[index]))
-        {
-            let found = index + 1 + relative;
-            for _ in index..found {
-                current_keys.remove(index);
-                model.remove(index);
-            }
-        } else {
-            current_keys.insert(index, key(&rows[index]));
-            model.insert(index, rows[index].clone());
-        }
-    }
-    while current_keys.len() > rows.len() {
-        current_keys.pop();
-        model.remove(current_keys.len());
-    }
 }
 
 #[derive(Clone)]
@@ -860,6 +759,8 @@ struct InboxState {
     folder_refusals: HashMap<i64, String>,
     /// The searches the sidebar keeps, with their unread mail.
     saved_searches: Vec<mail::SavedSearchEntry>,
+    /// The folders and labels kept at the top of the sidebar, in their order.
+    favorites: Vec<flectar_mail_core::models::Favorite>,
     /// The search of the servers for the list's search.
     server_search: server_search::ServerSearch,
     mail_work: Option<mail_work::MailWork>,
@@ -972,6 +873,9 @@ struct MailDragPayload {
     copies: bool,
     /// Whether it is all drafts, asked once it is held over Drafts.
     drafts: std::cell::OnceCell<bool>,
+    /// Where the mail of `items` is already, asked once it is held over a
+    /// mailbox.
+    filed: std::cell::OnceCell<Filed>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1018,7 +922,33 @@ fn dragged_mail(state: &InboxState, message_id: i32, account_id: i32) -> MailDra
         past_loaded,
         copies: !leaves,
         drafts: std::cell::OnceCell::new(),
+        filed: std::cell::OnceCell::new(),
     }
+}
+
+/// The mail of the dragged rows, each with the folder of its account that the
+/// list shows.
+fn dragged_rows(state: &InboxState, payload: &MailDragPayload) -> Vec<(MailTarget, Option<i64>)> {
+    let listed_in = state.listed_in();
+    payload
+        .items
+        .iter()
+        .filter_map(|item| {
+            let message = state
+                .messages
+                .iter()
+                .find(|message| message.id == item.message_id)?;
+            let folder = listed_folder(state, message.account_id, listed_in);
+            Some((MailTarget::of(message)?, folder))
+        })
+        .collect()
+}
+
+/// Finds out where the dragged mail is already, once for the drag.
+fn find_dragged(state: &InboxState, runtime: &tokio::runtime::Handle, payload: &MailDragPayload) {
+    payload
+        .filed
+        .get_or_init(|| Filed::read(state.core.as_ref(), runtime, dragged_rows(state, payload)));
 }
 
 /// Whether the dragged mail may go to the mailbox `target`: into Drafts, only
@@ -1046,18 +976,7 @@ fn may_enter(
         let mail = if payload.past_loaded {
             whole_list::filed_mail(state)
         } else {
-            payload
-                .items
-                .iter()
-                .filter_map(|item| {
-                    let message = state
-                        .messages
-                        .iter()
-                        .find(|message| message.id == item.message_id)?;
-                    let folder = listed_folder(state, message.account_id, state.scope);
-                    Some((MailTarget::of(message)?, folder))
-                })
-                .collect()
+            dragged_rows(state, payload)
         };
         state
             .core
@@ -1184,9 +1103,9 @@ fn takes_mail(state: &InboxState, id: i64) -> bool {
 }
 
 /// The folder of account `account_id` that the list `from` shows. Lists drawn
-/// from several folders, such as a label's, show none.
-fn listed_folder(state: &InboxState, account_id: i64, from: Scope) -> Option<i64> {
-    let mailbox = match from {
+/// from several folders, such as a label's or a search's, show none.
+fn listed_folder(state: &InboxState, account_id: i64, from: Option<Scope>) -> Option<i64> {
+    let mailbox = match from? {
         Scope::Folder(id) => return Some(id),
         Scope::Unified(mailbox) | Scope::Account { mailbox, .. } => mailbox,
         Scope::Important | Scope::Other => StandardMailbox::Inbox,
@@ -1216,7 +1135,7 @@ fn resolve_single_mail_drop<'a>(
     let (target, destination) = resolve_mail_move(
         state,
         message,
-        state.scope,
+        state.listed_in(),
         target_scope,
         target_account_id,
         target_folder_id,
@@ -1241,10 +1160,11 @@ fn draft_stays(message: &MailMessage, target_scope: Scope, target_account_id: i3
     unsent && to_archive_or_spam || (unsent || message.is_draft()) && to_other_account
 }
 
-/// The moves of some mail, each with whether it is of a draft that stays (see
-/// [`draft_stays`]). Those are left out as the others go. When there are no
-/// others, and `more` says that none are elsewhere, that is an error.
-fn without_drafts_that_stay<T>(
+/// The moves of some mail, each with whether it stays: a draft (see
+/// [`draft_stays`]), or mail that is there already (see [`Filed`]). Those are
+/// left out as the others go. When there are no others, and `more` says that
+/// none are elsewhere, that is an error.
+fn without_mail_that_stays<T>(
     moves: impl Iterator<Item = (bool, Result<T, String>)>,
     more: bool,
 ) -> Result<Vec<T>, String> {
@@ -1263,18 +1183,24 @@ fn without_drafts_that_stay<T>(
 }
 
 /// Where moving the mail of `message`, which `from` shows, to the target
-/// takes it.
+/// takes it. A search of every folder is no `from`.
 fn resolve_mail_move(
     state: &InboxState,
     message: &MailMessage,
-    from: Scope,
+    from: Option<Scope>,
     target_scope: Scope,
     target_account_id: i32,
     target_folder_id: i32,
 ) -> Result<(MailTarget, MailDropDestination), String> {
     let target =
         MailTarget::of(message).ok_or_else(|| "message thread is unavailable".to_owned())?;
-    if from == target_scope {
+    // A folder of the user's own can have the name of a standard mailbox, so
+    // the name of the list doesn't say which one it is.
+    let listed_as = match from {
+        Some(Scope::Unified(mailbox) | Scope::Account { mailbox, .. }) => Some(mailbox),
+        _ => None,
+    };
+    if from == Some(target_scope) {
         return Err("message is already in this destination".to_owned());
     }
     if draft_stays(message, target_scope, target_account_id) {
@@ -1314,13 +1240,13 @@ fn resolve_mail_move(
         Scope::Unified(StandardMailbox::Starred) if !message.starred => {
             MailDropDestination::Action("star")
         }
-        Scope::Unified(StandardMailbox::Inbox) if message.folder == "Spam" => {
+        Scope::Unified(StandardMailbox::Inbox) if listed_as == Some(StandardMailbox::Spam) => {
             MailDropDestination::Action("not_spam")
         }
-        Scope::Unified(StandardMailbox::Inbox) if message.folder == "Archive" => {
+        Scope::Unified(StandardMailbox::Inbox) if listed_as == Some(StandardMailbox::Archive) => {
             MailDropDestination::Action("unarchive")
         }
-        Scope::Unified(StandardMailbox::Inbox) if message.folder != "Inbox" => {
+        Scope::Unified(StandardMailbox::Inbox) if listed_as != Some(StandardMailbox::Inbox) => {
             match standard_mailbox_folder(state, message.account_id, StandardMailbox::Inbox) {
                 Some(id) => folder(id),
                 // Mail of a shared mailbox that shows no Inbox stays as the
@@ -1339,7 +1265,7 @@ fn resolve_mail_move(
         }
         Scope::Unified(
             mailbox @ (StandardMailbox::Archive | StandardMailbox::Spam | StandardMailbox::Trash),
-        ) if message.folder != mailbox.label() => {
+        ) if listed_as != Some(mailbox) => {
             let action = match mailbox {
                 StandardMailbox::Archive => "archive",
                 StandardMailbox::Spam => "spam",
@@ -1415,17 +1341,17 @@ fn resolve_mail_move(
             }
             // Folders are told apart by scope: another folder can have the
             // name of the one shown.
-            if from.shows_mail_in(target_scope) {
+            if from.is_some_and(|from| from.shows_mail_in(target_scope)) {
                 return Err("message is already in this destination".to_owned());
             }
             match standard {
                 Some(StandardMailbox::Starred) if !message.starred => {
                     MailDropDestination::Action("star")
                 }
-                Some(StandardMailbox::Inbox) if message.folder == "Spam" => {
+                Some(StandardMailbox::Inbox) if listed_as == Some(StandardMailbox::Spam) => {
                     MailDropDestination::Action("not_spam")
                 }
-                Some(StandardMailbox::Inbox) if message.folder == "Archive" => {
+                Some(StandardMailbox::Inbox) if listed_as == Some(StandardMailbox::Archive) => {
                     MailDropDestination::Action("unarchive")
                 }
                 Some(StandardMailbox::Archive) => folder(target.folder_id),
@@ -1487,13 +1413,14 @@ fn may_go(
     }
 }
 
-/// What a drop does with mail of account `account_id`: it goes to
-/// `destination`. Where none of the dragged mail may leave its folder
+/// What a drop does with mail of account `account_id`, which `from` shows: it
+/// goes to `destination`. Where none of the dragged mail may leave its folder
 /// (`copies`), a copy goes where other mail would move. Only the folders of
 /// JMAP accounts keep mail so, and their mail can be in several.
 fn drop_operation(
     state: &InboxState,
     account_id: i64,
+    from: Option<Scope>,
     destination: MailDropDestination,
     copies: bool,
 ) -> mail_work::Operation {
@@ -1521,10 +1448,7 @@ fn drop_operation(
         _ => None,
     };
     match copy {
-        Some((folder_id, other_account)) => mail_work::Operation::Copy {
-            folder_id,
-            other_account,
-        },
+        Some(there) => move_picker::copy_into(state, account_id, from, there),
         None => mail_work::Operation::Drop(destination),
     }
 }
@@ -1545,9 +1469,24 @@ fn resolve_mail_drop(
     // Of a selection that reaches past the loaded rows, other mail may go.
     let mut any_goes = payload.past_loaded;
     let moves = payload.items.iter().map(|item| {
-        let stays = state.messages.iter().any(|message| {
-            message.id == item.message_id && draft_stays(message, target_scope, target_account_id)
+        let row = state
+            .messages
+            .iter()
+            .find(|message| message.id == item.message_id);
+        let there = row.and_then(MailTarget::of).is_some_and(|mail| {
+            let filed = payload.filed.get();
+            filed.is_some_and(|filed| {
+                filed.holds(state, mail, target_scope, i64::from(target_folder_id))
+            })
         });
+        if there {
+            return (
+                true,
+                Err("message is already in this destination".to_owned()),
+            );
+        }
+        let stays =
+            row.is_some_and(|message| draft_stays(message, target_scope, target_account_id));
         let found = resolve_single_mail_drop(
             state,
             item,
@@ -1557,13 +1496,19 @@ fn resolve_mail_drop(
         );
         let operation = found.map(|(message, target, destination)| {
             let account_id = message.account_id;
-            let operation = drop_operation(state, account_id, destination, payload.copies);
+            let operation = drop_operation(
+                state,
+                account_id,
+                state.listed_in(),
+                destination,
+                payload.copies,
+            );
             any_goes |= may_go(state, account_id, message.rights, &operation);
             (item.message_id, target, operation)
         });
         (stays, operation)
     });
-    let operations = without_drafts_that_stay(moves, payload.past_loaded)?;
+    let operations = without_mail_that_stays(moves, payload.past_loaded)?;
     if any_goes {
         Ok(operations)
     } else {
@@ -1572,16 +1517,16 @@ fn resolve_mail_drop(
 }
 
 /// Move the mail of `rows`, which `from` shows, to the mailbox chosen in a
-/// reader's or the list's move picker.
+/// reader's or the list's move picker. What of it is there already, as
+/// `filed` says, stays as it is.
 fn perform_mail_move(
     state: &Rc<RefCell<InboxState>>,
     rows: &[MailMessage],
-    from: Scope,
-    target_scope: Scope,
-    target_account_id: i32,
-    target_folder_id: i32,
+    from: Option<Scope>,
+    filed: &Filed,
+    (target_scope, target_account_id, target_folder_id): (Scope, i32, i32),
 ) -> Result<(), String> {
-    let (core, operations) = {
+    let (core, operations, there) = {
         let state = state.borrow();
         if !state.using_core {
             return Err("mail account is not ready".to_owned());
@@ -1591,6 +1536,15 @@ fn perform_mail_move(
             .clone()
             .ok_or_else(|| "mail core is unavailable".to_owned())?;
         let moves = rows.iter().map(|row| {
+            let there = MailTarget::of(row).is_some_and(|mail| {
+                filed.holds(&state, mail, target_scope, i64::from(target_folder_id))
+            });
+            if there {
+                return (
+                    true,
+                    Err("message is already in this destination".to_owned()),
+                );
+            }
             let found = resolve_mail_move(
                 &state,
                 row,
@@ -1605,10 +1559,16 @@ fn perform_mail_move(
             let stays = draft_stays(row, target_scope, target_account_id);
             (stays, operation)
         });
-        let operations = without_drafts_that_stay(moves, false)?;
-        (core, operations)
+        let operations = without_mail_that_stays(moves, false)?;
+        let there = filed.held(
+            &state,
+            rows.iter(),
+            target_scope,
+            i64::from(target_folder_id),
+        );
+        (core, operations, there)
     };
-    mail_work::enqueue(state, core, operations)
+    mail_work::enqueue_beside(state, core, operations, there)
 }
 
 fn perform_mail_drop(
@@ -1620,7 +1580,7 @@ fn perform_mail_drop(
     target_account_id: i32,
     target_folder_id: i32,
 ) -> Result<(), String> {
-    let (core, operations) = {
+    let (core, operations, there) = {
         let state = state.borrow();
         let operations = resolve_mail_drop(
             &state,
@@ -1629,16 +1589,25 @@ fn perform_mail_drop(
             target_account_id,
             target_folder_id,
         )?;
+        let dragged = state
+            .messages
+            .iter()
+            .filter(|row| payload.items.iter().any(|item| item.message_id == row.id));
+        let there = payload.filed.get().map(|filed| {
+            let folder_id = i64::from(target_folder_id);
+            filed.held(&state, dragged, target_scope, folder_id)
+        });
         (
             state
                 .core
                 .clone()
                 .ok_or_else(|| "mail core is unavailable".to_owned())?,
             operations,
+            there.unwrap_or_default(),
         )
     };
 
-    mail_work::enqueue(state, core, operations)
+    mail_work::enqueue_beside(state, core, operations, there)
 }
 
 /// Shows the mail list's rows as dense as `settings` keep them, with as many
@@ -1859,6 +1828,7 @@ impl InboxState {
             server_only: None,
             folder_refusals: HashMap::new(),
             saved_searches: Vec::new(),
+            favorites: Vec::new(),
             server_search: Default::default(),
             mail_work: None,
             collapsed_folder_ids: HashSet::new(),
@@ -1950,6 +1920,12 @@ impl InboxState {
         }
     }
 
+    /// The mailbox that lists the mail shown, or `None` for a search, which
+    /// finds mail in every folder.
+    fn listed_in(&self) -> Option<Scope> {
+        (!mail::searches_every_folder(&self.query, self.scope)).then_some(self.scope)
+    }
+
     /// Select `scope`, or the equivalent mailbox the sidebar shows for the
     /// mail view's accounts. A mailbox of an account outside the active
     /// profile gives way to the profile's own.
@@ -2007,6 +1983,7 @@ impl InboxState {
         self.sidebar_badges = metadata.sidebar_badges;
         self.non_empty_views = metadata.non_empty_views;
         self.saved_searches = metadata.saved_searches;
+        self.favorites = metadata.favorites;
         self.inbox_count = metadata.inbox_count;
         self.server_only = Some((metadata.scope, metadata.server_only_unread));
         self.folder_refusals = metadata.folder_refusals;
@@ -2160,9 +2137,9 @@ impl InboxState {
     fn queue_warm_start_update(&self) {
         // A warm projection loaded before Core exists is not authoritative and
         // must never overwrite a newer cache if startup subsequently fails.
-        if self.core.is_none() {
+        let Some(core) = &self.core else {
             return;
-        }
+        };
         if self.connected_accounts.is_empty() {
             self.warm_start_cache.clear();
             return;
@@ -2182,6 +2159,7 @@ impl InboxState {
                 inbox_count: self.inbox_count,
                 grouping: self.grouping,
                 order: self.list_order,
+                columns: core.columns(self.scope).to_string(),
                 next_cursor: self.next_cursor.and_then(WarmStartCursor::of),
                 accounts: &self.connected_accounts,
                 profile_accounts: self.profile_accounts.as_deref(),
@@ -2189,6 +2167,7 @@ impl InboxState {
                 mailboxes: &self.mailboxes,
                 unified_mailboxes: &self.unified_mailboxes,
                 non_empty_views: &self.non_empty_views,
+                favorites: &self.favorites,
             }));
     }
 }
@@ -2571,7 +2550,11 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     mailto_links::note(launch_links.iter().flatten());
     // A mail link launch always shows the window, whatever else it says.
     #[cfg(desktop)]
-    let background_launch = launch_links.is_none() && autostart::launched_in_background();
+    let background_launch = if launch_links.is_none() {
+        autostart::launched_in_background()
+    } else {
+        None
+    };
     #[cfg(desktop)]
     let launch_token = window_chrome::launch_activation_token();
     #[cfg(desktop)]
@@ -2579,7 +2562,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     #[cfg(desktop)]
     let instance = {
         use single_instance::{Acquired, Activation, Request};
-        let request = if background_launch {
+        let request = if background_launch.is_some() {
             Request::Nothing
         } else {
             Request::Show(Activation {
@@ -2729,7 +2712,12 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     }
     app.global::<MailListNavigation>()
         .on_target(mail_navigation::target);
+    let sidebar = app.global::<SidebarNavigation>();
+    sidebar.on_target(sidebar_navigation::target);
+    sidebar.on_index(sidebar_navigation::index);
     app.global::<KeyboardKeys>().on_chord(keyboard_keys::chord);
+    #[cfg(desktop)]
+    label_keys::find_number_keys(&app.global::<NumberKeys>());
     if let Some(width) = startup_presentation.workspace_list_pane_width {
         app.set_workspace_list_pane_width(width as f32);
     }
@@ -2834,8 +2822,12 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let (start_in_background, start_for_reader) = {
         let settings = startup_presentation.background;
         let notification = launch_links.is_none() && notifications::launched_for_click();
-        let background = ((background_launch && settings.start_in_background)
-            || (notification && settings.keep_running_on_close))
+        let launched_hidden = match background_launch {
+            Some(autostart::BackgroundLaunch::SignIn) => settings.start_in_background,
+            Some(autostart::BackgroundLaunch::Upgrade) => true,
+            None => false,
+        };
+        let background = (launched_hidden || (notification && settings.keep_running_on_close))
             && window_controller::can_reopen(instance.as_deref());
         let reader = !background && notification && app.get_notification_open_in_window();
         (background, reader)
@@ -2851,6 +2843,9 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         gpu_start::abandoned();
     }
     if start_in_background {
+        // Before the event loop runs, so the Dock icon is gone soonest.
+        #[cfg(target_os = "macos")]
+        window_controller::sync_dock_icon(&app);
         startup_metrics.emit("started_in_tray", serde_json::Value::Null);
     } else if !start_for_reader {
         renderer_preferences::initialize_step(use_wgpu, || app.show())?;
@@ -3244,6 +3239,18 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     app.global::<MailDragApi>().on_drag_started(move || {
         state_for_drag_start.borrow_mut().drag_opened_rows.start();
     });
+    let app_for_drag_cancel = app.as_weak();
+    app.global::<MailDragApi>().on_cancel_drag(move || {
+        let app = app_for_drag_cancel.clone();
+        // Once the key press is through: the pointer leaving the window ends
+        // a drag without a drop.
+        Timer::single_shot(Duration::ZERO, move || {
+            if let Some(app) = app.upgrade() {
+                app.window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerExited);
+            }
+        });
+    });
     let app_for_drag_end = app.as_weak();
     let state_for_drag_end = Rc::clone(&state);
     app.global::<MailDragApi>()
@@ -3276,6 +3283,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 return false;
             };
             let state = state_for_mail_drop_check.borrow();
+            find_dragged(&state, &runtime_for_mail_drop_check, &payload);
             resolve_mail_drop(
                 &state,
                 &payload,
@@ -3311,14 +3319,31 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             };
             // A selection past the loaded rows goes once the user says yes.
             if payload.past_loaded {
-                let intent = whole_list::Intent::Drop {
-                    scope: target_scope,
-                    account_id: target_account_id,
-                    folder_id: target_folder_id,
-                };
-                whole_list::ask(&app, &state_for_mail_drop, intent);
+                let (state, runtime) = (
+                    Rc::clone(&state_for_mail_drop),
+                    runtime_for_mail_drop.clone(),
+                );
+                let ask = Rc::new(move |app: &AppWindow| {
+                    let filed = whole_list::filed(&state.borrow(), &runtime);
+                    let intent = whole_list::Intent::Drop {
+                        scope: target_scope,
+                        account_id: target_account_id,
+                        folder_id: target_folder_id,
+                        filed: Rc::new(filed),
+                    };
+                    whole_list::ask(app, &state, intent);
+                });
+                let ask_once_read = Rc::clone(&ask);
+                if !whole_list::once_read(&state_for_mail_drop, move |app| ask_once_read(app)) {
+                    ask(&app);
+                }
                 return true;
             }
+            find_dragged(
+                &state_for_mail_drop.borrow(),
+                &runtime_for_mail_drop,
+                &payload,
+            );
             match perform_mail_drop(
                 &app,
                 &state_for_mail_drop,
@@ -4224,7 +4249,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         app.set_calendar_refreshing(true);
         let app = app.as_weak();
         runtime_for_calendar_refresh.spawn(async move {
-            core.sync_calendars_now().await;
+            core.refresh_calendars().await;
             let _ = app.upgrade_in_event_loop(|app| app.set_calendar_refreshing(false));
         });
     });
@@ -5712,6 +5737,9 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         if pending.server_only_changed || pending.folder_refusals_changed {
             mail_metadata_refresh_requested_for_core.set(true);
         }
+        if pending.network_back {
+            composer::with_composers(|composers| composers.network_back());
+        }
         let mail_active = mail_update_app
             .upgrade()
             .is_some_and(|app| app.get_active_view() == "mail");
@@ -5813,6 +5841,11 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         {
             undo::sends_uncertain(&app);
         }
+        if pending.recipients_refused
+            && let Some(app) = mail_update_app.upgrade()
+        {
+            undo::recipients_refused(&app);
+        }
         if let Some(requests) = pending.send_permissions
             && let Some(app) = mail_update_app.upgrade()
         {
@@ -5846,6 +5879,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             && app.get_active_view() == "settings"
         {
             app.invoke_reload_calendar_connections();
+            app.global::<CalendarSubscriptions>().invoke_refresh();
         }
         if pending.calendar_changed {
             invitation::refresh();
@@ -5895,8 +5929,12 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         };
         let (selected_thread, selected_body_changed) =
             reader_host::mail_changed(&mail_update_state, &changed);
-        // A change behind another view waits for mail to show.
-        if !open_changed_unseen.read_again(selected_thread, selected_body_changed, mail_active) {
+        // A change behind another view, or while the window is hidden, waits
+        // for mail to show.
+        let mail_shown = mail_update_app
+            .upgrade()
+            .is_some_and(|app| mail_view_model::mail_shows(&app));
+        if !open_changed_unseen.read_again(selected_thread, selected_body_changed, mail_shown) {
             return;
         }
 
@@ -6439,7 +6477,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     if !startup_benchmark_disable_background {
                         core.notify_ui_ready();
                     }
-                    app.set_sync_status(UiMessage::plain("Local data ready."));
+                    oauth_browser::data_ready(&app);
                     startup_metrics_for_ui.emit_once(
                         "core_ready",
                         serde_json::json!({
@@ -6464,7 +6502,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                         refresh_list_metadata(&app, &startup_state);
                     }
                 },
-                StartupUpdate::Calendar { generation, month, snapshot: StartupCalendarSnapshot {
+                StartupUpdate::Calendar { generation, month, date, snapshot: StartupCalendarSnapshot {
                     calendar_connections,
                     carddav_connections,
                     jmap_contacts,
@@ -6487,7 +6525,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                     }
                     let editor_asked = {
                         let mut calendar = startup_calendar.borrow_mut();
-                        calendar.events = calendar_events;
+                        calendar.take_events(month, date, calendar_events);
                         calendar.accounts = calendar_accounts;
                         calendar.sources = calendar_sources;
                         calendar.keep_hidden(hidden_calendars);
@@ -6575,7 +6613,11 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         if previous != view.as_str() {
             if previous == "mail" {
                 // Tabs keep where mail was before its reader goes.
-                app.global::<TabsUi>().invoke_mail_hidden();
+                if app.get_view_released() {
+                    app.global::<TabsUi>().invoke_mail_released();
+                } else {
+                    app.global::<TabsUi>().invoke_mail_hidden();
+                }
                 product_body_generation.set(product_body_generation.get().wrapping_add(1));
                 // A read this stops is asked again when mail shows.
                 let read_stopped = product_body_pending.take().is_some();
@@ -6658,15 +6700,19 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         } else if view == "calendar" {
             // The line for the current time shows again with the events.
             app.set_calendar_now_minutes(-1);
-            let month = product_calendar.borrow().visible_month;
+            let (month, date) = {
+                let calendar = product_calendar.borrow();
+                (calendar.visible_month, calendar.selected_date)
+            };
             let accounts = product_state.borrow().connected_accounts.clone();
             let updates = product_updates.clone();
             product_runtime.spawn(async move {
-                let snapshot = load_startup_calendar_snapshot(&core, &accounts, month).await;
+                let snapshot = load_startup_calendar_snapshot(&core, &accounts, month, date).await;
                 let _ = updates
                     .send(StartupUpdate::Calendar {
                         generation,
                         month,
+                        date,
                         snapshot,
                     })
                     .await;
@@ -7078,10 +7124,17 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             }
             if let Some(removal) = update.account_removal.as_ref() {
                 let mut calendar = removal_calendar.borrow_mut();
-                if calendar.visible_month == removal.calendar_month
-                    && let Some(events) = removal.calendar_events.as_ref()
-                {
-                    calendar.events = events.clone();
+                // What another day read meanwhile can be from before the removal.
+                let gone = removal.removed_accounts();
+                calendar
+                    .events
+                    .retain(|event| !gone.contains(&event.account_id));
+                if let Some(events) = removal.calendar_events.as_ref() {
+                    calendar.take_events(
+                        removal.calendar_month,
+                        removal.calendar_date,
+                        events.clone(),
+                    );
                 }
                 if let Some(sources) = removal.calendar_sources.as_ref() {
                     calendar.sources = sources.clone();
@@ -7205,7 +7258,6 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             return;
         }
         let account_id = i64::from(account_id);
-        let calendar_month = calendar_for_account_delete.borrow().visible_month;
         let (core, view, local, shared_mailboxes) = {
             let state = state_for_account_delete.borrow();
             let Some(core) = state.core.clone() else {
@@ -7245,7 +7297,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
                 .collect::<Vec<_>>();
             (
                 core,
-                RemovalView::of(&state, &going, calendar_month),
+                RemovalView::of(&state, &going, &calendar_for_account_delete.borrow()),
                 local,
                 shared_mailboxes,
             )
@@ -8488,6 +8540,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     undo::install(&app, &state, &runtime, platform.external_urls.clone());
     unsubscribe::install(&app, &state, &runtime, platform.external_urls.clone());
     link_services::install(&app, &state, &runtime, platform.external_urls.clone());
+    calendar_subscriptions::install(&app, &state, &runtime);
     read_receipts::install(&app, &state, &runtime);
     folder_roles::install(&app, &state, &runtime);
     archive_by_date::install(&app, &state, &runtime);
@@ -8503,6 +8556,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     folder_visibility::install(&app, &state, &runtime);
     address_books::install(&app, &state, &runtime);
     calendars::install(&app, &state, &runtime);
+    calendar_colors::install(&app, &state, &runtime);
     translation::install(&app, &state, &runtime);
     plain_text_view::install(&app, &state, &runtime);
     ai_features::install(&app, &state, &runtime);
@@ -8522,9 +8576,11 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         platform.paths.temp_dir(),
     );
     saved_searches::install(&app, &state, &runtime);
+    favorite_folders::install(&app, &state, &runtime);
     sidebar_views::install(&app, &state, &runtime);
     server_search::install(&app, &state, &runtime);
     whole_list::install(&app, &state, &runtime);
+    list_columns::install(&app, &state, &runtime);
     mail_rules::install(&app, &state, &runtime, platform.external_urls.clone());
     invitation::install(&app, &state, &calendar_state, &runtime);
     event_from_message::install(&app, &state, &calendar_state, &runtime);
@@ -10272,7 +10328,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     let pressure_renderer = Rc::downgrade(&email_renderer);
     let pressure_state = Rc::downgrade(&state);
     let pressure_runtime = runtime.clone();
-    memory::on_memory_pressure(move |level| {
+    memory::on_memory_pressure(move |level, overscan_off| {
         let (Some(app), Some(renderer), Some(state)) = (
             pressure_app.upgrade(),
             pressure_renderer.upgrade(),
@@ -10280,7 +10336,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
         ) else {
             return;
         };
-        let until = std::time::Instant::now() + memory::PRESSURE_WINDOW;
+        let until = std::time::Instant::now() + overscan_off;
         if renderer.borrow_mut().release_caches(until) {
             let tiles = renderer.borrow().retained_tiles();
             let host = ReaderRef::main(&app);
@@ -10301,11 +10357,26 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     });
     memory::watch_pressure(&runtime);
     let idle_renderer = Rc::downgrade(&email_renderer);
+    let idle_state = Rc::downgrade(&state);
+    let idle_runtime = runtime.clone();
     memory::on_ui_idle(move || {
         if let Some(renderer) = idle_renderer.upgrade()
             && let Ok(mut renderer) = renderer.try_borrow_mut()
         {
             renderer.release_paint_buffers();
+        }
+        let core = idle_state
+            .upgrade()
+            .and_then(|state| state.try_borrow().ok()?.core.clone());
+        if let Some(core) = core {
+            idle_runtime.spawn(async move {
+                // A trim of its own, as the one that follows here doesn't
+                // wait for the stores.
+                let freed = core.file_core().release_read_pages().await;
+                if freed.unwrap_or(false) {
+                    memory::release_free_heap();
+                }
+            });
         }
     });
 
@@ -10360,7 +10431,7 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
             }
         });
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let app = app.as_weak();
         closing::stay_open_while(move || {
@@ -10559,123 +10630,6 @@ mod tests {
         assert_eq!(favicon_retry_delay(2), Duration::from_secs(120));
         assert_eq!(favicon_retry_delay(7), Duration::from_secs(3600));
         assert_eq!(favicon_retry_delay(u8::MAX), Duration::from_secs(3600));
-    }
-
-    fn model_values(model: &VecModel<i32>) -> Vec<i32> {
-        model.iter().collect()
-    }
-
-    #[test]
-    fn retained_list_model_reconciles_pages_and_live_head_changes() {
-        let model = VecModel::from(vec![1, 2, 3]);
-
-        reconcile_model_rows(&model, vec![1, 2, 3, 4, 5], |value| *value);
-        assert_eq!(model_values(&model), [1, 2, 3, 4, 5]);
-
-        // A new first row and a bounded refresh that drops the old tail are
-        // the combination that used to make a scrolled ListView jump.
-        reconcile_model_rows(&model, vec![0, 1, 2, 3, 4], |value| *value);
-        assert_eq!(model_values(&model), [0, 1, 2, 3, 4]);
-
-        reconcile_model_rows(&model, vec![0, 2, 3, 4], |value| *value);
-        assert_eq!(model_values(&model), [0, 2, 3, 4]);
-    }
-
-    #[test]
-    fn unchanged_and_reordered_refreshes_do_not_clone_all_retained_rows() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        #[derive(Default)]
-        struct CloneCounts {
-            live: AtomicUsize,
-            peak: AtomicUsize,
-        }
-
-        impl CloneCounts {
-            fn add(&self) {
-                let live = self.live.fetch_add(1, Ordering::Relaxed) + 1;
-                self.peak.fetch_max(live, Ordering::Relaxed);
-            }
-        }
-
-        struct Row {
-            id: usize,
-            payload: String,
-            counts: Arc<CloneCounts>,
-        }
-
-        impl Row {
-            fn new(id: usize, counts: &Arc<CloneCounts>) -> Self {
-                counts.add();
-                Self {
-                    id,
-                    payload: "x".repeat(1024),
-                    counts: counts.clone(),
-                }
-            }
-        }
-
-        impl Clone for Row {
-            fn clone(&self) -> Self {
-                self.counts.add();
-                Self {
-                    id: self.id,
-                    payload: self.payload.clone(),
-                    counts: self.counts.clone(),
-                }
-            }
-        }
-
-        impl Drop for Row {
-            fn drop(&mut self) {
-                self.counts.live.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-
-        let counts = Arc::new(CloneCounts::default());
-        let model = VecModel::from(
-            (0..1_000)
-                .map(|id| Row::new(id, &counts))
-                .collect::<Vec<_>>(),
-        );
-        let rows = (0..1_000)
-            .map(|id| Row::new(id, &counts))
-            .collect::<Vec<_>>();
-        let initial_live = counts.live.load(Ordering::Relaxed);
-        counts.peak.store(initial_live, Ordering::Relaxed);
-
-        reconcile_model_rows_by(&model, rows, |row| row.id, |a, b| a.payload == b.payload);
-
-        assert_eq!(model.row_count(), 1_000);
-        assert!(
-            counts.peak.load(Ordering::Relaxed) <= initial_live + 2,
-            "refresh should hold only one temporary row clone at a time"
-        );
-
-        let mut reordered = (0..1_000)
-            .map(|id| Row::new(id, &counts))
-            .collect::<Vec<_>>();
-        reordered.swap(0, 1);
-        let initial_live = counts.live.load(Ordering::Relaxed);
-        counts.peak.store(initial_live, Ordering::Relaxed);
-
-        reconcile_model_rows_by(
-            &model,
-            reordered,
-            |row| row.id,
-            |a, b| a.payload == b.payload,
-        );
-
-        assert_eq!(model.row_count(), 1_000);
-        assert_eq!(model.row_data(0).unwrap().id, 1);
-        assert_eq!(model.row_data(1).unwrap().id, 0);
-        assert!(
-            counts.peak.load(Ordering::Relaxed) <= initial_live + 2,
-            "reorder should not clone every retained row payload"
-        );
     }
 
     #[test]

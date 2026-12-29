@@ -42,7 +42,16 @@ async fn searched_in(
     ctx: SyncCtx,
     replies: Vec<Response>,
 ) -> Fixture<MockGraph> {
-    let mut all = vec![
+    let replies = replies.into_iter().map(|reply| (reply, Pace::AtOnce));
+    searched_paced(dir, ctx, replies.collect()).await
+}
+
+async fn searched_paced(
+    dir: tempfile::TempDir,
+    ctx: SyncCtx,
+    replies: Vec<(Response, Pace)>,
+) -> Fixture<MockGraph> {
+    let first = vec![
         delta(
             FOLDERS,
             vec![
@@ -56,9 +65,8 @@ async fn searched_in(
         count(1),
         count(0),
     ];
-    all.extend(replies);
-    let all = all.into_iter().map(|reply| (reply, Pace::AtOnce));
-    let mut f = graph_fixture_in(dir, ctx, all.collect()).await;
+    let first = first.into_iter().map(|reply| (reply, Pace::AtOnce));
+    let mut f = graph_fixture_in(dir, ctx, first.chain(replies).collect()).await;
     f.config.settings.unsynced_folders.insert("Old".into());
     f.pass().await;
     f
@@ -70,13 +78,35 @@ async fn search_from(
     cursor: &ServerSearchCursor,
     limit: usize,
 ) -> Result<ServerHits> {
+    search_while(f, query, cursor, limit, in_time(), &|| true).await
+}
+
+fn in_time() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(600)
+}
+
+async fn search_while(
+    f: &Fixture<MockGraph>,
+    query: &str,
+    cursor: &ServerSearchCursor,
+    limit: usize,
+    until: tokio::time::Instant,
+    goes_on: &(dyn Fn() -> bool + Sync),
+) -> Result<ServerHits> {
     let tree = crate::search::parse(query).tree.unwrap();
     let mut found = super::super::super::search::Found::new(f.live_since);
-    let (ctx, config, client) = (&f.ctx, &f.config, &f.session.client);
-    let matches =
-        super::super::super::search::find(ctx, config, client, &tree, cursor, limit, &mut found)
-            .await?;
-    super::super::super::search::keep(ctx, config, client, &found, matches).await
+    super::super::super::search::search_server(
+        &f.ctx,
+        &f.config,
+        &f.session.client,
+        &tree,
+        cursor,
+        limit,
+        until,
+        &mut found,
+        goes_on,
+    )
+    .await
 }
 
 /// The server's ids of the messages of `hits`.
@@ -386,6 +416,88 @@ async fn a_search_while_a_folder_is_still_listed_tells_only_of_mail_that_just_ca
     f._server.finish().await;
 }
 
+/// The app was closed while the Inbox was being listed, and mail came in. Its
+/// place in the listing is passed, so a search that meets it first has the
+/// rules sort it, silently, as the sync would.
+#[tokio::test]
+async fn mail_that_came_in_behind_a_listing_is_sorted_when_a_search_meets_it() {
+    let mut missed = listed("missed", "inbox", 0);
+    let at = (chrono::Utc::now() - chrono::TimeDelta::hours(12)).to_rfc3339();
+    missed["receivedDateTime"] = json!(at);
+    let mut f = searched(vec![
+        page(None, vec![missed, listed("missed-not", "inbox", 90)]),
+        page(None, vec![]),
+    ])
+    .await;
+    f.ctx
+        .db
+        .write(|conn| {
+            conn.execute(
+                "UPDATE folders SET ews_listing = 1 WHERE path = 'Inbox'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    mark_read(&f, "missed", "").await;
+    f.events();
+    let hits = search_from(&f, "plan", &ServerSearchCursor::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(found(&f, &hits).await, ["missed", "missed-not"]);
+    assert!(f.announced().is_empty());
+    assert_eq!(
+        f.messages().await,
+        [
+            kept("Inbox", "Subject missed", true, true),
+            kept("Inbox", "Subject missed-not", false, true),
+            kept("Inbox", "Subject stable", false, true),
+        ]
+    );
+    f._server.finish().await;
+}
+
+/// A listing that has no page yet has named nothing. The date of a message
+/// that was moved in meanwhile doesn't tell what is new.
+#[tokio::test]
+async fn mail_found_before_a_listing_has_its_first_page_is_history() {
+    let mut f = searched(vec![
+        page(None, vec![listed("later", "inbox", 90)]),
+        page(None, vec![]),
+    ])
+    .await;
+    let inbox = f.folder_id("Inbox").await;
+    f.ctx
+        .db
+        .write(move |conn| {
+            repo::ews::begin_listing(conn, inbox, None)?;
+            // As a message moved in from another folder is kept.
+            let year_ago = now_ms() - 365 * 24 * 60 * 60 * 1000;
+            conn.execute(
+                "UPDATE messages SET ews_unlisted = 0, date = ?1, internal_date = ?1
+                 WHERE ews_id = 'stable'",
+                [year_ago],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    mark_read(&f, "later", "").await;
+    let hits = search_from(&f, "plan", &ServerSearchCursor::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(found(&f, &hits).await, ["later"]);
+    assert_eq!(
+        f.messages().await,
+        [
+            kept("Inbox", "Subject later", false, true),
+            kept("Inbox", "Subject stable", false, true),
+        ]
+    );
+    f._server.finish().await;
+}
+
 #[tokio::test]
 async fn mail_a_search_finds_in_an_ignored_conversation_stays_quiet() {
     // Headers count only when they name the message, and a new subject would
@@ -532,6 +644,26 @@ async fn a_folder_made_since_the_last_sync_is_placed_for_what_is_found_in_it() {
 }
 
 #[tokio::test]
+async fn a_message_the_server_cant_give_does_not_end_the_search() {
+    let mut broken = listed("broken", "inbox", 90);
+    broken["isRead"] = Value::Null;
+    let mut f = searched(vec![
+        page(None, vec![broken, listed("a", "inbox", 91)]),
+        Response {
+            status: 500,
+            body: json!({}),
+        },
+        page(None, vec![]),
+    ])
+    .await;
+    let hits = search_from(&f, "plan", &ServerSearchCursor::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(found(&f, &hits).await, ["a"]);
+    f._server.finish().await;
+}
+
+#[tokio::test]
 async fn a_run_of_results_that_cant_go_on_says_so() {
     let kept = || page(None, vec![listed("stable", "inbox", 1)]);
     let mut f = searched(vec![kept(), kept()]).await;
@@ -546,6 +678,108 @@ async fn a_run_of_results_that_cant_go_on_says_so() {
     cursor.position = 999;
     let error = search_from(&f, "plan", &cursor, 10).await.unwrap_err();
     assert!(error.to_string().contains("too many messages"), "{error}");
+    f._server.finish().await;
+}
+
+#[tokio::test]
+async fn opening_mail_does_not_wait_for_a_search() {
+    let (dir, ctx) = context();
+    // The server never ends its answer to the search.
+    let slow = page(None, vec![listed("a", "inbox", 90)]);
+    let f = searched_paced(dir, ctx, vec![(slow, Pace::Stops)]).await;
+    let (tx, rx) = mpsc::channel(4);
+    let actor = tokio::spawn(body_actor(f.ctx.clone(), f.config.clone(), rx));
+    let (complete, mut found) = oneshot::channel();
+    tx.send(PriorityFetchCmd::Search {
+        tree: crate::search::parse("plan").tree.unwrap(),
+        cursor: Box::default(),
+        limit: 10,
+        complete,
+    })
+    .await
+    .unwrap();
+    // One that isn't here needs no server to say so.
+    let (complete, opened) = oneshot::channel();
+    tx.send(PriorityFetchCmd::Attachment {
+        attachment_id: 404,
+        complete,
+    })
+    .await
+    .unwrap();
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(10), opened).await;
+    let opened = opened.expect("opening waited for the search").unwrap();
+    assert!(opened.is_err());
+    assert!(found.try_recv().is_err());
+    actor.abort();
+}
+
+#[tokio::test]
+async fn a_search_nobody_waits_for_ends_before_its_next_page() {
+    let mut f = searched(vec![page(Some(SECOND), vec![listed("a", "inbox", 90)])]).await;
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    let once = || looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+    let hits = search_while(
+        &f,
+        "plan",
+        &ServerSearchCursor::default(),
+        10,
+        in_time(),
+        &once,
+    )
+    .await
+    .unwrap();
+    assert!(hits.message_ids.is_empty() && hits.next.is_none());
+    assert_eq!(rows(&f).await, 1);
+    f._server.finish().await;
+}
+
+#[tokio::test]
+async fn a_search_out_of_time_keeps_what_it_found_and_goes_on_from_there() {
+    let mut f = searched(vec![
+        page(Some(SECOND), vec![listed("a", "inbox", 90)]),
+        page(None, vec![listed("b", "inbox", 91)]),
+        page(None, vec![]),
+    ])
+    .await;
+    let start = ServerSearchCursor::default();
+    let now = tokio::time::Instant::now();
+    let hits = search_while(&f, "plan", &start, 10, now, &|| true)
+        .await
+        .unwrap();
+    assert_eq!(found(&f, &hits).await, ["a"]);
+    let next = hits.next.expect("the search told no place to go on from");
+    let hits = search_from(&f, "plan", &next, 10).await.unwrap();
+    assert_eq!(found(&f, &hits).await, ["b"]);
+    assert!(hits.next.is_none());
+    f._server.finish().await;
+}
+
+#[tokio::test]
+async fn a_search_asks_for_no_further_page_once_the_account_waits() {
+    let mut f = searched(vec![page(Some(SECOND), vec![listed("a", "inbox", 90)])]).await;
+    let pace = f.ctx.pace.account(f.config.id);
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    // The sync is told to wait while the first page comes.
+    let told_to_wait = || {
+        if looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            pace.limited(&CoreError::RateLimited {
+                service: "Microsoft".into(),
+                kind: crate::error::LimitKind::Requests,
+                retry_after: Some(Duration::from_secs(600)),
+                detail: "later".into(),
+            });
+        }
+        true
+    };
+    let start = ServerSearchCursor::default();
+    let hits = search_while(&f, "plan", &start, 10, in_time(), &told_to_wait)
+        .await
+        .unwrap();
+    assert_eq!(found(&f, &hits).await, ["a"]);
+    // With nothing found, the search says why.
+    let next = hits.next.expect("the search told no place to go on from");
+    let refused = search_from(&f, "plan", &next, 10).await.unwrap_err();
+    assert_eq!(refused.to_string(), pace.paused().unwrap().reason);
     f._server.finish().await;
 }
 

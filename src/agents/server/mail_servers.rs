@@ -122,9 +122,10 @@ pub(super) async fn search_mail_server(
         accounts
     };
 
-    let sync = SyncReport::read(core, scope, account_id, None, &scope.readable()).await?;
+    let readable = scope.readable();
+    let sync = SyncReport::read(core, scope, account_id, None, &readable).await?;
     let page = core
-        .agent_search_servers(query, accounts, scope.readable(), limit)
+        .agent_search_servers(query, accounts, readable, limit)
         .await?;
     let next_cursor = match page.next {
         Some(accounts) => limiter.lock().ok().map(|mut limiter| {
@@ -137,6 +138,7 @@ pub(super) async fn search_mail_server(
         None => None,
     };
 
+    // The server has the older mail too, so nothing is said of that.
     let mut answer = message_list(&page.messages, None, &sync, false, account_id, None);
     if let Some(cursor) = &next_cursor {
         answer.text.push_str(&format!(

@@ -1,7 +1,8 @@
 //! The search of the mail servers for AI agents (flectar/mail#1702). A server
 //! searches all the mail of an account, and an agent may read only some of
-//! its folders. So this leaves out what the agent may not read, and nothing in
-//! the answer tells that something was left out.
+//! its folders. So this leaves out what the agent may not read. An answer can
+//! then have fewer messages than asked for, or none, and still go on. It never
+//! says why.
 
 use crate::Core;
 use crate::db::repo::{self, folders::Folder};

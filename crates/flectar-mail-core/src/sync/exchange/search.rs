@@ -3,23 +3,32 @@
 //! knows it from then on, wherever it moves.
 
 use super::{
-    Mailbox, Place, Stored, deliver, delivered, graph_folders, graph_known, keep_history, publish,
-    store_new,
+    Mailbox, Place, Stored, body_client, deliver, delivered, graph_folders, graph_known,
+    keep_history, publish, store_new,
 };
 use crate::db::repo;
 use crate::error::{CoreError, Result};
 use crate::exchange::mail::Item;
 use crate::graph::mail::{Mail, Query};
-use crate::models::{AccountConfig, ServerSearchCursor, roles};
+use crate::models::{AccountConfig, ServerSearchCursor, now_ms, roles};
 use crate::rules::Sorter;
 use crate::search::Expr;
 use crate::search::server::{self, Folders, GraphSearch, Listed};
-use crate::sync::engine::{SERVER_SEARCH_PAGES, ServerHits, SyncCtx};
-use crate::sync::ingest::Importer;
+use crate::sync::engine::{SERVER_SEARCH_PAGES, ServerHits, SyncCtx, note_limit};
+use crate::sync::ingest::{self, Importer};
+use crate::waiting::large_step;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 /// The most messages one `$search` gives, whatever their pages.
 const MOST_FOUND: u64 = 1000;
+
+/// How long after somebody asked a search goes on to further pages. It then
+/// keeps what it found and tells where it goes on from, before the app stops
+/// waiting for it.
+pub(super) const SEARCH_TIME: Duration = Duration::from_secs(90);
 
 /// What a worker's searches keep from one to the next.
 pub(super) struct Found {
@@ -38,15 +47,54 @@ impl Found {
     }
 }
 
-/// What a search found, until [`keep`] stores what isn't kept here.
-pub(super) struct Matches {
-    /// The server's ids of them all, in its order.
-    ids: Vec<String>,
-    /// Those not kept here.
-    missing: Vec<Item>,
-    next: Option<ServerSearchCursor>,
+/// A search somebody asked for.
+pub(super) struct Request {
+    pub(super) tree: Expr,
+    pub(super) cursor: Box<ServerSearchCursor>,
+    pub(super) limit: usize,
+    /// When it stops going on to further pages.
+    pub(super) until: Instant,
+    pub(super) complete: oneshot::Sender<std::result::Result<ServerHits, String>>,
 }
 
+/// Does the account's searches, one after another.
+pub(super) async fn run(ctx: SyncCtx, config: AccountConfig, mut asked: mpsc::Receiver<Request>) {
+    let mut client = None;
+    let mut found = Found::new(ingest::live_since(now_ms()));
+    while let Some(request) = asked.recv().await {
+        let Request {
+            tree,
+            cursor,
+            limit,
+            until,
+            complete,
+        } = request;
+        let goes_on = || !complete.is_closed();
+        if !goes_on() {
+            continue;
+        }
+        let result = match ctx.pace.account(config.id).paused() {
+            // The server asked to wait.
+            Some(pause) => Err(pause.reason),
+            None => large_step(async {
+                let client = body_client(&ctx, &config, &mut client).await?;
+                search_server(
+                    &ctx, &config, client, &tree, &cursor, limit, until, &mut found, &goes_on,
+                )
+                .await
+            })
+            .await
+            .map_err(|error| {
+                note_limit(&ctx, config.id, &error);
+                client = None;
+                error.to_string()
+            }),
+        };
+        let _ = complete.send(result);
+    }
+}
+
+/// A folder of the account.
 struct Known {
     id: i64,
     role: Option<String>,
@@ -63,11 +111,11 @@ async fn places(ctx: &SyncCtx, account_id: i64) -> Result<Places> {
     Ok(folders
         .into_iter()
         .map(|folder| {
-            let place = Known {
+            let known = Known {
                 id: folder.id,
                 role: folder.role,
             };
-            (folder.ews_id, place)
+            (folder.ews_id, known)
         })
         .collect())
 }
@@ -94,18 +142,24 @@ pub(super) fn wanted(tree: &Expr, item: &Item, role: Option<&str>) -> bool {
 }
 
 /// Searches the account's mail in Microsoft Graph for `tree` from `cursor`:
-/// the newest `limit` messages it finds that aren't kept here, and the ones
-/// kept here already that it passes. Mail in the folders that `cursor` leaves
-/// out is passed over. It stores no mail, so it can stop at any time.
-pub(super) async fn find(
+/// the newest `limit` messages it finds that aren't kept here, which are kept
+/// as their headers, and the ones kept here already that it passes. Bodies
+/// come when opened. It passes over what is in the folders that `cursor` leaves
+/// out. It ends before its next page, with nothing, once nobody waits for it,
+/// which `goes_on` tells, and with what it has at `until`, or when the server
+/// asks the account to wait.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn search_server(
     ctx: &SyncCtx,
     config: &AccountConfig,
     client: &Mailbox,
     tree: &Expr,
     cursor: &ServerSearchCursor,
     limit: usize,
+    until: Instant,
     found: &mut Found,
-) -> Result<Matches> {
+    goes_on: &(dyn Fn() -> bool + Sync),
+) -> Result<ServerHits> {
     // The app doesn't ask it of an Exchange server (see
     // `Core::search_server`).
     let Mailbox::Graph(graph) = client else {
@@ -113,11 +167,13 @@ pub(super) async fn find(
             "Flectar Mail doesn't search Exchange servers yet".into(),
         ));
     };
-    let elsewhere = &mut found.elsewhere;
+    let Found {
+        live_since,
+        elsewhere,
+    } = found;
     let account_id = config.id;
-    let nothing = Matches {
-        ids: Vec::new(),
-        missing: Vec::new(),
+    let nothing = ServerHits {
+        message_ids: Vec::new(),
         next: None,
     };
     let request = server::graph(tree);
@@ -130,14 +186,14 @@ pub(super) async fn find(
     if refreshed {
         places = read_folders(ctx, account_id, graph).await?;
     }
-    let left_out = |place: &Known| cursor.left_out.contains(&place.id);
+    let left_out = |known: &Known| cursor.left_out.contains(&known.id);
     let folder = match server::search_folders(tree) {
         Folders::Roles(named) => {
             // A message is in one folder.
             let role = named[0];
             let placed = places
                 .iter()
-                .find(|(_, place)| place.role.as_deref() == Some(role) && !left_out(place));
+                .find(|(_, known)| known.role.as_deref() == Some(role) && !left_out(known));
             match placed {
                 Some((id, _)) if named.iter().all(|other| *other == role) => Some(id.clone()),
                 _ => return Ok(nothing),
@@ -153,7 +209,20 @@ pub(super) async fn find(
     let mut met = HashSet::new();
     let mut missing = Vec::new();
     let mut more = true;
-    for _ in 0..SERVER_SEARCH_PAGES {
+    for turn in 0..SERVER_SEARCH_PAGES {
+        if !goes_on() {
+            return Ok(nothing);
+        }
+        if let Some(pause) = ctx.pace.account(account_id).paused() {
+            if ids.is_empty() {
+                return Err(CoreError::Other(pause.reason));
+            }
+            break;
+        }
+        // Each search gets a page further, however slow the server is.
+        if turn > 0 && Instant::now() >= until {
+            break;
+        }
         let link = at.page_token.as_deref().filter(|link| !link.is_empty());
         let page = match &request {
             GraphSearch::Search(query) => {
@@ -200,8 +269,8 @@ pub(super) async fn find(
                 item.folder_id
                     .as_ref()
                     .and_then(|id| places.get(id))
-                    .is_some_and(|place| {
-                        !left_out(place) && wanted(tree, item, place.role.as_deref())
+                    .is_some_and(|known| {
+                        !left_out(known) && wanted(tree, item, known.role.as_deref())
                     })
             })
             .collect::<Vec<_>>();
@@ -276,29 +345,10 @@ pub(super) async fn find(
         }
     }
 
-    Ok(Matches {
-        ids,
-        missing,
-        next: more.then_some(at),
-    })
-}
-
-/// Keeps what [`find`] found: new messages as their headers, whose bodies
-/// come when opened. New mail among them arrives with this, so it has to run
-/// to its end: the sync leaves mail that is here already as it is.
-pub(super) async fn keep(
-    ctx: &SyncCtx,
-    config: &AccountConfig,
-    client: &Mailbox,
-    found: &Found,
-    matches: Matches,
-) -> Result<ServerHits> {
-    let Matches { ids, missing, next } = matches;
-    let account_id = config.id;
     if !missing.is_empty() {
-        let stored = store_found(ctx, account_id, found.live_since, missing).await?;
+        let stored = store_found(ctx, account_id, *live_since, missing).await?;
         publish(ctx, stored.thread_ids, Vec::new()).await;
-        delivered(
+        let done = delivered(
             ctx,
             config,
             client,
@@ -306,7 +356,10 @@ pub(super) async fn keep(
             stored.notified,
             stored.waiting,
         )
-        .await?;
+        .await;
+        // Rules may have filed new mail, which the server has to do too.
+        ctx.run_actions(account_id).await;
+        done?;
     }
     let message_ids = ctx
         .db
@@ -320,7 +373,10 @@ pub(super) async fn keep(
             Ok(message_ids)
         })
         .await?;
-    Ok(ServerHits { message_ids, next })
+    Ok(ServerHits {
+        message_ids,
+        next: more.then_some(at),
+    })
 }
 
 /// Brings the account's folders up to date with the server's, as a sync pass
@@ -366,6 +422,8 @@ async fn store_found(
             let mut adopted = Vec::new();
             let mut waiting = Vec::new();
             let mut proves = false;
+            // How far up each folder's running listing began.
+            let mut named = HashMap::new();
             for item in &found {
                 let Some(folder) = item.folder_id.as_ref().and_then(|id| folders.get(id)) else {
                     continue;
@@ -376,7 +434,24 @@ async fn store_found(
                 }
                 let role = folder.role.as_deref();
                 proves |= matches!(role, Some(roles::SENT | roles::INBOX));
-                let new = folder.awaits(item.received_ms, live_since);
+                let mut new = folder.awaits(item.received_ms, live_since);
+                // A listing starts with the newest message. What is newer
+                // than all it named came in later, also before this worker
+                // started. Before its first page it has named nothing.
+                if !new && folder.listing && folder.item_state.is_some() {
+                    let newest = match named.get(&folder.id) {
+                        Some(newest) => *newest,
+                        None => {
+                            let newest = repo::ews::newest_named(&tx, folder.id)?;
+                            named.insert(folder.id, newest);
+                            newest
+                        }
+                    };
+                    new = item
+                        .received_ms
+                        .zip(newest)
+                        .is_some_and(|(received, newest)| received > newest);
+                }
                 let place = Place {
                     folder_id: folder.id,
                     role,

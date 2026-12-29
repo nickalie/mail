@@ -124,6 +124,9 @@ pub enum CoreEvent {
     NetworkState {
         online: bool,
     },
+    /// The device's network came back, or changed so that what couldn't be
+    /// reached may be now (see [`crate::connectivity`]).
+    NetworkBack,
     AccountState {
         account_id: i64,
         sync_state: String,
@@ -133,13 +136,19 @@ pub enum CoreEvent {
         sync_retry_at: Option<i64>,
     },
     /// What the app knows of an account's automatic replies changed, read
-    /// from its server or saved to it.
+    /// from its server or saved to it, or the account's address did, or the
+    /// account is gone.
     AutoReplyChanged {
         account_id: i64,
     },
     /// The rules that sort mail changed, or their order, or a folder they
     /// name.
     MailRulesChanged,
+    /// An account's server can't delete single messages for good, so old mail
+    /// stays in its Trash and Junk (see [`crate::Core::keeps_old_mail`]).
+    OldMailKept {
+        account_id: i64,
+    },
     /// Where an account's rules run changed: on its server or in the app. Or
     /// a pass of the sync of its rules ended, which can change what Settings
     /// shows of the sync.
@@ -240,7 +249,9 @@ pub enum CoreEvent {
 
 /// Events the bus keeps for subscribers that fall behind. The channel
 /// allocates a slot for each of them up front, so large payloads go in a `Box`.
-const EVENT_BUS_CAPACITY: usize = 1024;
+/// Who falls further behind is told and reads the state again. The window then
+/// loses only the notices about a refused change and a finished transfer.
+pub(crate) const EVENT_BUS_CAPACITY: usize = 256;
 const _: () = assert!(
     std::mem::size_of::<CoreEvent>() <= 80,
     "box the large CoreEvent payload"

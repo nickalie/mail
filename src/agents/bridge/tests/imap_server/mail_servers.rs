@@ -321,6 +321,69 @@ async fn a_server_search_of_the_user_keeps_the_order_of_the_folders() {
     assert_eq!(kept_in, all_mail);
 }
 
+/// **Search on server** and **Search further** of the app window: the pages
+/// together have each match once, those that are here already too, in the
+/// folder that has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pages_of_a_server_search_of_the_user_have_each_match_once() {
+    let server = ImapServer::start().await;
+    // The mail of the last month is here already.
+    let inbox = [(1, 420), (2, 400), (3, 9), (4, 380), (5, 3)];
+    let archive = [(1, 410), (2, 8), (3, 390), (4, 370)];
+    let minutes = |mail: &[(u32, i64)]| {
+        let mail = mail.iter();
+        mail.map(|(uid, days_old)| ServerMessage::new(*uid, "Minutes", *days_old, true))
+            .collect::<Vec<_>>()
+    };
+    server.replace("INBOX", minutes(&inbox));
+    server.replace("Archive", minutes(&archive));
+    let profile = tempfile::tempdir().unwrap();
+    let (core, host) = app_with(profile.path(), &server, &["reader"]).await;
+    assert_eq!(stored(&core, "Minutes").await, 3);
+
+    let mut found = Vec::new();
+    let mut cursors = Vec::new();
+    loop {
+        let page = core
+            .search_server("minutes".into(), vec![host.account_id], cursors, 1)
+            .await
+            .unwrap();
+        assert!(page.failed.is_empty(), "{:?}", page.failed);
+        found.extend(page.messages.iter().map(|message| message.id));
+        cursors = page.cursors;
+        if cursors.is_empty() {
+            break;
+        }
+        assert!(found.len() < 20, "the search never ends");
+    }
+    let mut places = core
+        .db
+        .read(move |conn| {
+            let mut places = Vec::new();
+            for id in found {
+                places.push(conn.query_row(
+                    "SELECT f.path, m.uid FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.id = ?1",
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)),
+                )?);
+            }
+            Ok(places)
+        })
+        .await
+        .unwrap();
+    places.sort_unstable();
+    let of = |folder: &str, mail: &[(u32, i64)]| {
+        let mail = mail.iter();
+        mail.map(|(uid, _)| (folder.to_owned(), *uid))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        places,
+        [of("Archive", &archive), of("INBOX", &inbox)].concat()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_page_through_a_server_search() {
     let server = ImapServer::start().await;
@@ -512,6 +575,7 @@ async fn the_tool_list_tells_agents_when_to_search_the_mail_servers() {
         "10 times a minute",
         "use search_messages first",
         "not_fully_searched",
+        "fewer messages than limit, or none, and still have a cursor",
     ] {
         let told = description("search_mail_server");
         assert!(told.contains(words), "{words}: {told}");
