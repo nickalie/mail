@@ -25,6 +25,7 @@ slint::slint! {
     import { AppTheme } from "../ui/design-system.slint";
     export { MotionSettings } from "../ui/design-system.slint";
     export { AccountMailPreferences } from "../ui/components/account-mail-preferences.slint";
+    export { MenuCommands } from "../ui/shortcuts.slint";
 
     export component ComposerHarness inherits Window {
         preferred-width: 900px;
@@ -299,12 +300,16 @@ fn a_draft_program_asks_first_and_names_its_type() {
     let confirmed = Rc::new(Cell::new(0));
     let count = confirmed.clone();
     ui.on_open_attachment_confirmed(move || count.set(count.get() + 1));
+    // The menu bar leaves the message alone until the question has its answer.
+    let menus_wait = || ui.global::<MenuCommands>().get_composer_asks();
+    assert!(!menus_wait());
 
     ui.set_open_name("setup.exe".into());
     ui.set_open_type(".exe".into());
     ui.set_open_confirmation(true);
     screen.settle(ui.window());
     assert!(find(ui.window(), "Open this file?").is_some());
+    assert!(menus_wait());
     assert!(shows(ui.window(), "setup.exe"));
     assert!(shows(
         ui.window(),
@@ -316,18 +321,21 @@ fn a_draft_program_asks_first_and_names_its_type() {
     // Cancel leaves the file closed.
     screen.click(ui.window(), &find_last(ui.window(), "Cancel").unwrap());
     assert!(!ui.get_open_confirmation());
+    assert!(!menus_wait());
     assert_eq!(confirmed.get(), 0);
 
     // A file without a type says so, and Open opens it.
     ui.set_open_type("".into());
     ui.set_open_confirmation(true);
     screen.settle(ui.window());
+    assert!(menus_wait());
     assert!(shows(
         ui.window(),
         "The name of this file doesn't show its type. Opening it can run code on this device."
     ));
     screen.click(ui.window(), &find_last(ui.window(), "Open").unwrap());
     assert!(!ui.get_open_confirmation());
+    assert!(!menus_wait());
     assert_eq!(confirmed.get(), 1);
 }
 

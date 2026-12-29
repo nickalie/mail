@@ -1,6 +1,9 @@
 use super::*;
 use crate::mail_render_projection::fixture_mailboxes;
 use crate::reader_window_tests::{Inbox, inbox};
+use i_slint_core::accessibility::AccessibleStringProperty;
+use i_slint_core::item_tree::ItemRc;
+use i_slint_core::items::AccessibleRole;
 use std::collections::{BTreeMap, HashSet};
 
 /// The app with two conversations in its inbox and its window open: 1 is
@@ -522,6 +525,83 @@ fn the_composers_tools_show_what_the_text_has() {
     // The mail is behind this window.
     assert!(menus.command(Some(&front), "archive").is_none());
     assert!(menus.command(Some(&front), "search").is_none());
+}
+
+/// How many questions before a file opens the window shows.
+fn questions_before_a_file_opens(window: &slint::Window) -> usize {
+    // Drawing also creates what `if` shows.
+    window.take_snapshot().unwrap();
+    let mut shown = 0;
+    ItemRc::new_root(WindowInner::from_pub(window).component()).visit_descendants(|item| {
+        let label = item.accessible_string_property(AccessibleStringProperty::Label);
+        if item.is_visible()
+            && item.accessible_role() == AccessibleRole::Groupbox
+            && label.as_deref() == Some("Open this file?")
+        {
+            shown += 1;
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    shown
+}
+
+/// The question before a file of a draft opens covers the message, in a window
+/// of its own, in the main window and on a phone. The menus wait for its
+/// answer, and Escape and Back answer no.
+#[test]
+fn the_composers_menus_wait_for_the_question_before_a_file_opens() {
+    let (inbox, menus, main) = open_app();
+    let app = &inbox.app;
+    let window = ComposerWindow::new().unwrap();
+    window.show().unwrap();
+    let own = Rc::new(Front::Message(window.clone_strong()));
+    // Only the main window has Back, and it goes to the message only where the
+    // message fills the window.
+    for (front, width, answers) in [
+        (&own, 760, &["Escape"][..]),
+        (&main, 1200, &["Escape"]),
+        (&main, 400, &["Escape", "Back"]),
+    ] {
+        front
+            .window()
+            .set_size(slint::PhysicalSize::new(width, 800));
+        let ui = match &**front {
+            Front::Main(app) => app.global::<ComposerUi>(),
+            Front::Message(window) => window.global::<ComposerUi>(),
+            Front::Conversation(_) => unreachable!(),
+        };
+        ui.set_open(true);
+        ui.set_open_name("install.sh".into());
+        ui.set_open_type(".sh".into());
+        let questions = || {
+            slint::platform::update_timers_and_animations();
+            let shown = questions_before_a_file_opens(front.window());
+            slint::platform::update_timers_and_animations();
+            shown
+        };
+        let works = |id| menus.command(Some(front), id).is_some();
+        assert_eq!(questions(), 0, "{width}");
+        assert!(works("format:bold") && works("find"), "{width}");
+        for answer in answers {
+            ui.set_open_confirmation(true);
+            assert_eq!(questions(), 1, "{answer} at {width}");
+            assert!(
+                !works("format:bold") && !works("find"),
+                "{answer} at {width}"
+            );
+            if *answer == "Escape" {
+                let escape = slint::SharedString::from(Key::Escape);
+                assert!(send(front.window(), &escape, false), "at {width}");
+            } else {
+                assert!(app.invoke_navigate_back());
+            }
+            assert_eq!(questions(), 0, "{answer} at {width}");
+            assert!(!ui.get_open_confirmation(), "{answer} at {width}");
+            assert!(ui.get_open(), "{answer} at {width} keeps the message");
+            assert!(works("format:bold") && works("find"), "{answer} at {width}");
+        }
+        ui.set_open(false);
+    }
 }
 
 #[test]

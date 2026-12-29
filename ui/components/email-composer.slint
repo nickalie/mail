@@ -438,7 +438,8 @@ export component EmailComposer inherits Rectangle {
     // The templates, which fill a phone's page, and with nothing over them.
     out property <bool> templates-page: root.compact && root.templates-open;
     out property <bool> page-open: root.templates-page && !templates-dialog.asks;
-    out property <bool> asks: root.form-open || root.templates-page || root.confirm-discard || root.send-check-open;
+    out property <bool> asks: root.form-open || root.templates-page || root.confirm-discard || root.send-check-open
+        || root.open-confirmation;
     changed asks => { MenuCommands.composer-asks = root.asks; }
     private property <int> menu-asked: MenuCommands.asked;
     changed menu-asked => {
