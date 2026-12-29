@@ -927,6 +927,7 @@ pub(crate) fn register(
                 if !opener.ready() {
                     return;
                 }
+                core.ask_for_credentials_again();
                 end_opening(&ui, &opener);
                 watch_message(&core, message);
                 let name = file_name(&selected).into_owned();

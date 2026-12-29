@@ -210,7 +210,7 @@ fn a_found_word_is_marked_in_its_own_message_alone() {
 
 /// Conversations 1 and 2 in one account's inbox, a message each.
 /// Conversation 1 is unread.
-fn seed_inbox(runtime: &tokio::runtime::Runtime, core: &CoreMailSource) {
+pub(super) fn seed_inbox(runtime: &tokio::runtime::Runtime, core: &CoreMailSource) {
     runtime
         .block_on(core.file_core().db.write(move |conn| {
             conn.execute(

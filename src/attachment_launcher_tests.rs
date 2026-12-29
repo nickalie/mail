@@ -4,6 +4,8 @@
 //! programs, so no real app can start.
 use super::*;
 use crate::test_loop::TestLoop;
+use flectar_mail_core::accounts::credentials::{CredentialStore, Slot};
+use flectar_mail_core::error::{CoreError, Result as CoreResult};
 use i_slint_core::accessibility::AccessibleStringProperty;
 use i_slint_core::item_tree::ItemRc;
 use i_slint_core::window::WindowInner;
@@ -11,6 +13,7 @@ use slint::platform::{PointerEventButton, WindowEvent};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where the stand-ins write what they were started with.
 const CALLS: &str = "FLECTAR_TEST_LAUNCHER_CALLS";
@@ -111,6 +114,35 @@ fn window() -> AppWindow {
     app.window().set_size(slint::PhysicalSize::new(1280, 900));
     app.show().unwrap();
     app
+}
+
+/// A keyring that no password comes out of. It counts how often the user did
+/// something after which it can ask for its password again.
+#[derive(Default)]
+struct ClosedKeyring(AtomicUsize);
+
+impl ClosedKeyring {
+    fn closed<T>() -> CoreResult<T> {
+        Err(CoreError::CredentialStoreUnavailable("closed".into()))
+    }
+}
+
+impl CredentialStore for ClosedKeyring {
+    fn store(&self, _: i64, _: Slot, _: &str) -> CoreResult<()> {
+        Self::closed()
+    }
+    fn load(&self, _: i64, _: Slot) -> CoreResult<String> {
+        Self::closed()
+    }
+    fn delete(&self, _: i64, _: Slot) -> CoreResult<()> {
+        Self::closed()
+    }
+    fn delete_all(&self, _: i64) -> CoreResult<()> {
+        Self::closed()
+    }
+    fn ask_again(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The files of a message or a draft: a document, a program, and one that no
@@ -301,6 +333,67 @@ fn a_click_on_a_messages_file_starts_the_default_app() {
         ("xdg-open", "gio", "open")
     );
     assert_eq!(calls[5], calls[8]);
+}
+
+/// The user said no when the keyring asked for its password. A click on a file
+/// that is only on the server lets the keyring ask again, as a download does.
+/// No app starts, so this test needs no stand-ins.
+#[test]
+fn each_click_on_a_messages_file_lets_the_keyring_ask_again() {
+    let events = TestLoop::install();
+    let app = window();
+    let (runtime, dir, _core, state) = reader_window_tests::open_inbox(&app);
+    let keyring = Arc::new(ClosedKeyring::default());
+    let profile = tempfile::tempdir().unwrap();
+    let core = runtime
+        .block_on(CoreMailSource::start(
+            flectar_mail_core::config::Paths::for_tests(profile.path()),
+            keyring.clone(),
+            Arc::new(flectar_mail_core::oauth::redirect::LoopbackRedirectBroker::default()),
+        ))
+        .unwrap();
+    reader_window_tests::seed_inbox(&runtime, &core);
+    runtime
+        .block_on(core.file_core().db.write(|conn| {
+            conn.execute(
+                "INSERT INTO attachments (id,message_id,filename) VALUES (1,1,'plan.pdf')",
+                [],
+            )?;
+            Ok(())
+        }))
+        .unwrap();
+    state.borrow_mut().core = Some(core);
+    attachment_controller::register(
+        &ReaderRef::main(&app),
+        &state,
+        runtime.handle(),
+        documents::default_provider(),
+        ExternalUrlOpener::new(|_| panic!("a file reached the URL callback"))
+            .with_files(|_| panic!("there is no file to open")),
+        dir.path().join("tmp"),
+    );
+    state.borrow_mut().messages[0].attachments = vec![flectar_mail_core::models::AttachmentMeta {
+        id: 1,
+        filename: Some("plan.pdf".into()),
+        mime_type: None,
+        size: Some(40),
+        is_inline: false,
+        in_body: false,
+        holds_files: false,
+        inside_message: false,
+    }];
+    render_current(&app, &state, runtime.handle()).unwrap();
+    let ui = app.global::<MailAttachments>();
+    let asked = || keyring.0.swap(0, Ordering::Relaxed);
+    assert_eq!(asked(), 0, "the message only shows");
+
+    for click_number in 1..=2 {
+        click(&app, "plan.pdf");
+        assert_eq!(asked(), 1, "click {click_number}");
+        events.turn_until(&runtime, || !ui.get_open_error().is_empty());
+        ui.invoke_command("open-cancelled".into(), "".into());
+        assert!(ui.get_open_error().is_empty());
+    }
 }
 
 /// A winmail.dat that holds the text file `name`: a signature, a key, then
