@@ -12619,6 +12619,7 @@ msgid "No matching folders"
 msgstr ""
 
 #: ui/dialogs/oauth-setup-dialog.slint
+#: ui/dialogs/settings-dialog.slint
 #: ui/views/onboarding-view.slint
 msgid "Sign-in settings"
 msgstr ""
@@ -15009,10 +15010,6 @@ msgid "Uses a generated account color"
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
-msgid "OAuth app credentials"
-msgstr ""
-
-#: ui/dialogs/settings-dialog.slint
 msgid "Your own app keys are set up on this device."
 msgstr ""
 
@@ -15023,10 +15020,6 @@ msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
 msgid "Advanced: use your own Microsoft app registration."
-msgstr ""
-
-#: ui/dialogs/settings-dialog.slint
-msgid "Custom desktop app credentials are configured."
 msgstr ""
 
 #: ui/dialogs/settings-dialog.slint
