@@ -5,7 +5,7 @@ use crate::recipient_field::{parse_address, recipient_entries};
 pub(crate) use flectar_mail_core::mime::own_html;
 use flectar_mail_core::repeated_text::RepeatedEnd;
 use flectar_mail_core::{
-    ArchiveAnswered, Core, DraftHold, ReminderChoice,
+    ArchiveAnswered, Core, DraftHold, NotArchived, ReminderChoice,
     calendar_subscriptions::{CalendarSubscription, Login},
     config::Paths,
     error::CoreError,
@@ -3519,6 +3519,17 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
+    pub async fn set_account_notifications(
+        &self,
+        account_id: i64,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.core
+            .set_account_notifications(account_id, enabled)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn set_account_download(&self, account_id: i64, value: &str) -> Result<(), String> {
         let download = flectar_mail_core::models::DownloadPolicy::from_storage(value)
             .ok_or_else(|| format!("unsupported download setting: {value}"))?;
@@ -5635,6 +5646,19 @@ impl CoreMailSource {
             .archived_with(action_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Why the conversation that was to go with the send `action_id` stays, as
+    /// Archive would say it.
+    pub async fn not_archived_with(&self, action_id: i64) -> Result<Option<Acted>, String> {
+        let why = self.core.not_archived_with(action_id).await;
+        why.map(|why| {
+            why.map(|why| match why {
+                NotArchived::NoArchive(address) => Acted::NoArchive(address),
+                NotArchived::NotAllowed => Acted::NotAllowed,
+            })
+        })
+        .map_err(|error| error.to_string())
     }
 
     /// Send a queued message without waiting for the rest of its delay.

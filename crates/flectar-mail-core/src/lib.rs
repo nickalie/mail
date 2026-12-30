@@ -568,7 +568,7 @@ mod address_book_name_tests {
     }
 }
 
-pub use crate::answered_archive::ArchiveAnswered;
+pub use crate::answered_archive::{ArchiveAnswered, NotArchived};
 pub use crate::db::repo::notifications::{
     NewMailNotification, NotificationBatch, NotificationOutcome, ShownNotification, Withdrawal,
 };
@@ -3248,6 +3248,24 @@ impl Core {
     /// instead (#251).
     pub async fn set_account_push(&self, account_id: i64, push: bool) -> Result<()> {
         self.update_sync_settings(account_id, move |settings| settings.push = push)
+            .await
+    }
+
+    /// Choose whether new mail in an account shows notifications and counts
+    /// on the app icon (#1926). The account syncs as before, so its worker
+    /// isn't told. Shown notifications of an account turned off are among
+    /// [`Self::stale_notifications`].
+    pub async fn set_account_notifications(&self, account_id: i64, enabled: bool) -> Result<()> {
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let mut config = repo::accounts::get_config(&tx, account_id)?
+                    .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?;
+                config.settings.notifications = enabled;
+                repo::accounts::set_settings(&tx, account_id, &config.settings)?;
+                tx.commit()?;
+                Ok(())
+            })
             .await
     }
 
@@ -17994,8 +18012,9 @@ impl Core {
         self.db
             .read(move |conn| {
                 let badges = repo::counts::mailbox_badge_counts(conn, grouping)?;
+                let quiet = repo::accounts::quiet(conn)?;
                 Ok(Some((
-                    repo::counts::notified_unread(&badges, &settings),
+                    repo::counts::notified_unread(&badges, &settings, &quiet),
                     grouping,
                 )))
             })
@@ -18755,8 +18774,8 @@ impl Core {
 
     /// Shown notifications whose mail is no longer new: read, moved out of the
     /// Inbox, snoozed or deleted, here or on another device, or whose account
-    /// was removed; and those shown a week ago. The host takes them back and
-    /// then calls [`Self::notifications_withdrawn`].
+    /// was removed or shows none anymore; and those shown a week ago. The host
+    /// takes them back and then calls [`Self::notifications_withdrawn`].
     pub async fn stale_notifications(&self) -> Result<Withdrawal> {
         let now = now_ms();
         self.db
@@ -23450,6 +23469,39 @@ mod notification_dispatch_tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    /// The app icon counts no mail of an account without notifications (#1926).
+    #[tokio::test]
+    async fn the_app_icon_leaves_a_quiet_account_out() {
+        let (_tmp, core, _) = seeded(3).await;
+        // The last message is in a second account.
+        core.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO accounts (id, email, provider, auth_kind, username,
+                       incoming_host, incoming_port, smtp_host, smtp_port, created_at,
+                       mail_protocol, settings_json)
+                     SELECT 2, 'second@test.dev', provider, auth_kind, 'second@test.dev',
+                       incoming_host, incoming_port, smtp_host, smtp_port, created_at,
+                       mail_protocol, settings_json FROM accounts WHERE id = 1;
+                     INSERT INTO folders (id, account_id, path, role)
+                     VALUES (2, 2, 'INBOX', 'inbox');
+                     UPDATE threads SET account_id = 2 WHERE id = 3;
+                     UPDATE messages SET account_id = 2, folder_id = 2 WHERE thread_id = 3;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        core.update_settings(|settings| settings.notification_scope = "all".into())
+            .await
+            .unwrap();
+        for (on, count) in [(true, 3), (false, 2), (true, 3)] {
+            core.set_account_notifications(2, on).await.unwrap();
+            let (unread, _) = core.unread_badge().await.unwrap().unwrap();
+            assert_eq!(unread, count, "account 2 with notifications {on}");
+        }
     }
 
     #[tokio::test]
