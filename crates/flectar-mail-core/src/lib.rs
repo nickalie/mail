@@ -850,24 +850,13 @@ fn imap_child_delimiter(parent: &repo::folders::Folder) -> Result<&str> {
         })
 }
 
-/// Why account `config` chooses no folders for its roles: its provider
-/// gives them (#252).
-/// A folder's name after its parents' names, outermost first: IMAP names
-/// are whole paths, as "Archive/2026".
-fn folder_names(folder: &FolderInfo) -> Vec<String> {
-    match folder.delimiter.as_deref().filter(|d| !d.is_empty()) {
-        Some(delimiter) => folder
-            .display_name
-            .split(delimiter)
-            .map(str::to_owned)
-            .collect(),
-        None => vec![folder.display_name.clone()],
-    }
-}
-
-/// Folder names to sort by, so parents come before the folders in them.
-fn lowercase_names(names: &[String]) -> Vec<String> {
-    names.iter().map(|name| name.to_lowercase()).collect()
+/// Folder names to sort by, so parents come before the folders in them. Of
+/// names that differ only in case, each keeps its own folders.
+fn sorting_names(names: &[String]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|name| (name.to_lowercase(), name.clone()))
+        .collect()
 }
 
 /// Whether an account's folders can be hidden (#253): Gmail's labels are
@@ -892,6 +881,8 @@ fn syncs_per_folder(protocol: MailProtocol) -> bool {
     )
 }
 
+/// Why account `config` chooses no folders for its roles: its provider
+/// gives them (#252).
 fn not_imap_folder_roles(config: &AccountConfig) -> CoreError {
     CoreError::Other(format!(
         "{} keeps the folders its provider gives each role",
@@ -3348,10 +3339,10 @@ impl Core {
                     .iter()
                     .map(|folder| FolderChoice {
                         id: folder.id,
-                        names: folder_names(folder),
+                        names: folder.names(),
                     })
                     .collect::<Vec<_>>();
-                folders.sort_by_cached_key(|folder| (lowercase_names(&folder.names), folder.id));
+                folders.sort_by_cached_key(|folder| (sorting_names(&folder.names), folder.id));
                 let chosen = &config.settings.folder_roles;
                 let detected = repo::folders::detected_roles(conn, account_id)?;
                 let roles = repo::folders::CHOOSABLE_ROLES
@@ -3468,7 +3459,7 @@ impl Core {
                         let always_synced = repo::folders::always_synced(&folder.path, role);
                         AccountFolder {
                             id: folder.id,
-                            names: folder_names(&folder),
+                            names: folder.names(),
                             always_shown,
                             hidden,
                             inside_hidden: !hidden && hidden_ids.contains(&folder.id),
@@ -3480,9 +3471,12 @@ impl Core {
                     })
                     .collect::<Vec<_>>();
                 folders.sort_by_cached_key(|folder| {
-                    let inbox =
-                        folder.names.len() == 1 && folder.names[0].eq_ignore_ascii_case("INBOX");
-                    (!inbox, lowercase_names(&folder.names), folder.id)
+                    // The folders in the Inbox stay with it.
+                    let in_inbox = folder
+                        .names
+                        .first()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("INBOX"));
+                    (!in_inbox, sorting_names(&folder.names), folder.id)
                 });
                 Ok(folders)
             })
@@ -9069,6 +9063,9 @@ impl Core {
         Ok(())
     }
 
+    /// Deletes a folder with the folders and mail in it. While mail is still on
+    /// its way out of there, nothing is deleted (see
+    /// [`CoreError::MailIsLeaving`]).
     pub async fn delete_folder(&self, folder_id: i64) -> Result<()> {
         use repo::folders::ServerTree;
         use sync::FolderTree;
@@ -9077,13 +9074,14 @@ impl Core {
             Jmap(Box<AccountConfig>, ServerTree),
             Exchange(Box<AccountConfig>, ServerTree),
             Gmail(Box<AccountConfig>, Vec<i64>),
-            Imap(Box<AccountConfig>, Vec<String>, FolderTree),
+            /// The paths, each after those in it, and the delimiter.
+            Imap(Box<AccountConfig>, Vec<String>, String),
             Device(FolderTree),
         }
 
         // Bind the account, root and children to one listing.
         self.credentials.ask_again();
-        let (account_id, delete) = self
+        let (account_id, folders, delete) = self
             .db
             .read(move |conn| {
                 let tx = conn.transaction()?;
@@ -9104,17 +9102,21 @@ impl Core {
                     repo::accounts::get_config(&tx, account_id)?
                         .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))
                 };
-                let delete = match protocol {
+                let (ids, delete) = match protocol {
                     MailProtocol::Jmap | MailProtocol::Exchange | MailProtocol::Graph => {
                         let tree = ServerTree::load(&tx, account_id, protocol, folder_id)?;
                         let account = Box::new(config()?);
+                        let ids = tree.ids();
                         if protocol == MailProtocol::Jmap {
-                            Delete::Jmap(account, tree)
+                            (ids, Delete::Jmap(account, tree))
                         } else {
-                            Delete::Exchange(account, tree)
+                            (ids, Delete::Exchange(account, tree))
                         }
                     }
-                    MailProtocol::Gmail | MailProtocol::Imap => {
+                    MailProtocol::Gmail
+                    | MailProtocol::Imap
+                    | MailProtocol::Pop3
+                    | MailProtocol::Local => {
                         let delimiter = folder_path_delimiter(protocol, &folder);
                         let prefix = repo::folders::descendant_prefix(&folder.path, &delimiter);
                         let mut tree = repo::folders::list(&tx, Some(account_id))?
@@ -9127,36 +9129,37 @@ impl Core {
                             })
                             .collect::<Vec<_>>();
                         tree.sort_by_key(|candidate| std::cmp::Reverse(candidate.path.len()));
-                        if protocol == MailProtocol::Gmail {
-                            Delete::Gmail(
+                        let ids = tree.iter().map(|f| f.id).collect();
+                        let delete = match protocol {
+                            MailProtocol::Gmail => Delete::Gmail(
                                 Box::new(config()?),
                                 tree.into_iter().map(|f| f.id).collect(),
-                            )
-                        } else {
-                            Delete::Imap(
+                            ),
+                            MailProtocol::Imap => Delete::Imap(
                                 Box::new(config()?),
                                 tree.into_iter().map(|f| f.path).collect(),
-                                FolderTree::Path {
-                                    account_id,
-                                    path: folder.path,
-                                    delimiter,
-                                },
-                            )
-                        }
+                                delimiter,
+                            ),
+                            _ => Delete::Device(FolderTree::Path {
+                                account_id,
+                                path: folder.path,
+                                delimiter,
+                            }),
+                        };
+                        (ids, delete)
                     }
-                    MailProtocol::Pop3 | MailProtocol::Local => Delete::Device(FolderTree::Path {
-                        account_id,
-                        path: folder.path,
-                        delimiter: repo::folders::DEVICE_DELIMITER.into(),
-                    }),
                 };
+                if repo::actions::mail_is_leaving(&tx, account_id, &ids)? {
+                    return Err(CoreError::MailIsLeaving);
+                }
                 tx.commit()?;
-                Ok((account_id, delete))
+                Ok((account_id, Arc::new(ids), delete))
             })
             .await?;
         let local = match delete {
             Delete::Gmail(config, ids) => {
                 for id in ids {
+                    sync::no_mail_is_leaving(&self.db, account_id, &folders).await?;
                     sync::gmail::delete_user_folder(&self.sync_ctx(), &config, id).await?;
                 }
                 None // The account refreshes its own labels.
@@ -9166,7 +9169,7 @@ impl Core {
                     jmap::client::connect_signed_in(&self.db, &self.credentials, &config).await?;
                 let mut deleted = 0;
                 if let Err(error) =
-                    jmap::sync::delete_mailboxes(&connected, &tree, &mut deleted).await
+                    jmap::sync::delete_mailboxes(&self.db, &connected, &tree, &mut deleted).await
                 {
                     if deleted == 0 {
                         return Err(error);
@@ -9180,28 +9183,46 @@ impl Core {
                 }
                 Some(FolderTree::Server(tree))
             }
-            Delete::Imap(config, paths, local) => {
-                net::timeouts::scope(config.settings.connection.server_timeout(), async {
-                    let mut session = self.connect_folder_imap(&config).await?;
-                    for path in &paths {
-                        imap::delete_folder(&mut session, path).await?;
-                        // A server keeps the subscription of a deleted
-                        // folder, which would list a folder made later under
-                        // its name.
-                        if let Err(error) = imap::unsubscribe(&mut session, path).await {
-                            tracing::debug!(%error, "deleted folder kept its subscription");
+            Delete::Imap(config, paths, delimiter) => {
+                let mut deleted = 0;
+                let done =
+                    net::timeouts::scope(config.settings.connection.server_timeout(), async {
+                        let mut session = self.connect_folder_imap(&config).await?;
+                        for path in &paths {
+                            sync::no_mail_is_leaving(&self.db, account_id, &folders).await?;
+                            imap::delete_folder(&mut session, path).await?;
+                            deleted += 1;
+                            // A server keeps the subscription of a deleted
+                            // folder, which would list a folder made later under
+                            // its name.
+                            if let Err(error) = imap::unsubscribe(&mut session, path).await {
+                                tracing::debug!(%error, "deleted folder kept its subscription");
+                            }
                         }
+                        imap::logout(session).await;
+                        Ok::<_, CoreError>(())
+                    })
+                    .await;
+                let tree = |path: &String| FolderTree::Path {
+                    account_id,
+                    path: path.clone(),
+                    delimiter: delimiter.clone(),
+                };
+                if let Err(error) = done {
+                    // The server confirmed these, each after those in it.
+                    for path in &paths[..deleted] {
+                        sync::delete_folder_tree(&self.sync_ctx(), tree(path)).await?;
                     }
-                    imap::logout(session).await;
-                    Ok::<_, CoreError>(())
-                })
-                .await?;
-                Some(local)
+                    if deleted > 0 {
+                        self.rules_changed(Some(account_id));
+                    }
+                    return Err(error);
+                }
+                paths.last().map(tree)
             }
             Delete::Exchange(config, tree) => {
                 // The server removes the folder's children with it.
-                sync::exchange_actions::delete_folder(&self.sync_ctx(), &config, tree.root())
-                    .await?;
+                sync::exchange_actions::delete_folder(&self.sync_ctx(), &config, &tree).await?;
                 Some(FolderTree::Server(tree))
             }
             Delete::Device(local) => Some(local),
@@ -24993,24 +25014,45 @@ fn revert_action_in(
                         rusqlite::params![mid],
                         |row| row.get(0),
                     )?;
-                    let before = repo::messages::filed_before(tx, mid, &action.payload)?;
+                    let mut before = repo::messages::filed_before(tx, mid, &action.payload)?;
                     // Its home then, unless it was taken out of there since.
-                    let src = before.first().copied().unwrap_or(src);
+                    let mut src = before.first().copied().unwrap_or(src);
+                    let mut src_uid = src_uid;
+                    // The moves before it can have failed while it waited.
+                    if action.state != "done"
+                        && let Some(first) =
+                            queue::not_moved_from(tx, mid, action.id, (src, src_uid))?
+                    {
+                        (src, src_uid) = (first.folder, first.uid);
+                        for payload in &first.moves {
+                            let [left, joined] = repo::actions::move_sides(payload);
+                            before.retain(|id| left.contains(id) || !joined.contains(id));
+                            before.extend(&left - &joined);
+                        }
+                        for id in std::mem::take(&mut before) {
+                            if repo::folders::is_listed(tx, id)? {
+                                before.push(id);
+                            }
+                        }
+                        before.sort_unstable_by_key(|id| (*id != src, *id));
+                        before.dedup();
+                        if protocol == MailProtocol::Gmail {
+                            // Only Gmail knows which labels it has.
+                            repo::gmail::read_again(tx, mid)?;
+                        }
+                    }
+                    // Back in Trash, it would go with an Empty Trash that
+                    // waited for the move. A JMAP one leaves it alone.
+                    if action.state != "done"
+                        && protocol != MailProtocol::Jmap
+                        && repo::folders::get(tx, src)?
+                            .is_some_and(|folder| folder.role.as_deref() == Some(roles::TRASH))
+                    {
+                        repo::actions::end_empty_trash_for_arrival(tx, action.account_id, None)?;
+                    }
                     if was_pending && !noted("serverMoved") {
                         // Remote never changed; restore the original mapping.
                         repo::messages::set_uid_and_folder(tx, mid, src, src_uid)?;
-                        // Back in Trash, it would go with an Empty Trash that
-                        // waited for the move. A JMAP one leaves it alone.
-                        if protocol != MailProtocol::Jmap
-                            && repo::folders::get(tx, src)?
-                                .is_some_and(|folder| folder.role.as_deref() == Some(roles::TRASH))
-                        {
-                            repo::actions::end_empty_trash_for_arrival(
-                                tx,
-                                action.account_id,
-                                None,
-                            )?;
-                        }
                     } else {
                         let filed = folder_ids(tx, mid)?;
                         if !repo::rights::can_refile(tx, mid, &filed, &before)? {
@@ -30322,6 +30364,39 @@ mod hidden_folder_tests {
         assert!(core.account_folders(1).await.is_err());
     }
 
+    #[tokio::test]
+    async fn an_accounts_folders_stay_with_their_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = Core::start_mail_ui(Paths::for_tests(temp.path()))
+            .await
+            .unwrap();
+        core.db
+            .write(|conn| {
+                db::testutil::seed_account(conn);
+                for path in ["work", "Archive", "Work/Plans", "INBOX/Lists", "Work"] {
+                    repo::folders::upsert(conn, 1, path, Some("/"), None)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let listed = core.account_folders(1).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|folder| folder.names.join("/"))
+                .collect::<Vec<_>>(),
+            [
+                "INBOX",
+                "INBOX/Lists",
+                "Archive",
+                "Work",
+                "Work/Plans",
+                "work"
+            ]
+        );
+    }
+
     /// IMAP and JMAP accounts leave folders out of their sync, but for the
     /// Inbox, Sent and Drafts, and others sync all their folders together
     /// (#253).
@@ -35269,9 +35344,47 @@ mod contact_import_tests {
         assert_eq!(uids.len(), 5, "each copy has a UID of its own");
     }
 
+    const TEXT_UID_CARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID;VALUE=text:external-42\r\n\
+        FN:Alex\r\nEMAIL:alex@people.example\r\nEND:VCARD\r\n";
+
     #[tokio::test]
-    async fn new_contacts_join_the_address_book_of_the_account_chosen() {
+    async fn repeated_cards_with_a_text_uid_get_distinct_local_uids() {
         let (_temp, core) = core().await;
+        let outcome = core
+            .import_contacts(
+                TEXT_UID_CARD.as_bytes().repeat(2),
+                None,
+                ImportedDuplicates::Add,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.added, 2);
+        let entries = core
+            .db
+            .read(|conn| {
+                let mut statement =
+                    conn.prepare("SELECT uid, document FROM contact_entries ORDER BY id")?;
+                Ok(statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "external-42");
+        assert_eq!(entries[0].1, TEXT_UID_CARD);
+        let (uid, document) = &entries[1];
+        assert!(uid.starts_with("urn:uuid:"));
+        assert_eq!(carddav::vcard::uid(document).as_ref(), Some(uid));
+        let copy = carddav::vcard::parse(document).unwrap();
+        assert_eq!(copy.name, "Alex");
+        assert_eq!(copy.email, "alex@people.example");
+    }
+
+    async fn core_with_book() -> (tempfile::TempDir, Core) {
+        let (temp, core) = core().await;
         core.db
             .write(|conn| {
                 db::testutil::seed_account(conn);
@@ -35286,6 +35399,48 @@ mod contact_import_tests {
             })
             .await
             .unwrap();
+        (temp, core)
+    }
+
+    #[tokio::test]
+    async fn copies_with_a_text_uid_get_distinct_carddav_resources() {
+        let (_temp, core) = core_with_book().await;
+        let outcome = core
+            .import_contacts(
+                TEXT_UID_CARD.as_bytes().repeat(2),
+                Some(1),
+                ImportedDuplicates::Add,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.added, 2);
+
+        // A later file matches the saved UID alone.
+        let other = TEXT_UID_CARD.replace("alex@", "other@");
+        let outcome = core
+            .import_contacts(other.into_bytes(), Some(1), ImportedDuplicates::Add)
+            .await
+            .unwrap();
+        assert_eq!(outcome.added, 1);
+        let uploads = core
+            .db
+            .read(|conn| repo::carddav::pending_uploads(conn, 1))
+            .await
+            .unwrap();
+        assert_eq!(uploads.len(), 3);
+        assert_eq!(uploads[0].document.as_deref(), Some(TEXT_UID_CARD));
+        assert_eq!(uploads[0].href, "/books/personal/external-42.vcf");
+        assert_ne!(uploads[1].href, uploads[2].href);
+        for upload in &uploads[1..] {
+            let uid = carddav::vcard::uid(upload.document.as_deref().unwrap()).unwrap();
+            let uuid = uid.strip_prefix("urn:uuid:").unwrap();
+            assert_eq!(upload.href, format!("/books/personal/{uuid}.vcf"));
+        }
+    }
+
+    #[tokio::test]
+    async fn new_contacts_join_the_address_book_of_the_account_chosen() {
+        let (_temp, core) = core_with_book().await;
         core.import_contacts(file(), Some(1), ImportedDuplicates::Skip)
             .await
             .unwrap();
@@ -35307,21 +35462,7 @@ mod contact_import_tests {
     /// alone would show no name for a contact made here.
     #[tokio::test]
     async fn an_imported_name_without_parts_stays_as_the_file_has_it() {
-        let (_temp, core) = core().await;
-        core.db
-            .write(|conn| {
-                db::testutil::seed_account(conn);
-                repo::carddav::upsert_addressbook(
-                    conn,
-                    1,
-                    "https://dav.example/books/personal/",
-                    Some("Personal"),
-                    false,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let (_temp, core) = core_with_book().await;
         let card =
             "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:acme\r\nFN:Acme Widgets\r\nN:;;;;\r\nEND:VCARD\r\n";
         core.import_contacts(card.into(), Some(1), ImportedDuplicates::Skip)
