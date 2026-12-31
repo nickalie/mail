@@ -182,6 +182,18 @@ async fn forget_finished(ctx: &SyncCtx, id: i64) {
         .unwrap();
 }
 
+/// The server refuses the move `id` for good.
+async fn refuse(ctx: &SyncCtx, id: i64) {
+    ctx.db
+        .write(move |conn| {
+            let action = repo::actions::get(conn, id)?.unwrap();
+            crate::queue::rollback_failed_for_tests(conn, &action, "refused");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Have every action that waits try again now, for the last time if `last`.
 async fn retry_now(ctx: &SyncCtx, last: bool) {
     let sql = "UPDATE pending_actions SET not_before = 0, attempts = IIF(?1, 7, attempts)
@@ -1019,6 +1031,57 @@ async fn a_copy_taken_back_does_not_return_with_a_move_that_fails() {
     run_due(&ctx, &config, &mock).await;
     assert_eq!(there(&mock, "E1"), [INBOX]);
     assert_eq!(here(&ctx, "E1").await, [INBOX]);
+    mock.task.abort();
+}
+
+/// The server refuses a move for good while the next one waits. A copy from
+/// before them, taken back then, does not return when that one is taken back.
+#[tokio::test]
+async fn a_copy_taken_back_does_not_return_with_a_move_that_failed_before_the_next() {
+    // Whether the move that waits is taken back, and where the mail is then.
+    for (undone, after) in [(true, INBOX), (false, PROJECT)] {
+        let (_dir, ctx, config, mock) = filed(MockJmap::default(), &[("E1", &[INBOX])]).await;
+        let copy = act(&ctx, "E1", ActionKind::Copy, (Some(RECEIPTS), None)).await;
+        run_due(&ctx, &config, &mock).await;
+        let first = act(&ctx, "E1", ActionKind::Trash, (None, None)).await;
+        let on = (Some(PROJECT), Some(TRASH));
+        let second = act(&ctx, "E1", ActionKind::Move, on).await;
+        refuse(&ctx, first).await;
+        undo(&ctx, copy).await;
+        assert_eq!(here(&ctx, "E1").await, [PROJECT]);
+        if undone {
+            undo(&ctx, second).await;
+            assert_eq!(here(&ctx, "E1").await, [after]);
+        }
+        run_due(&ctx, &config, &mock).await;
+        assert_eq!(there(&mock, "E1"), [after], "undone: {undone}");
+        assert_eq!(here(&ctx, "E1").await, [after], "undone: {undone}");
+        mock.task.abort();
+    }
+}
+
+/// A move that was tried, taken back after the one before it failed, puts the
+/// mail where that one was to take it from. A copy to there that is taken
+/// back then takes it out of nothing.
+#[tokio::test]
+async fn a_copy_taken_back_leaves_what_moves_that_failed_go_back_to() {
+    let (_dir, ctx, config, mock) = filed(MockJmap::default(), &[("E1", &[INBOX, PROJECT])]).await;
+    let first = act(&ctx, "E1", ActionKind::Archive, (None, None)).await;
+    let on = (Some(RECEIPTS), Some(ARCHIVE));
+    let second = act(&ctx, "E1", ActionKind::Move, on).await;
+    refuse(&ctx, first).await;
+    ctx.db
+        .write(move |conn| repo::actions::note_may_have_run(conn, second))
+        .await
+        .unwrap();
+    let copy = act(&ctx, "E1", ActionKind::Copy, (Some(INBOX), None)).await;
+    undo(&ctx, second).await;
+    assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT]);
+    undo(&ctx, copy).await;
+    assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT]);
+    run_due(&ctx, &config, &mock).await;
+    assert_eq!(there(&mock, "E1"), [INBOX, PROJECT]);
+    assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT]);
     mock.task.abort();
 }
 

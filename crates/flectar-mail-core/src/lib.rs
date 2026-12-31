@@ -25018,6 +25018,9 @@ fn revert_action_in(
                     // Its home then, unless it was taken out of there since.
                     let mut src = before.first().copied().unwrap_or(src);
                     let mut src_uid = src_uid;
+                    // The folders that it puts the mail back in.
+                    let [left, joined] = repo::actions::move_sides(&action.payload);
+                    let mut puts_back = &left - &joined;
                     // The moves before it can have failed while it waited.
                     if action.state != "done"
                         && let Some(first) =
@@ -25028,6 +25031,8 @@ fn revert_action_in(
                             let [left, joined] = repo::actions::move_sides(payload);
                             before.retain(|id| left.contains(id) || !joined.contains(id));
                             before.extend(&left - &joined);
+                            puts_back.retain(|id| left.contains(id) || !joined.contains(id));
+                            puts_back.extend(&left - &joined);
                         }
                         for id in std::mem::take(&mut before) {
                             if repo::folders::is_listed(tx, id)? {
@@ -25078,10 +25083,8 @@ fn revert_action_in(
                         if protocol == MailProtocol::Jmap {
                             // Cleanup can forget the action before a copy
                             // that its undo has to know of this.
-                            let [left, joined] = repo::actions::move_sides(&action.payload);
-                            let puts_back: Vec<_> = (&left - &joined).into_iter().collect();
                             payload["takesBack"] = action.id.into();
-                            payload["putsBack"] = puts_back.into();
+                            payload["putsBack"] = puts_back.into_iter().collect::<Vec<_>>().into();
                             payload["srcFolderIds"] = filed.into();
                             payload["targetFolderIds"] = before.clone().into();
                         }
@@ -25129,7 +25132,16 @@ fn revert_action_in(
                            AND kind IN ('archive','unarchive','trash','spam','not_spam','move')
                            AND (state IN ('pending','inflight','done')
                                 OR (state = 'cancelled'
-                                    AND json_extract(payload, '$.serverMoved')))
+                                    AND json_extract(payload, '$.serverMoved'))
+                                -- To take back the move that waits after it
+                                -- takes this one back too.
+                                OR (state = 'failed' AND EXISTS (
+                                      SELECT 1 FROM pending_actions waits
+                                      WHERE waits.message_id = pending_actions.message_id
+                                        AND waits.id > pending_actions.id
+                                        AND waits.state IN ('pending','inflight')
+                                        AND waits.kind IN ('archive','unarchive','trash','spam',
+                                                           'not_spam','move'))))
                          ORDER BY id",
                     )?
                     .query_map(rusqlite::params![mid, action.id], |row| {
@@ -25162,6 +25174,8 @@ fn revert_action_in(
                     let mut changed =
                         moved_there.is_empty() && forget(&mut payload["srcFolderIds"]);
                     let puts_there = match payload["takesBack"].as_i64() {
+                        // It never took the mail anywhere.
+                        _ if state == "failed" => false,
                         None => payload["targetFolderId"] == target,
                         Some(taken) if moved_there.remove(&taken) => {
                             took_back.insert(id);
@@ -25180,7 +25194,10 @@ fn revert_action_in(
                     changed |= moved_there.is_empty() && forget(&mut payload["targetFolderIds"]);
                     if changed {
                         repo::actions::set_payload(tx, id, &payload)?;
-                        changed_waits |= matches!(state.as_str(), "pending" | "inflight");
+                        // The server has the mail where a move that failed
+                        // was to take it from.
+                        changed_waits |=
+                            matches!(state.as_str(), "pending" | "inflight" | "failed");
                     }
                 }
                 let removed = !left.is_empty()
