@@ -25015,24 +25015,26 @@ fn revert_action_in(
                         |row| row.get(0),
                     )?;
                     let mut before = repo::messages::filed_before(tx, mid, &action.payload)?;
-                    // Its home then, unless it was taken out of there since.
-                    let mut src = before.first().copied().unwrap_or(src);
-                    let mut src_uid = src_uid;
-                    // The folders that it puts the mail back in.
+                    let (mut src, mut src_uid) = (src, src_uid);
+                    // The folders that it puts the mail back in, each with the
+                    // move that took the mail out of there.
                     let [left, joined] = repo::actions::move_sides(&action.payload);
-                    let mut puts_back = &left - &joined;
+                    let mut puts_back: HashMap<_, _> = (&left - &joined)
+                        .into_iter()
+                        .map(|id| (id, action.id))
+                        .collect();
                     // The moves before it can have failed while it waited.
                     if action.state != "done"
                         && let Some(first) =
                             queue::not_moved_from(tx, mid, action.id, (src, src_uid))?
                     {
                         (src, src_uid) = (first.folder, first.uid);
-                        for payload in &first.moves {
+                        for (failed, payload) in &first.moves {
                             let [left, joined] = repo::actions::move_sides(payload);
                             before.retain(|id| left.contains(id) || !joined.contains(id));
                             before.extend(&left - &joined);
-                            puts_back.retain(|id| left.contains(id) || !joined.contains(id));
-                            puts_back.extend(&left - &joined);
+                            puts_back.retain(|id, _| left.contains(id) || !joined.contains(id));
+                            puts_back.extend((&left - &joined).into_iter().map(|id| (id, *failed)));
                         }
                         for id in std::mem::take(&mut before) {
                             if repo::folders::is_listed(tx, id)? {
@@ -25045,6 +25047,13 @@ fn revert_action_in(
                             // Only Gmail knows which labels it has.
                             repo::gmail::read_again(tx, mid)?;
                         }
+                    }
+                    // Its home then, unless it was taken out of there since,
+                    // or was there only for a copy that is taken back.
+                    if let Some(&home) = before.first()
+                        && home != src
+                    {
+                        (src, src_uid) = (home, None);
                     }
                     // Back in Trash, it would go with an Empty Trash that
                     // waited for the move. A JMAP one leaves it alone.
@@ -25084,7 +25093,10 @@ fn revert_action_in(
                             // Cleanup can forget the action before a copy
                             // that its undo has to know of this.
                             payload["takesBack"] = action.id.into();
-                            payload["putsBack"] = puts_back.into_iter().collect::<Vec<_>>().into();
+                            payload["putsBack"] = puts_back
+                                .into_iter()
+                                .map(|(id, left_by)| [id, left_by])
+                                .collect();
                             payload["srcFolderIds"] = filed.into();
                             payload["targetFolderIds"] = before.clone().into();
                         }
@@ -25177,16 +25189,21 @@ fn revert_action_in(
                         // It never took the mail anywhere.
                         _ if state == "failed" => false,
                         None => payload["targetFolderId"] == target,
-                        Some(taken) if moved_there.remove(&taken) => {
-                            took_back.insert(id);
-                            false
+                        Some(taken) => {
+                            if moved_there.remove(&taken) {
+                                took_back.insert(id);
+                            }
+                            // The mail is back in a folder that a move from
+                            // before the copy took it out of.
+                            let puts_back = payload["putsBack"].as_array();
+                            took_back.contains(&taken)
+                                || puts_back.into_iter().flatten().any(|left| {
+                                    // An older version noted only the folder.
+                                    let folder = left.get(0).unwrap_or(left);
+                                    let left_by = left[1].as_i64().unwrap_or(taken);
+                                    *folder == target && left_by < action.id
+                                })
                         }
-                        // A move from before the copy that took the mail out
-                        // of there puts it back when it is taken back.
-                        Some(taken) if taken < action.id => payload["putsBack"]
-                            .as_array()
-                            .is_some_and(|folders| folders.iter().any(|id| *id == target)),
-                        Some(taken) => took_back.contains(&taken),
                     };
                     if puts_there {
                         moved_there.insert(id);

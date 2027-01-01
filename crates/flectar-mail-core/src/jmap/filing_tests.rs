@@ -1060,29 +1060,91 @@ async fn a_copy_taken_back_does_not_return_with_a_move_that_failed_before_the_ne
     }
 }
 
+/// As above, where the copy went to the folder that is the home of the mail
+/// when the move that fails takes it, or to the one that move goes to.
+#[tokio::test]
+async fn mail_is_at_home_where_it_was_without_a_copy_taken_back() {
+    let trashed = (ActionKind::Trash, (None, None));
+    let filed_on = (ActionKind::Move, (Some(PROJECT), Some(INBOX)));
+    let out_of_trash = (ActionKind::Move, (Some(RECEIPTS), Some(TRASH)));
+    let to_copy = (ActionKind::Move, (Some(RECEIPTS), Some(INBOX)));
+    // Where the mail is, where it is copied to, what the server does then, the
+    // move it refuses and the next one, and where the mail is after all.
+    let cases: [(&[&str], _, _, _, _, &[&str]); 2] = [
+        (
+            &[INBOX],
+            ARCHIVE,
+            Some(filed_on),
+            trashed,
+            out_of_trash,
+            &[PROJECT],
+        ),
+        (
+            &[INBOX, PROJECT],
+            RECEIPTS,
+            None,
+            to_copy,
+            trashed,
+            &[INBOX, PROJECT],
+        ),
+    ];
+    for (start, copied_to, done, first, second, after) in cases {
+        let (_dir, ctx, config, mock) = filed(MockJmap::default(), &[("E1", start)]).await;
+        let copy = act(&ctx, "E1", ActionKind::Copy, (Some(copied_to), None)).await;
+        run_due(&ctx, &config, &mock).await;
+        if let Some((kind, folders)) = done {
+            act(&ctx, "E1", kind, folders).await;
+            run_due(&ctx, &config, &mock).await;
+        }
+        let refused = act(&ctx, "E1", first.0, first.1).await;
+        let waits = act(&ctx, "E1", second.0, second.1).await;
+        refuse(&ctx, refused).await;
+        undo(&ctx, copy).await;
+        undo(&ctx, waits).await;
+        assert_eq!(here(&ctx, "E1").await, after, "copied to {copied_to}");
+        run_due(&ctx, &config, &mock).await;
+        assert_eq!(there(&mock, "E1"), after, "copied to {copied_to}");
+        assert_eq!(here(&ctx, "E1").await, after, "copied to {copied_to}");
+        mock.task.abort();
+    }
+}
+
 /// A move that was tried, taken back after the one before it failed, puts the
 /// mail where that one was to take it from. A copy to there that is taken
 /// back then takes it out of nothing.
 #[tokio::test]
 async fn a_copy_taken_back_leaves_what_moves_that_failed_go_back_to() {
-    let (_dir, ctx, config, mock) = filed(MockJmap::default(), &[("E1", &[INBOX, PROJECT])]).await;
-    let first = act(&ctx, "E1", ActionKind::Archive, (None, None)).await;
-    let on = (Some(RECEIPTS), Some(ARCHIVE));
-    let second = act(&ctx, "E1", ActionKind::Move, on).await;
-    refuse(&ctx, first).await;
-    ctx.db
-        .write(move |conn| repo::actions::note_may_have_run(conn, second))
-        .await
-        .unwrap();
-    let copy = act(&ctx, "E1", ActionKind::Copy, (Some(INBOX), None)).await;
-    undo(&ctx, second).await;
-    assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT]);
-    undo(&ctx, copy).await;
-    assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT]);
-    run_due(&ctx, &config, &mock).await;
-    assert_eq!(there(&mock, "E1"), [INBOX, PROJECT]);
-    assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT]);
-    mock.task.abort();
+    // Whether the copy is made before the move that waits, and where that goes.
+    for (copy_first, to) in [(false, RECEIPTS), (true, RECEIPTS), (true, INBOX)] {
+        let what = format!("copy first: {copy_first}, to {to}");
+        let (_dir, ctx, config, mock) =
+            filed(MockJmap::default(), &[("E1", &[INBOX, PROJECT])]).await;
+        let copied = (Some(INBOX), None);
+        let on = (Some(to), Some(ARCHIVE));
+        let first = act(&ctx, "E1", ActionKind::Archive, (None, None)).await;
+        let (copy, second) = if copy_first {
+            let copy = act(&ctx, "E1", ActionKind::Copy, copied).await;
+            let second = act(&ctx, "E1", ActionKind::Move, on).await;
+            refuse(&ctx, first).await;
+            (copy, second)
+        } else {
+            let second = act(&ctx, "E1", ActionKind::Move, on).await;
+            refuse(&ctx, first).await;
+            (act(&ctx, "E1", ActionKind::Copy, copied).await, second)
+        };
+        ctx.db
+            .write(move |conn| repo::actions::note_may_have_run(conn, second))
+            .await
+            .unwrap();
+        undo(&ctx, second).await;
+        assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT], "{what}");
+        undo(&ctx, copy).await;
+        assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT], "{what}");
+        run_due(&ctx, &config, &mock).await;
+        assert_eq!(there(&mock, "E1"), [INBOX, PROJECT], "{what}");
+        assert_eq!(here(&ctx, "E1").await, [INBOX, PROJECT], "{what}");
+        mock.task.abort();
+    }
 }
 
 /// A conversation is deleted from Trash, so what it has in Spam alone stays

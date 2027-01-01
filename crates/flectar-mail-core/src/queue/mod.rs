@@ -750,8 +750,8 @@ pub(crate) struct NotMoved {
     pub folder: i64,
     /// Its UID there.
     pub uid: Option<i64>,
-    /// The payloads of the moves that failed, the last one first.
-    pub moves: Vec<serde_json::Value>,
+    /// The moves that failed, each with its payload, the last one first.
+    pub moves: Vec<(i64, serde_json::Value)>,
 }
 
 /// Where the server still has a message whose move `ended`, which failed or
@@ -775,7 +775,7 @@ pub(crate) fn not_moved_from(
         && let Some(folder) = payload["srcFolderId"].as_i64()
     {
         (later, first) = (id, (folder, payload["srcUid"].as_i64()));
-        moves.push(payload);
+        moves.push((id, payload));
     }
     if moves.is_empty()
         || !repo::folders::is_listed(conn, first.0)?
