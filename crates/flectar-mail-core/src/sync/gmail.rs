@@ -1697,7 +1697,8 @@ async fn sync_labels(ctx: &SyncCtx, config: &AccountConfig, api: &GmailApi) -> R
 
 /// Keeps the account's labels as labels.list gave them.
 async fn store_labels(ctx: &SyncCtx, account_id: i64, labels: Vec<GmailLabel>) -> Result<()> {
-    ctx.db
+    let thread_ids = ctx
+        .db
         .write(move |conn| {
             let tx = conn.transaction()?;
             // An edit made here that hasn't reached Gmail yet wins over what
@@ -1900,6 +1901,7 @@ async fn store_labels(ctx: &SyncCtx, account_id: i64, labels: Vec<GmailLabel>) -
                 .filter(|(provider_id, ..)| !seen.contains(provider_id.as_str()))
                 .collect::<Vec<_>>()
             };
+            let mut threads = Vec::new();
             for (provider_id, folder_id, local_label_id) in stale {
                 tx.execute(
                     "DELETE FROM gmail_labels
@@ -1909,10 +1911,9 @@ async fn store_labels(ctx: &SyncCtx, account_id: i64, labels: Vec<GmailLabel>) -
                 if let Some(folder_id) = folder_id {
                     // Only user-label folders are removed here. A missing
                     // system label must never erase a canonical mailbox.
-                    tx.execute(
-                        "DELETE FROM folders WHERE id = ?1 AND role IS NULL",
-                        params![folder_id],
-                    )?;
+                    if repo::folders::get(&tx, folder_id)?.is_some_and(|f| f.role.is_none()) {
+                        threads.extend(remove_label_folder(&tx, account_id, folder_id)?);
+                    }
                 }
                 if let Some(local_label_id) = local_label_id {
                     tx.execute(
@@ -1927,9 +1928,45 @@ async fn store_labels(ctx: &SyncCtx, account_id: i64, labels: Vec<GmailLabel>) -
             }
             repo::favorite_folders::follow(&tx, account_id, &favorites)?;
             tx.commit()?;
-            Ok(())
+            Ok(threads)
         })
-        .await
+        .await?;
+    if !thread_ids.is_empty() {
+        ctx.bus.emit(CoreEvent::MailUpdated { thread_ids });
+    }
+    Ok(())
+}
+
+/// Removes the folder of a label that Gmail no longer has. Only a move that
+/// hasn't come back from Gmail yet has mail at home there. That mail goes to
+/// All Mail until its conversation is read again, which tells where Gmail has
+/// it. The move ends once its turn comes (see [`changes`]). Returns the
+/// conversations of the mail.
+fn remove_label_folder(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+    folder_id: i64,
+) -> Result<Vec<i64>> {
+    let mail = conn
+        .prepare("SELECT id, thread_id FROM messages WHERE folder_id = ?1")?
+        .query_map(params![folder_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, Option<i64>)>>>()?;
+    let mut threads = BTreeSet::new();
+    if !mail.is_empty() {
+        let all_mail = repo::folders::by_role(conn, account_id, roles::ALL)?
+            .ok_or_else(|| CoreError::NotFound("Gmail all-mail folder".into()))?;
+        for (message_id, thread_id) in mail {
+            repo::messages::set_uid_and_folder(conn, message_id, all_mail.id, None)?;
+            repo::gmail::read_again(conn, message_id)?;
+            threads.extend(thread_id);
+        }
+    }
+    repo::actions::forget_target(conn, folder_id)?;
+    conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
+    for thread_id in &threads {
+        repo::threads::recompute(conn, *thread_id)?;
+    }
+    Ok(Vec::from_iter(threads))
 }
 
 /// Gmail's vacation responder, which sends the account's automatic replies
@@ -6008,7 +6045,8 @@ async fn apply_action(
             api.delete_label(provider_id).await?;
             let account_id = config.id;
             let provider_id = provider_id.to_owned();
-            ctx.db
+            let thread_ids = ctx
+                .db
                 .write(move |conn| {
                     let tx = conn.transaction()?;
                     let folder_id: Option<i64> = tx
@@ -6020,28 +6058,21 @@ async fn apply_action(
                         )
                         .optional()?
                         .flatten();
-                    if let Some(folder_id) = folder_id {
-                        let fallback = repo::folders::by_role(&tx, account_id, roles::ALL)?
-                            .or(repo::folders::by_role(&tx, account_id, roles::ARCHIVE)?)
-                            .map(|folder| folder.id);
-                        if let Some(fallback) = fallback {
-                            tx.execute(
-                                "UPDATE messages SET folder_id = ?2 WHERE folder_id = ?1",
-                                params![folder_id, fallback],
-                            )?;
-                        }
-                    }
                     tx.execute(
                         "DELETE FROM gmail_labels WHERE account_id = ?1 AND provider_id = ?2",
                         params![account_id, provider_id],
                     )?;
-                    if let Some(folder_id) = folder_id {
-                        tx.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
-                    }
+                    let threads = match folder_id {
+                        Some(folder_id) => remove_label_folder(&tx, account_id, folder_id)?,
+                        None => Vec::new(),
+                    };
                     tx.commit()?;
-                    Ok(())
+                    Ok(threads)
                 })
                 .await?;
+            if !thread_ids.is_empty() {
+                ctx.bus.emit(CoreEvent::MailUpdated { thread_ids });
+            }
             return Ok(());
         }
         // Those that change labels go out together (see [`changes`]).
@@ -10259,6 +10290,21 @@ mod catch_up_tests {
             let went_out = tokio::time::timeout(Duration::from_secs(20), asked(2)).await;
             assert!(went_out.is_ok(), "it waited for the page's room");
             assert_eq!(sync.remote().asked, [["new"], ["modify m-a"]]);
+            // Its answer is in too, or the minute would run out on it.
+            let waiting = async || {
+                let left = sync.ctx.db.read(|conn| {
+                    let left = "SELECT COUNT(*) FROM pending_actions WHERE state != 'done'";
+                    Ok(conn.query_row(left, [], |row| row.get::<_, i64>(0))?)
+                });
+                left.await.unwrap()
+            };
+            let answered = async {
+                while waiting().await > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let answered = tokio::time::timeout(Duration::from_secs(20), answered).await;
+            assert!(answered.is_ok(), "the answer didn't come");
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(61)).await;
             tokio::time::resume();
@@ -10266,6 +10312,56 @@ mod catch_up_tests {
         let (reached, ()) = tokio::join!(sync.pass_woken(&mut send_rx), user);
         assert_eq!(reached.unwrap(), Reached::End);
         assert_eq!(sync.remote().asked[2], ["b"]);
+    }
+
+    /// A label is deleted between two pages of a full sync, while a move to it
+    /// waits. Its mail is back in the Inbox before the next page, and doesn't
+    /// wait for the page that lists it.
+    #[tokio::test]
+    async fn mail_of_a_deleted_label_is_read_between_the_pages_of_a_full_sync() {
+        let sync = FullSync::after(&["a", "b", "moved"]).await;
+        let list = async |labels: &[(&str, &str)]| {
+            let labels = labels.iter().map(|(id, name)| GmailLabel {
+                id: (*id).into(),
+                name: (*name).into(),
+                kind: if id == name { "system" } else { "user" }.into(),
+                background_color: None,
+                text_color: None,
+                list_visibility: LabelListVisibility::Show,
+            });
+            store_labels(&sync.ctx, 1, labels.collect()).await.unwrap();
+        };
+        let system = [("INBOX", "INBOX"), ("SENT", "SENT"), ("SPAM", "SPAM")];
+        list(&[&system[..], &[("Label_1", "Work")]].concat()).await;
+        sync.expire().await;
+        *sync.remote() = Remote::with(&["a", "b", "moved"]);
+        sync.remote().pages = ["a", "b", "moved"].map(|thread| vec![thread.into()]).into();
+        assert_eq!(sync.pass().await.unwrap(), Reached::OlderMail);
+
+        let moved = sync.ctx.db.write(|conn| {
+            let work = "SELECT folder_id FROM gmail_labels WHERE provider_id = 'Label_1'";
+            let params = crate::models::ActionParams {
+                target_folder_id: Some(conn.query_row(work, [], |row| row.get(0))?),
+                ..Default::default()
+            };
+            let thread = repo::threads::by_gm_thrid(conn, 1, "moved")?.unwrap();
+            let kind = crate::models::ActionKind::Move;
+            crate::apply_thread_action(conn, thread, None, kind, Some(&params))
+        });
+        moved.await.unwrap();
+        list(&system).await;
+        let home = || {
+            sync.ctx.db.read(|conn| {
+                let home = "SELECT f.role FROM messages m JOIN folders f ON f.id = m.folder_id
+                            WHERE m.gm_msgid = 'm-moved'";
+                Ok(conn.query_row(home, [], |row| row.get::<_, String>(0))?)
+            })
+        };
+        assert_eq!(home().await.unwrap(), roles::ALL);
+        sync.remote().asked.clear();
+        assert_eq!(sync.pass().await.unwrap(), Reached::OlderMail);
+        assert_eq!(sync.remote().asked, [["moved"], ["b"]]);
+        assert_eq!(home().await.unwrap(), roles::INBOX);
     }
 
     /// When the history expires between two pages, the full sync starts again
